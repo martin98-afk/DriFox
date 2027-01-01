@@ -7,6 +7,7 @@ import threading
 import time
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from loguru import logger
 
@@ -34,6 +35,7 @@ def _connection_type(base, interaction, signals, hooks, event):
 
     class BoundConnection(base, interaction, signals, hooks):
         finished = event()
+        tool_checkpoint = event()
 
     return BoundConnection
 
@@ -84,6 +86,8 @@ def _turn_image_count(messages):
 
 class RuntimeConnection(ExternalCalls, RuntimeRounds):
     """本轮信号与审批实现随新连接绑定，执行线程由运行时提供。"""
+
+    tool_checkpoint: Any  # 由 _connection_type 按当前代的 dispatch.Event 绑定。
 
     def __new__(cls, *args, **kwargs):
         bound = _connection_type(
@@ -274,8 +278,7 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
         if resolved is not call:
             params = json.loads(resolved["function"]["arguments"])
             self._calls[cid] = (target, copy.deepcopy(params))
-        review = self._session_events.review
-        if resolved is not call or (review and review.readback):
+        if resolved is not call or self._session_events.readback_only:
             blocked = self.tool_resources._denied_tools_for_call(None, self.session_id)
             if not tool_loading.can_discover(target, self.session_id, blocked):
                 raise PermissionError("当前角色或助手档位不允许调用该工具。")
@@ -642,6 +645,57 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
         # 等真正有替代输出再撤掉旧片段。只拿到响应头就再次断流时，仍能保存原文。
         self._retry_pending = True
 
+    def _checkpoint_completed_batch(self) -> None:
+        """工作线程等桌面处理完整批次后再继续，不能把排入主线程队列当作已保存。"""
+        messages = list(self._current_session_messages)
+        if dispatch.is_owner_thread():
+            self.tool_checkpoint.emit(messages)
+            return
+        delivered = threading.Event()
+        self.tool_checkpoint.emit(messages, None, delivered.set)
+        # 不能持有批次锁等待。停止时主线程也可能正在等待本轮退出。
+        deadline = time.monotonic() + 15
+        while not delivered.wait(0.025):
+            if self._cancelled() or not self.tool_checkpoint.has_listeners():
+                return
+            if time.monotonic() >= deadline:
+                # 宿主异常或重载丢失回执时保留原队列，不让工具线程无限挂起。
+                logger.warning("等待桌面保存工具结果超时，尚未确认写入")
+                return
+
+    def _checkpoint_open_batch(self, count: int) -> None:
+        """只给桌面恢复已配对的结果，原始并行批次仍由最后一个回调按整批处理。"""
+        with self._lock:
+            if len(self._batch) != count or not self._calls:
+                return
+            assistant = self._current_session_messages[-1]
+            calls = [call for call in assistant.get("tool_calls", ()) if call["id"] in self._batch]
+            if len(calls) != count:
+                return
+            batch = [self._batch[call["id"]] for call in calls]
+            messages = [*self._current_session_messages[:-1], {**assistant, "tool_calls": calls}]
+
+        def current():
+            # 并发返回和主线程排队都可能让恢复副本滞后于整批或下一段正文。
+            with self._lock:
+                return (
+                    len(self._batch) == count
+                    and self._current_session_messages[-1] is assistant
+                    and not self._cancelled()
+                )
+
+        try:
+            from .dependencies import pipeline_api
+
+            rows = pipeline_api.ContextPipeline().ingest_tool_results(
+                batch, self._llm_config, session_id=self.session_id
+            )
+            if [r.get("tool_call_id") for r in rows] == [c["id"] for c in calls] and current():
+                self.tool_checkpoint.emit([*messages, *rows], current)
+        except Exception:
+            # 扩展失败不能打断实际工具执行。收齐后按原流程对完整批次执行入库策略。
+            logger.exception("并行工具结果的临时恢复副本保存失败")
+
     def _emit(self, event):
         if self._cancelled():
             return
@@ -692,8 +746,7 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                     }
                 )
             self._current_tool_calls = {call["id"]: call for call in calls}
-            review = self._session_events.review
-            if review and review.readback:
+            if self._session_events.readback_only:
                 registry = tools_registry()
                 for call in calls:
                     entry = registry.get(registry.resolve_forwarded_call(call)["function"]["name"])
@@ -703,8 +756,12 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
             msg = {"role": "assistant", "content": text or self._partial, "_turn_id": self._session_events.turn_id}
             if event.get("activity"):
                 msg["_context_activity"] = event["activity"]
-            if event.get("reasoning"):
-                msg["reasoning_content"] = event["reasoning"]
+            reasoning = event.get("reasoning")
+            if not reasoning and self.tool_checkpoint.has_listeners():
+                # 部分运行时在流式阶段发过思考，结束事件不再重复携带。
+                reasoning = self._get_reasoning_content()
+            if reasoning:
+                msg["reasoning_content"] = reasoning
             msg["_output_phase"] = "stop_continuation" if self._continuation else ("process" if calls else "final")
             if calls:
                 msg["tool_calls"] = calls
@@ -792,15 +849,15 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                 self._batch[cid] = row
                 # 在锁内确定唯一的收尾者，避免并发结果在观测回调后重复提交整批。
                 batch_ready = not self._calls
+                completed = len(self._batch)
             if self._observation:
                 self._observation.result(ok)
             if batch_ready:
                 # 卡片按完成时间刷新，持久化、审计投影与下一轮推理按模型原始顺序配对。
                 batch = [self._batch[key] for key in self._current_tool_calls]
                 events = self._session_events
-                for observer in (events.evidence, events.review):
-                    if observer:
-                        observer.observe(batch)
+                if events.evidence:
+                    events.evidence.observe(batch)
                 from .dependencies import pipeline_api
 
                 ContextPipeline = pipeline_api.ContextPipeline
@@ -819,11 +876,16 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                 if self.options.get("checkpoint_tools"):
                     # 工具结果已按原调用顺序配齐，不能让恢复后的历史出现悬空调用。
                     self.finished_with_messages.emit(list(self._current_session_messages))
+                elif self.tool_checkpoint.has_listeners():
+                    # 桌面只交给执行端保存，不能把工具中间步骤广播为整轮结束。
+                    self._checkpoint_completed_batch()
                 self.tool_messages.update((row["tool_call_id"], row) for row in rows)
                 if self._client:
                     self._client.observe_results(batch)
                 self._progress.record(batch)
                 self._failure_reason = self._progress.failure_limit(batch)
+            elif not self.options.get("checkpoint_tools") and self.tool_checkpoint.has_listeners():
+                self._checkpoint_open_batch(completed)
             self.tool_result_received.emit(
                 cid,
                 name,
@@ -887,7 +949,11 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
     def get_interrupted_messages(self):
         with self._lock:
             messages = list(self._current_session_messages)
-            if partial := self._partial:
+            partial = self._partial
+            if self.tool_checkpoint.has_listeners() and (reasoning := self._get_reasoning_content()):
+                # 桌面中断收尾也会覆盖本版的流式片段。单独保留思考，不能把它拼进正文。
+                messages.append(dict(role="assistant", content=partial, reasoning_content=reasoning, _partial=True))
+            elif partial:
                 messages.append(dict(role="assistant", content=partial))
             if self._calls or self._batch:
                 for cid in self._current_tool_calls:

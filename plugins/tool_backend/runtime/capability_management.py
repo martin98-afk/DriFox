@@ -28,9 +28,10 @@ def set_management_enabled(cfg, enabled):
     # 注册失败时保持关闭，旧会话及已排队操作也会复核授权。
     cfg.set(cfg.ai_capability_management, False, save=True)
     registry = ToolRegistry.get_instance()
-    entry = registry.get("manage_capabilities")
-    if entry and entry.source == "plugin:capability-manager":
-        registry.unregister(entry.name)
+    for name in ("manage_capabilities", "manage_settings"):
+        entry = registry.get(name)
+        if entry and entry.source == "plugin:capability-manager":
+            registry.unregister(entry.name)
     logger.warning("[能力管理] 接管工具未能正常加载，已关闭 AI 接管")
 
 
@@ -93,7 +94,9 @@ def _apply(cfg, req, denied):
                 ],
             )
         if kind in ("", "skill"):
-            section("常用技能", [] if "skill" in denied else cfg.llm_enabled_skills.value or [])
+            skills = [] if "skill" in denied else _listed_skills(cfg, name, denied)
+            section("常用技能", skills)
+            result["本页可由 AI 移出的技能"] = [n for n in result["常用技能"] if state.get(f"skill:{n}") == "pinned"]
         if kind in ("", "hook"):
             section("自定义钩子", _hook_inventory(state, name))
             result["钩子操作"] = (
@@ -124,7 +127,7 @@ def _apply(cfg, req, denied):
     elif kind == "tool" and action in ("enable", "disable"):
         message = _toggle_tool(cfg, state, name, action == "enable")
     elif kind in ("tool", "skill") and action in ("pin", "unpin"):
-        message = _favorite(cfg, state, kind, name, action == "pin")
+        message = _favorite(cfg, state, kind, name, action == "pin", denied)
     else:
         raise ValueError("工具和技能用 pin/unpin，工具和钩子用 enable/disable，保存钩子用 save。")
     state["last"] = message
@@ -132,7 +135,19 @@ def _apply(cfg, req, denied):
     return message
 
 
-def _favorite(cfg, state, kind, name, pin):
+def _listed_skills(cfg, name, denied):
+    # 常用项存短名。仅查询或限制带插件前缀的名称时才需读取已安装技能目录。
+    hidden = set(denied)
+    if ":" in name or any(":" in key for key in hidden):
+        from ..dependencies import base_resources
+
+        aliases = {s["qualified_name"]: s["name"] for s in base_resources.get_local_skills() if s.get("qualified_name")}
+        hidden.update(short for alias, short in aliases.items() if alias in denied)
+        name = aliases.get(name, name)
+    return [n for n in cfg.llm_enabled_skills.value or [] if n not in hidden and (not name or n == name)]
+
+
+def _favorite(cfg, state, kind, name, pin, denied):
     from ..toolkit.registry import ToolRegistry
     from ..dependencies import base_resources
 
@@ -142,6 +157,8 @@ def _favorite(cfg, state, kind, name, pin):
         if not match:
             raise ValueError("仅可收藏已安装的全局技能，请通过 manage_skill 查询准确名称。")
         name = match["name"]
+        if name in denied or match.get("qualified_name") in denied:
+            raise ValueError("当前角色不可管理该技能。")
         if state.get(f"skill:{name}") == "manual":
             raise ValueError("该技能由用户手动设置，请保留当前选择。")
         item, label = cfg.llm_enabled_skills, "常用技能"

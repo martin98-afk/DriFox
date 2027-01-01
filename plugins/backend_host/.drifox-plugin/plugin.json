@@ -32,6 +32,9 @@
     }
   },
   "reload_paths": {
+    "desktop_ipc.py": [
+      "services"
+    ],
     "writer_lifetime.py": [
       "services"
     ],

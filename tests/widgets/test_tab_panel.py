@@ -42,6 +42,44 @@ class TestTabPanel:
         assert hasattr(panel._personal_account_row, "_settings_btn")
         assert panel._personal_account_row._settings_btn is not None
 
+    @pytest.mark.parametrize("update_before_collapse", [False, True])
+    def test_collapsed_sidebar_shows_download_above_avatar(self, panel, qtbot, update_before_collapse):
+        row = panel._personal_account_row
+        button = row._update_btn
+        avatar = row._avatar
+        update = {"version": "99.0.0"}
+        row._on_update_available_changed(update if update_before_collapse else None)
+
+        # 宿主通常在宽度过渡期间抑制自动展开；此处直接驱动折叠状态。
+        panel._auto_collapse_suppressed = True
+        panel.show()
+        panel.set_collapsed(True)
+        panel.resize(46, 500)
+        assert panel._collapsed
+        if not update_before_collapse:
+            assert button.isHidden()
+            row._on_update_available_changed(update)
+
+        qtbot.waitUntil(button.isVisible)
+        qtbot.waitUntil(lambda: button.geometry().bottom() < avatar.geometry().top())
+        assert abs(button.geometry().center().x() - avatar.geometry().center().x()) <= 1
+        assert row.rect().contains(button.geometry())
+        assert row._settings_btn.isHidden()
+        assert row._name_label.isHidden()
+
+        panel.set_collapsed(False)
+        panel.resize(260, 500)
+        qtbot.waitUntil(lambda: avatar.geometry().right() < button.geometry().left())
+        assert button.isVisible()
+        assert row._settings_btn.isVisible()
+
+        panel.set_collapsed(True)
+        panel.resize(46, 500)
+        qtbot.waitUntil(lambda: button.geometry().bottom() < avatar.geometry().top())
+        row._on_update_available_changed(None)
+        assert button.isHidden()
+        assert avatar.isVisible()
+
     def test_initial_state(self, panel):
         assert panel.count == 0
         assert panel.active_index == -1
@@ -100,16 +138,16 @@ class TestTabPanel:
         batch_install_hover_tooltips(panel)
         assert not item._icon_widget.findChildren(_HoverTooltipFilter)
         assert item._icon_widget.toolTip() == "标题 19\n正在生成…"
-        item.eventFilter(item._icon_widget, QEvent(QEvent.Enter))
+        item.enterEvent(QEvent(QEvent.Enter))
         timer = item._hover_timer
-        assert timer.interval() == 800 and timer.isActive()
-        item.eventFilter(item._icon_widget, QEvent(QEvent.Leave))
+        assert timer.interval() == 350 and timer.isActive()
+        item.leaveEvent(QEvent(QEvent.Leave))
         assert not timer.isActive()
         item._hover_card = MagicMock()
-        item.eventFilter(item._icon_widget, QEvent(QEvent.Leave))
+        item.leaveEvent(QEvent(QEvent.Leave))
         assert item._hover_timer is timer and timer.interval() == 140 and timer.isActive()
-        item.eventFilter(item._icon_widget, QEvent(QEvent.Enter))
-        assert timer.interval() == 800 and timer.isActive()
+        item.enterEvent(QEvent(QEvent.Enter))
+        assert timer.interval() == 350 and timer.isActive()
         item._suppress_hover_card()
         assert not timer.isActive()
         item._hover_card.hide_card.assert_called_once()

@@ -121,6 +121,38 @@ def available(session: str):
     return result
 
 
+def _request_identity(name, args, folder, host):
+    """拒绝与失败去重只收紧重试，绝不用这个标识放行工具。"""
+    if name in host and name == "bash":
+        return args.get("command")
+    if name in host and name in SOURCES["plugin:system-core"] and folder:
+        # 相对 / 绝对路径和解释文案都可变；认准目标和实际参数。
+        path = args.get("path") or "."
+        if isinstance(path, str):
+            try:
+                target = os.path.normcase(os.path.abspath(Path(folder).expanduser() / Path(path).expanduser()))
+            except OSError, RuntimeError, ValueError:
+                return args
+            return dict({k: v for k, v in args.items() if k != "description"}, path=str(target))
+    return args
+
+
+def _file_detail(name, args, cwd):
+    # 目标始终排在正文之前，路径中的控制字符不能另起一行伪装成审批说明。
+    path = args.get("path") or "."
+    display = json.dumps(path, ensure_ascii=False)
+    if isinstance(path, str):
+        display = display[1:-1]
+    title = f"工作目录  {cwd}\n目标路径  {display}"
+    rest = {k: v for k, v in args.items() if k != "path"}
+    if name == "write" and isinstance(rest.get("content"), str):
+        content = rest.pop("content")
+        if rest:
+            title += "\n参数  " + json.dumps(rest, ensure_ascii=False)
+        return f"{title}\n写入正文（{len(content):,} 字符）\n{content}"
+    return title + ("\n参数  " + json.dumps(rest, ensure_ascii=False) if rest else "")
+
+
 class Session:
     """每个成员独立使用一个执行器，保留本轮 read/grep 的快照供 edit 校验。"""
 
@@ -193,8 +225,7 @@ class Session:
         if name not in {tool["function"]["name"] for tool in tools}:
             return ToolFailure("工具未授权"), (name, "")
         token.check_tool()
-        # 改写用途说明或超时不能重新申请已拒绝的同一条命令。
-        identity = args.get("command") if name == "bash" and name in host else args
+        identity = _request_identity(name, args, workspace if name in host else folder, host)
         signature = (name, json.dumps(identity, sort_keys=True, ensure_ascii=False))
         with self._approval_lock:
             if signature in self._refused:
@@ -252,9 +283,8 @@ class Session:
         cwd = Path(folder).expanduser().resolve(strict=True)
         if not cwd.is_dir():
             raise ValueError("工作目录不存在，请检查 Bot 设置")
-        # 一般读请求直接展示位置；复杂参数原样保留，避免省略命令或写入内容。
-        if name in {"list", "read", "scan_repo"} and args.keys() <= {"path"}:
-            detail = f"工作目录  {cwd}\n目标路径  {args.get('path') or '.'}"
+        if name in SOURCES["plugin:system-core"] and name != "bash":
+            detail = _file_detail(name, args, cwd)
         else:
             detail = f"工作目录  {cwd}\n" + json.dumps(args, ensure_ascii=False)
         if name == "bash":
@@ -310,7 +340,23 @@ def _execute_local(name, args, tools, folder, ask, token):
     if name not in {s["function"]["name"] for s in tools} or not isinstance(args, dict):
         return ToolFailure("工具未授权或参数错误")
     if name == "ask_user":
-        return ask(name, str(args["question"])) or ToolFailure("用户未回答")
+        text = str(args["question"]).strip()
+        if not text:
+            return ToolFailure("请提供问题")
+        options = args.get("options")
+        if options:
+            if (
+                not isinstance(options, list)
+                or not 2 <= len(options) <= 6
+                or not all(isinstance(x, str) and 0 < len(x.strip()) <= 100 for x in options)
+            ):
+                return ToolFailure("请提供 2 至 6 个简短的文字选项")
+            choices = [x.strip() for x in options]
+            if len(set(choices)) != len(choices):
+                return ToolFailure("选项不能重复")
+            card = dict(text=text, choices=choices, multiSelect=args.get("multiSelect") is True)
+            return ask(name, card) or ToolFailure("用户未回答")
+        return ask(name, text) or ToolFailure("用户未回答")
     if name == "ask_form":
         labels = list(dict.fromkeys(s.strip() for s in str(args["labels"]).splitlines() if s.strip()))
         if not 1 <= len(labels) <= 6:

@@ -377,6 +377,38 @@ def test_scaffold_protects_existing_code_and_checker_never_executes(tmp_path):
     assert result.returncode != 0 and "bad_import" in result.stderr
 
 
+@pytest.mark.parametrize(
+    ("ready_at", "content_at", "error"),
+    [(10.5, 17.0, ""), (None, None, "握手超时"), (10.5, None, "#root 为空")],
+)
+def test_web_preview_waits_for_cold_start_then_checks_content(monkeypatch, ready_at, content_at, error):
+    from types import SimpleNamespace
+
+    wait = runpy.run_path(str(UI / "scripts/preview_ui.py"))["wait_for_page"]
+    elapsed = 0.0
+
+    def query(script, callback):
+        callback(content_at is not None and elapsed >= content_at)
+
+    page = SimpleNamespace(runJavaScript=query)
+    widget = SimpleNamespace(view=SimpleNamespace(page=lambda: page), _ready=False)
+
+    def advance(ms):
+        nonlocal elapsed
+        elapsed += ms / 1000
+        widget._ready = ready_at is not None and elapsed >= ready_at
+
+    monkeypatch.setitem(wait.__globals__, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setitem(wait.__globals__, "wait_ms", advance)
+    if error:
+        with pytest.raises(RuntimeError, match=error):
+            wait(widget)
+    else:
+        wait(widget)
+        assert elapsed >= content_at
+    assert elapsed < 25
+
+
 @pytest.mark.parametrize(("mode", "position"), [("native", "completion"), ("web", "window")])
 def test_preview_cli_real_render_and_revision_history(tmp_path, mode, position):
     from PyQt5.QtGui import QImage

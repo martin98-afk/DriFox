@@ -82,6 +82,16 @@ def test_reload_cannot_starve_collection(startup):
     callback.assert_called_once_with()
 
 
+def test_between_turns_keeps_gc_budget_until_deadline_without_freezing(startup, qtbot):
+    window, _, timer, _, advance, callback = startup
+    window._message_batch = [["question"]]
+    advance(400)
+    assert timer.interval() == timer.QUIET_MS
+    with qtbot.waitSignal(timer.destroyed):
+        advance(timer.MAX_WAIT_MS)
+    callback.assert_not_called()
+
+
 def test_streaming_has_bounded_delay(startup):
     window, _, timer, _, advance, callback = startup
     window._is_streaming = True

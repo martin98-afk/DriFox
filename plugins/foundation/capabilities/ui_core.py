@@ -436,6 +436,12 @@ def _secret_write(host: Any, ctx: Any):
 _NET_HTTP_MAX_BYTES = 10 * 1024 * 1024
 
 
+def _local_speech(host: Any, ctx: Any):
+    from .local_speech import local_speech
+
+    return local_speech
+
+
 def _net_http(host: Any, ctx: Any):
     """通用 HTTP(S) 请求（数据外发）。
 
@@ -517,6 +523,7 @@ def register(registry) -> None:
     registry.register("secret.read", _secret_read, surface="ui", owner="foundation")
     registry.register("secret.write", _secret_write, surface="ui", owner="foundation")
     registry.register("net.http", _net_http, surface="ui", owner="foundation")
+    registry.register("speech.local", _local_speech, surface="ui", owner="foundation")
     registry.register("task.background", _task_background, surface="ui", owner="foundation")
     registry.register("task.compute", _task_compute, surface="ui", owner="foundation")
     registry.register("plugin.config.read", _plugin_config_read, surface="ui", owner="foundation")

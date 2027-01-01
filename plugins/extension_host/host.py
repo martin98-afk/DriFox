@@ -53,19 +53,23 @@ class _ReloadBatch:
         return self.current is not None or bool(self.targets)
 
 
-def _discover_with_tool_preparation(pm, app_data_dir):
+def _discover_with_tool_preparation(pm, app_data_dir, *, runtime_batch=None):
     """扫描期间只启动编译器，插件通过启用和加载门禁后再提交目录。"""
-    from .loaders.tool_preflight import prepare_startup, warm_frozen_compiler
+    from .loaders.tool_preflight import prepare_startup, startup_compiler, warm_frozen_compiler
 
     discovered = threading.Event()
     ready = threading.Event()
-    directories = ()
+    directories = runtime_dirs = ()
 
     def prepare():
         warm_frozen_compiler(startup=True)
         # 只在工作线程等扫描结果。取消启动时交付空目录，照常回收编译器。
         discovered.wait()
-        prepare_startup(directories, ready)
+        if runtime_batch is None:
+            prepare_startup(directories, ready)
+        else:
+            with startup_compiler(runtime_batch):
+                prepare_startup(directories, runtime=runtime_dirs)
 
     try:
         threading.Thread(target=prepare, daemon=True, name="startup-tool-compiler").start()
@@ -73,8 +77,27 @@ def _discover_with_tool_preparation(pm, app_data_dir):
         ready.set()
         logger.debug("[PluginHost] 预编译线程不可用，沿用同步工具加载", exc_info=True)
     try:
-        yield from pm.initialize_steps(app_data_dir, background=True)
-        directories = tuple(p.path for p in pm.get_enabled_plugins() if not p.load_blocked)
+        if runtime_batch is None:
+            yield from pm.initialize_steps(app_data_dir, background=True)
+        else:
+            pm.initialize(app_data_dir)
+        active = tuple(p for p in pm.get_enabled_plugins() if not p.load_blocked)
+        directories = tuple(p.path for p in active)
+        if runtime_batch is not None:
+            try:
+                from drifox_zero.loaders.registration import registrations
+
+                # 只为执行端准备实际选中的入口。注册仍由组件加载器按原次序完成。
+                runtime_dirs = tuple(
+                    p.path / component
+                    for component, (_, spec) in registrations().items()
+                    if "registry" in spec
+                    for p in active
+                    if p.has_component(component) and pm.is_component_enabled(p.name, component)
+                )
+            except Exception:
+                # 预测失败不能阻断启动，正式加载时再逐项检查当前启用状态。
+                logger.debug("[PluginHost] 运行时入口将按需编译", exc_info=True)
     finally:
         discovered.set()
     return ready
@@ -387,6 +410,7 @@ class PluginHostService:
         if registry := getattr(self, "_stopped_registry", None):
             registry.reopen()
             self._stopped_registry = None
+        runtime_batch = None
         try:
             from .managers.plugin_manager import PluginManager
             from .dependencies import base_paths
@@ -399,17 +423,13 @@ class PluginHostService:
             _scan_t0 = time.perf_counter()
             if desktop:
                 tools_ready = yield from _discover_with_tool_preparation(pm, app_data_dir)
+            elif eager:
+                runtime_batch = threading.Event()
+                yield from _discover_with_tool_preparation(pm, app_data_dir, runtime_batch=runtime_batch)
+                tools_ready = None
             else:
                 tools_ready = None
                 pm.initialize(app_data_dir)
-                if eager:
-                    from .loaders.tool_preflight import prepare_startup
-
-                    roots = tuple(p.path for p in pm.get_enabled_plugins() if not p.load_blocked)
-                    try:
-                        threading.Thread(target=prepare_startup, args=(roots,), daemon=True, name="tool-preflight").start()
-                    except RuntimeError:
-                        logger.debug("工具将按需编译")
             logger.debug(f"[StartupMark] plugin_scan 耗时 {(time.perf_counter() - _scan_t0) * 1000:.0f}ms")
 
             from drifox_zero.loaders.service_loader import start_services
@@ -508,6 +528,12 @@ class PluginHostService:
             if eager:
                 raise
             logger.error(f"[PluginHost] PluginManager 初始化失败: {e}")
+        finally:
+            # 执行端没有「首窗完成」通知。成功和异常退出都不能留下本轮未领取的代码。
+            if runtime_batch is not None:
+                from .loaders.tool_preflight import finish_startup
+
+                finish_startup(runtime_batch)
 
     def _defer_non_critical_plugin_init(self, pm):
         """非关键插件初始化：主题/LSP/热更新，延迟执行不阻塞 UI。

@@ -1,5 +1,7 @@
 """撤回、重放和原地更新历史时的消息一致性。"""
 
+from copy import deepcopy
+
 import pytest
 
 from plugins.session_backend.core.conversation.chat_session import ChatSession
@@ -121,6 +123,15 @@ def test_invalid_optional_metadata_does_not_block_reopening_text(field, value):
     assert consolidate_messages([raw]) == [{"role": "assistant", "content": "可恢复正文"}]
 
 
+@pytest.mark.parametrize("role", ["user", "assistant"])
+@pytest.mark.parametrize("marker", [[], {"name": "unknown"}])
+def test_invalid_legacy_hook_marker_does_not_block_reopening_the_conversation(role, marker):
+    messages = [{"role": role, "content": "保留这段内容", "_hook_event": marker}, {"role": "user", "content": "下一条"}]
+    session = ChatSession(messages=messages)
+    assert [item["content"] for item in session.messages] == ["保留这段内容", "下一条"]
+    assert "_hook_event" not in session.messages[0]
+
+
 def test_withdrawal_listener_cannot_reinsert_the_same_request():
     service = ConversationService()
     seen = []
@@ -136,5 +147,110 @@ def test_withdrawal_listener_cannot_reinsert_the_same_request():
         assert service.edit_followup("s", "q")
         assert seen == [""]
         assert service.pending_count("s") == 0
+    finally:
+        service.forget_session("s")
+
+
+@pytest.mark.parametrize("event", [ev.STREAM_CHUNK, ev.RUN_FINISHED, ev.QUESTION_REQUESTED, ev.PERMISSION_REQUESTED])
+def test_each_subscriber_gets_its_own_event(event):
+    received = []
+    service = ConversationService(dispatcher=lambda *_: None)
+    service.send("s", "问题", request_id="r")
+
+    def annotate(_sid, item):
+        item["type"] = "界面已处理"
+        item.pop("request_id", None)
+        if "arguments" in item:
+            item["arguments"]["files"].append("仅本窗口")
+        if "questions" in item:
+            item["questions"][0]["options"].clear()
+
+    data = {
+        ev.QUESTION_REQUESTED: {"questions": [{"options": ["甲", "乙"]}]},
+        ev.PERMISSION_REQUESTED: {"arguments": {"files": ["原文"]}},
+        ev.STREAM_CHUNK: {"text": "回复"},
+        ev.RUN_FINISHED: {"ok": True},
+    }[event]
+    expected = deepcopy(data)
+    service.subscribe("s", annotate)
+    service.subscribe("s", lambda sid, item: received.append(item))
+    try:
+        result = service.publish("s", event, data)
+        assert [row["type"] for row in received] == [event]
+        assert result["type"] == event and result["request_id"] == "r"
+        assert data == expected
+        for key, value in expected.items():
+            assert received[0][key] == result[key] == value
+        if event in (ev.QUESTION_REQUESTED, ev.PERMISSION_REQUESTED):
+            pending = service.snapshot("s")["pending"]
+            assert all(pending[key] == value for key, value in expected.items())
+    finally:
+        service.forget_session("s")
+
+
+@pytest.mark.parametrize("source", ["payload", "result", "listener", "snapshot", "subscriber"])
+def test_question_options_remain_intact_across_views(source):
+    service = ConversationService(dispatcher=lambda *_: None)
+    service.send("s", "问题")
+    seen = {}
+
+    def asked(_sid, event, data):
+        if event == "asked":
+            seen["listener"] = data
+
+    service.add_question_listener(asked)
+    service.subscribe("s", lambda sid, item: seen.update(subscriber=item))
+    try:
+        seen["payload"] = {"call_id": "a", "questions": [{"question": "选择", "options": ["甲", "乙"]}]}
+        seen["result"] = service.publish("s", ev.QUESTION_REQUESTED, seen["payload"])
+        seen["snapshot"] = service.frontend_snapshot("s")["pending"]
+        seen[source]["questions"][0]["options"].pop()
+        assert service.snapshot("s")["pending"]["questions"][0]["options"] == ["甲", "乙"]
+        for name, row in seen.items():
+            if name != source:
+                assert row["questions"][0]["options"] == ["甲", "乙"]
+    finally:
+        service.forget_session("s")
+
+
+def test_reentrant_publish_result_cannot_edit_the_next_delivery():
+    service = ConversationService(dispatcher=lambda *_: None)
+    received = []
+
+    def next_event(sid, event):
+        if event["type"] == ev.RUN_STARTED:
+            data = {"call_id": "c", "arguments": {"items": ["甲"]}}
+            result = service.publish(sid, ev.TOOL_STARTED, data)
+            data["arguments"]["items"].append("后改")
+            result["arguments"]["items"].clear()
+            result["type"] = "已看"
+
+    service.subscribe("s", next_event)
+    service.subscribe("s", lambda sid, item: received.append(item))
+    try:
+        service.send("s", "操作")
+        assert [row["type"] for row in received] == [ev.RUN_STARTED, ev.TOOL_STARTED]
+        assert received[-1]["arguments"] == {"items": ["甲"]}
+    finally:
+        service.forget_session("s")
+
+
+def test_event_structures_keep_local_aliases_without_copying_plugin_handles():
+    import threading
+
+    service = ConversationService(dispatcher=lambda *_: None)
+    service.send("s", "问题")
+    lock = threading.Lock()
+    options = [{"label": "甲"}]
+    meta = {"items": options, "also": options, "handle": lock}
+    meta["self"] = meta
+    try:
+        result = service.publish("s", ev.QUESTION_REQUESTED, {"call_id": "c", "extra": meta})
+        result["extra"]["items"][0]["label"] = "回写"
+        snapshot = service.frontend_snapshot("s")["pending"]["extra"]
+        assert snapshot["items"] == options == [{"label": "甲"}]
+        assert snapshot["items"] is snapshot["also"] and snapshot["items"] is not options
+        assert snapshot["self"] is snapshot
+        assert snapshot["handle"] is lock
     finally:
         service.forget_session("s")

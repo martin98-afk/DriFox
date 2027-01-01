@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import partialmethod
+from copy import deepcopy
 from types import SimpleNamespace
 from weakref import WeakMethod, proxy, ref
 
@@ -29,6 +30,13 @@ def _slot(fn):
                 return target(*args, **kwargs)
 
     return invoke
+
+
+def display_state(backend, sid):
+    """后台会话或旧连接没有当前窗口的投影，调用方沿用权威查询。"""
+    if isinstance(backend, SessionClient):
+        return backend.display_state(sid)
+    return {}
 
 
 class SessionList:
@@ -192,14 +200,55 @@ class SessionClient(QObject):
             self._detach()
 
     def _send(self, action, *args, **kwargs):
+        self.__dict__.pop("_activation_projection", None)
         if action in ("send_message_to_engine", "send_to_session", "deliver_internal_message", "execute_skill"):
             if self._controller is not None:
                 self._transport.command(self._key, "permissions", self._controller.snapshot())
         return self._transport.command(self._key, action, *args, **kwargs)
 
+    def install_activation_projection(self, receipt):
+        self._activation_projection = receipt
+
+    def clear_activation_projection(self, receipt):
+        if self.__dict__.get("_activation_projection") is receipt:
+            self.__dict__.pop("_activation_projection", None)
+
+    def _valid_activation_projection(self):
+        receipt = self.__dict__.get("_activation_projection")
+        if not receipt or not self._key:
+            return None
+        if not self._transport.state(
+            self._key, "navigation_projection_current", receipt["session_id"], receipt["view_revision"]
+        ):
+            self.clear_activation_projection(receipt)
+            return None
+        return receipt
+
+    def activation_hint(self, name):
+        receipt = self._valid_activation_projection()
+        return receipt["projection"].get(name) if receipt else None
+
     def _read(self, name, *args, **kwargs):
         if self._key:
+            if receipt := self._valid_activation_projection():
+                projection = receipt["projection"]
+                if not args and not kwargs and name in projection["simple"]:
+                    return deepcopy(projection["simple"][name])
+                if not kwargs and args == (receipt["session_id"],):
+                    if name == "session_snapshot":
+                        return deepcopy(projection["snapshot"])
+                    if name == "runner":
+                        return deepcopy(projection["runner"])
+                    if name == "is_session_pinned" and "pinned" in projection:
+                        return bool(projection["pinned"])
+                    if name == "worker" and "worker" in projection:
+                        return deepcopy(projection["worker"])
+                if name == "worker" and args == (receipt["session_id"],) and kwargs == {"details": "retry"} and "retry" in projection:
+                    return deepcopy(projection["retry"])
             return self._transport.state(self._key, name, *args, **kwargs)
+
+    def display_state(self, sid):
+        return self._read("display", sid) or {}
 
     selected_session_id = property(lambda self: self._read("selected"))
     owned_session_ids = property(lambda self: self._read("owned"))
@@ -259,6 +308,9 @@ class SessionClient(QObject):
 
     def edit_session(self, session, operation, **values):
         return self._send("edit_session", session.session_id, operation, **values)
+
+    def commit_generated_title(self, sid, title, done):
+        self._transport.command(self._key, "commit_generated_title", done, sid, title)
 
     edit_queued = partialmethod(_send, "edit_queued")
 
@@ -323,6 +375,23 @@ class SessionClient(QObject):
 
     def restore_history(self, sid, *, ticket=None):
         return self._send("restore_history", sid, ticket=ticket)
+
+    def supports_history_activation(self):
+        return self._read("supports_history_activation") is True
+
+    def query_history_pinned(self, sid, settled):
+        return self._transport.command(self._key, "query_history_pinned", settled, sid)
+
+    def query_team_watch(self, watched, settled):
+        return self._transport.command(self._key, "query_team_watch", settled, watched)
+
+    def activate_history_async(self, sid, *, expected_session_id, navigation, ticket, settled, dirty=False, pinned=False, workdir_hint=None, temporary_target=False):
+        return self._transport.command(
+            self._key, "submit_history_activation", settled, sid,
+            expected_session_id=expected_session_id, navigation=navigation, ticket=ticket, dirty=dirty, pinned=pinned,
+            workdir_hint=workdir_hint, temporary_target=temporary_target,
+            permission_snapshot=self._controller.snapshot() if self._controller is not None else None,
+        )
 
     resolve_session_for_runner = partialmethod(_read, "resolve_session_for_runner")
     session_by_id = partialmethod(_read, "session_by_id")

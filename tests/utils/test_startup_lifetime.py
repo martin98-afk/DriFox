@@ -22,6 +22,145 @@ class _Shell(QObject):
         return self
 
 
+@pytest.mark.parametrize("order", ["modules_first", "services_first", "close", "destroy"])
+def test_window_imports_observe_both_startup_gates(qapp, qtbot, monkeypatch, order):
+    parent = _Shell()
+    callbacks = []
+    calls = []
+
+    def queue_io(owner, work, done, failed, **kwargs):
+        assert owner is parent and work is preheat.warm_render_imports
+        callbacks.append(done)
+
+    def modules():
+        calls.append("import")
+        yield None
+        calls.append("ready")
+
+    monkeypatch.setattr(preheat, "run_startup_io", queue_io)
+    steps = preheat.prepare_window_modules(parent, modules)
+    if order == "modules_first":
+        callbacks.pop()()
+        qtbot.waitUntil(lambda: calls == ["import", "ready"])
+    preheat.run_startup_steps(parent, steps, lambda: calls.append("construct"))
+    if order != "modules_first":
+        gate = parent.findChild(preheat.StartupReady)
+        assert gate is not None
+        qtbot.waitUntil(lambda: gate.receivers(gate._released) > 0)
+        assert not calls
+        callbacks.pop()()
+        if order in ("close", "destroy"):
+            if order == "destroy":
+                sip.delete(parent)
+            else:
+                parent._opening_database = False
+            qtbot.wait(30)
+            assert not calls
+            return
+    qtbot.waitUntil(lambda: "construct" in calls)
+    assert calls == ["import", "ready", "construct"]
+
+
+def test_cancelled_window_import_wait_can_be_collected_before_qt_teardown(qapp, qtbot, monkeypatch):
+    # 同时存在父窗、就绪信号和挂起的生成器时，GC 可能先清掉子对象的 Python 字段。
+    callbacks = []
+    calls = []
+
+    def queue_io(owner, work, done, failed, **kwargs):
+        callbacks.append(done)
+
+    def start():
+        parent = _Shell()
+        ref = weakref.ref(parent)
+        modules = preheat.prepare_window_modules(parent, lambda: iter(()))
+
+        def waiting():
+            try:
+                yield from modules
+            finally:
+                calls.append("closed")
+
+        preheat.run_startup_steps(parent, waiting(), lambda: calls.append("unexpected"))
+        gate = parent.findChild(preheat.StartupReady)
+        qtbot.waitUntil(lambda: gate.receivers(gate._released) > 0)
+        callbacks.pop()()
+        parent._opening_database = False
+        qtbot.wait(20)
+        return ref
+
+    monkeypatch.setattr(preheat, "run_startup_io", queue_io)
+    owner = start()
+    gc.collect()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert owner() is None
+    assert calls == ["closed"]
+
+
+def test_repeated_startup_notification_advances_waiter_once(qapp, monkeypatch):
+    parent = _Shell()
+    scheduled, notifications, calls = [], [], []
+    monkeypatch.setattr(QTimer, "singleShot", lambda delay, fn: scheduled.append(fn))
+
+    def work():
+        yield notifications.append
+        calls.append("first")
+        yield notifications.append
+        calls.append("second")
+
+    preheat.run_startup_steps(parent, work(), lambda: calls.append("done"))
+    scheduled.pop()()
+    first = notifications[0]
+    first()
+    first()
+    assert calls == ["first"] and not scheduled
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    first()
+    notifications[1]()
+    assert len(scheduled) == 1
+    scheduled.pop()()
+    assert calls == ["first", "second", "done"]
+
+
+def test_cleanup_discards_callback_before_owner_is_destroyed(qapp):
+    from plugins.qt_frontend.dispatch import _OwnerCleanup
+
+    parent = QObject()
+    calls = []
+    callback = Mock(side_effect=lambda: calls.append("released"))
+    captured = weakref.ref(callback)
+    cleanup = _OwnerCleanup(parent, callback)
+    cleanup.run()
+    del callback
+    sip.delete(parent)
+    assert calls == ["released"]
+    assert captured() is None
+
+
+@pytest.mark.parametrize("second_fails", [False, True])
+def test_early_import_retries_once_after_services(qapp, qtbot, monkeypatch, second_fails):
+    parent = _Shell()
+    attempts = []
+
+    def modules():
+        attempts.append(threading.get_ident())
+        yield None
+        if second_fails or len(attempts) == 1:
+            raise ImportError("依赖未就绪")
+
+    monkeypatch.setattr(preheat, "run_startup_io", lambda owner, work, done, failed, **kwargs: failed())
+    steps = preheat.prepare_window_modules(parent, modules)
+    gate = parent.findChild(preheat.StartupReady)
+    assert gate is not None
+    qtbot.waitUntil(gate)
+    assert attempts == [threading.get_ident()]
+    if second_fails:
+        with pytest.raises(ImportError, match="依赖未就绪"):
+            list(steps)
+    else:
+        assert list(steps) == [None]
+    assert attempts == [threading.get_ident()] * 2
+
+
 def test_preheat_can_retry_and_skip_already_confirmed_store(monkeypatch):
     store = Mock(side_effect=[OSError(), None])
     queries = Mock()

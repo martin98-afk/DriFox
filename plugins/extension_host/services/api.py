@@ -18,7 +18,9 @@ def _config_schemas():
 def _plugin_management():
     from ..managers import plugin_manager
 
-    return exports(plugin_manager, "core_plugin_names", "runtime_snapshots", has_tool_register="_has_tool_register")
+    return exports(
+        plugin_manager, "core_plugin_names", "runtime_snapshots", "merge_mcp_modes", has_tool_register="_has_tool_register"
+    )
 
 
 def _bind_imports(module, directory):

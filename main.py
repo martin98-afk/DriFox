@@ -60,6 +60,50 @@ if __name__ == "__main__" and sys.platform == "darwin":
 # Loguru 创建默认 stderr 输出时即读取此设置。异常栈局部变量可能含模型凭据。
 os.environ["LOGURU_DIAGNOSE"] = "NO"
 
+
+def _worker_cpus(allowed):
+    # 不扩展容器或启动器的 CPU 集合。小核数机器仅调整优先级。
+    if len(allowed) < 4:
+        return None
+    reserve = 2 if len(allowed) >= 12 else 1
+    return sorted(allowed)[:-reserve]
+
+
+def _schedule_backend() -> None:
+    """只调整桌面执行进程。在创建线程和工具子进程前设置，保留用户已有的较低优先级。"""
+    if os.environ.get("DRIFOX_BACKEND_SCHEDULING") == "0":
+        return
+    if sys.platform == "win32":
+        import psutil
+
+        try:
+            worker = psutil.Process()
+            if worker.nice() == psutil.NORMAL_PRIORITY_CLASS:
+                worker.nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+        except (psutil.Error, OSError):
+            pass
+        # 单个掩码无法代表跨处理器组的集合。拓扑未知时也仅调整优先级。
+        if 0 < (os.cpu_count() or 0) <= 64:
+            try:
+                worker = psutil.Process()
+                if cpus := _worker_cpus(worker.cpu_affinity()):
+                    worker.cpu_affinity(cpus)
+            except (psutil.Error, OSError, ValueError, AttributeError):
+                pass
+    elif sys.platform in ("darwin", "linux"):
+        try:
+            if os.getpriority(os.PRIO_PROCESS, 0) < 5:
+                os.setpriority(os.PRIO_PROCESS, 0, 5)
+        except (AttributeError, OSError):
+            pass
+    if sys.platform == "linux":
+        try:
+            if cpus := _worker_cpus(os.sched_getaffinity(0)):
+                os.sched_setaffinity(0, cpus)
+        except (AttributeError, OSError):
+            pass
+
+
 def main():
     from pathlib import Path
     from drifox_zero import configure
@@ -69,6 +113,7 @@ def main():
 
         with socket.socket(fileno=int(os.environ.pop("ZERO_PROCESS_FD"))) as channel:
             channel.set_inheritable(False)
+            _schedule_backend()
             configure(getattr(sys, "_MEIPASS", None) or Path(__file__).resolve().parent, mode="cli")
             from drifox_zero.application import launch
 

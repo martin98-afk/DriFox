@@ -40,6 +40,7 @@ from drifox_zero import sdk
 from drifox_zero.application import _resolve
 from drifox_zero.capabilities.bootstrap import ensure_registered, ensure_runtime
 from drifox_zero.capabilities.catalog import service_owner
+from drifox_zero.capabilities.registry import CapabilityRegistry
 from drifox_zero.distribution import bundled
 
 assert 'app' not in sys.modules
@@ -57,8 +58,22 @@ for name in sdk.__all__:
 for plugin, manifest in bundled().items():
     for cid in manifest['capabilities']:
         # 普通服务组件在 PluginManager 启动后才发布，运行时引导只装配分发服务。
-        if service_owner(cid) in bundled():
-            assert callable(_resolve(cid, plugin)), (plugin, cid)
+        owner = bundled().get(service_owner(cid))
+        if owner is None:
+            continue
+        # 未限定入口的分发服务仍逐项核对运行时。专属 UI 等契约在各自声明的入口核对。
+        contract = owner.get("service_contracts", {}).get(cid, {})
+        surfaces = contract.get("surfaces", ["runtime"])
+        assert surfaces, (plugin, cid)
+        for surface in surfaces:
+            if surface == "runtime":
+                assert callable(_resolve(cid, plugin)), (plugin, cid)
+            else:
+                ensure_registered(surface)
+                pool = CapabilityRegistry.get_instance().build_pool(
+                    host=None, surface=surface, plugin=plugin, declared={cid}
+                )
+                assert callable(pool[cid]), (plugin, cid, surface)
 assert 'app' not in sys.modules
 """
     subprocess.run(

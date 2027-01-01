@@ -568,19 +568,17 @@ def test_finish_streaming_force_dock_off_no_tools_still_docks_off():
 # ──────────────────────────────────────────────
 
 
-def test_ensure_rendered_syncs_streaming_false_for_finished_cards(qtbot, monkeypatch):
-    """已结束的卡片在两个渲染通道重建后都保持非流式状态。"""
-    for qt_renderer in (True, False):
-        monkeypatch.setattr(mc, "_should_use_qt_renderer", lambda *args, **kwargs: qt_renderer)
-        card = MessageCard(role="assistant", model_name="test")
-        qtbot.addWidget(card)
-        card._streaming = False
-        card._streaming_finished = True
-        card.show()
-        card.ensure_rendered()
-        assert isinstance(card.viewer, CodeWebViewer) != qt_renderer
-        assert card.viewer._streaming is False
-        card.hide()
+def test_ensure_rendered_syncs_streaming_false_for_finished_cards(qtbot):
+    """已结束的卡片重建后保持非流式状态。"""
+    card = MessageCard(role="assistant", model_name="test")
+    qtbot.addWidget(card)
+    card._streaming = False
+    card._streaming_finished = True
+    card.show()
+    card.ensure_rendered()
+    assert isinstance(card.viewer, CodeWebViewer)
+    assert card.viewer._streaming is False
+    card.hide()
 
 
 def test_on_js_ready_dock_sync_uses_python_streaming_flag():

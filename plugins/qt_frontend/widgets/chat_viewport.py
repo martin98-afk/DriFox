@@ -323,7 +323,9 @@ class ChatViewport(QWidgetItem):
             return
         layout = host.chat_layout
         margins = layout.contentsMargins()
-        top = self.top + max(self.TOP_FADE, self.search_gap + 8) if self.top else 0
+        # 全屏对话没有标题遮挡，仍需为打开的消息搜索栏留出空间。
+        search = self.search_gap + 8 if self.search_gap else 0
+        top = self.top + max(self.TOP_FADE, search) if self.top else search
         bottom = self.bottom + self.BOTTOM_GAP if self.bottom else 2
         if margins.top() != top or margins.bottom() != bottom:
             layout.setContentsMargins(margins.left(), top, margins.right(), bottom)

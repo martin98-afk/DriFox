@@ -9,7 +9,7 @@ from PyQt5.QtWidgets import QApplication, QPushButton, QScrollArea, QToolButton,
 
 from plugins.qt_frontend.utils.motion import Animations
 from plugins.qt_frontend.utils.appearance import get_icon
-from plugins.qt_frontend.widgets.custom_title_bar import _PageGridMenu
+from plugins.qt_frontend.widgets.custom_title_bar import SidebarPageButton, _PageGridMenu
 from plugins.qt_frontend.widgets.tab_panel import _PluginGridMenu
 
 
@@ -26,11 +26,25 @@ def _pages(count):
         SimpleNamespace(
             tab_id=i,
             page_icon=get_icon("工具"),
-            toolTip=lambda n=i: f"工作台 {n} · 很长的页面名称",
+            accessibleName=lambda n=i: f"工作台 {n} · 很长的页面名称",
             _closable=i != 0,
         )
         for i in range(count)
     ]
+
+
+def test_page_menu_uses_page_name_without_temporary_action_hint(anchor, qtbot):
+    page = SidebarPageButton("chat", "编码", anchor)
+    page.setToolTip("编码（展开会话列表）")
+    menu = _PageGridMenu(anchor, [page], "chat", lambda _: None, lambda _: None, host_width=350)
+    qtbot.addWidget(menu)
+    menu.popup(anchor.mapToGlobal(QPoint(5, 5)))
+    qtbot.waitExposed(menu)
+    current = menu.findChild(QToolButton, "pageGridCell")
+    assert current is not None
+    assert current.text() == current.toolTip() == page.accessibleName() == "编码"
+    assert page.toolTip() == "编码（展开会话列表）"
+    menu.close()
 
 
 def _plugins(count):

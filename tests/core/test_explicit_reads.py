@@ -673,9 +673,4 @@ def test_prefetched_edit_checks_acknowledgement_once(ready, tmp_path, monkeypatc
     assert "".join(streamed) == final
     changed = outcome == "fixed"
     assert (b"return 42" in (tmp_path / "a.py").read_bytes()) == changed
-    if changed:
-        assert final == "OK"
-    elif outcome == "blocked":
-        assert final == "无法修改，请确认。"
-    else:
-        assert "无法确认" in final
+    assert final == ("无法修改，请确认。" if outcome == "blocked" else "OK")

@@ -116,6 +116,21 @@ class _FakeScheduler:
 _CTX = {"session_id": "s1"}
 
 
+def test_timer_uses_host_capability_without_local_ui(monkeypatch):
+    tool = _load_tool()
+    monkeypatch.setattr(tool, "_resolve_scheduler", lambda: None)
+    calls = []
+
+    def scheduler_call(operation, **params):
+        calls.append((operation, params))
+        return []
+
+    ctx = dict(_CTX, capabilities={"service.qt_frontend:timer_scheduler": scheduler_call})
+    result = tool._timer_impl(ctx, action="list")
+    assert result.success, result.error
+    assert calls == [("list_tasks", {"session_id": _CTX["session_id"]})]
+
+
 def test_register_single_timer_tool():
     mod = _load_tool()
     registered = []

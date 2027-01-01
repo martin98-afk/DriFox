@@ -21,6 +21,7 @@
     "capabilities": [
         "ui.slots",
         "capability.manage",
+        "service.qt_frontend:desktop_configure",
         "config.read",
         "service.hook_service:hook_events",
         "service.extension_host:component_items",
@@ -30,7 +31,6 @@
         "service.foundation:settings",
         "service.qt_frontend:global_card_controller",
         "service.qt_frontend:registry",
-        "service.tool_service:capability_experience",
         "service.tool_service:capability_management",
         "service.tool_service:catalog",
         "service.tool_service:schemas",

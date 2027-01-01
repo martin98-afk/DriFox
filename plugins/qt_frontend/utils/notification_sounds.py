@@ -11,6 +11,8 @@ NOTIFICATION_SOUNDS = config_items.NOTIFICATION_SOUNDS
 _SOUND_DIR = Path(__file__).resolve().parents[1] / "resources" / "sounds"
 _WINDOWS = sys.platform == "win32"
 _windows_active = False
+_MAC = sys.platform == "darwin"
+_mac_sound = None
 _effect = None
 _pending = False
 
@@ -46,6 +48,45 @@ def _try_windows_sound(path: Path | None) -> bool:
     return False
 
 
+def _try_mac_sound(path: Path | None) -> bool:
+    """把音频设备的初始化和关闭留给系统播放器，Qt 只收异步退出通知。"""
+    global _mac_sound
+    from PyQt5 import sip
+    from PyQt5.QtCore import QProcess
+    from PyQt5.QtWidgets import QApplication
+
+    previous, _mac_sound = _mac_sound, None
+    if previous is not None:
+        try:
+            previous.kill()
+        except RuntimeError:
+            pass  # 原 QApplication 已释放播放器
+    if path is None or not Path("/usr/bin/afplay").is_file():
+        return False
+
+    app = QApplication.instance()
+    player = QProcess(app)
+    app.aboutToQuit.connect(player.kill)
+
+    def done(code=1):
+        global _mac_sound
+        current = _mac_sound is player
+        if current:
+            _mac_sound = None
+        # 应用拆卸时 QProcess 析构也会发 finished，此时包装对象可能已经失效。
+        if sip.isdeleted(player):
+            return
+        player.deleteLater()
+        if current and code and not QApplication.closingDown():
+            QApplication.beep()
+
+    _mac_sound = player
+    player.finished.connect(done)
+    player.errorOccurred.connect(lambda error: done() if error == QProcess.FailedToStart else None)
+    player.start("/usr/bin/afplay", [str(path)])
+    return True
+
+
 def _on_status_changed() -> None:
     """只播放最后一次选择，加载期间改选静音或其他音效时取消旧请求。"""
     global _effect, _pending
@@ -77,6 +118,8 @@ def play_notification_sound(key: str) -> None:
         except RuntimeError:  # 原 QApplication 已释放播放器
             _effect = None
     path = _SOUND_DIR / f"{key}.wav" if key in NOTIFICATION_SOUNDS and key not in ("none", "beep") else None
+    if _MAC and not _WINDOWS and _try_mac_sound(path):
+        return
     if _WINDOWS and _try_windows_sound(path):
         return
     if path is None:

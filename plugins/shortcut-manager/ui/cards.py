@@ -19,15 +19,18 @@ from drifox_zero.sdk import (
     use,
 )
 from loguru import logger
-from PyQt5.QtCore import QEvent, QIODevice, QPoint, QRect, QSaveFile, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QFont, QFontMetrics, QKeyEvent, QKeySequence
+from PyQt5.QtCore import QEvent, QIODevice, QPoint, QRect, QRectF, QSize, QSaveFile, Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QBrush, QColor, QFont, QFontMetrics, QKeyEvent, QKeySequence, QPainter, QPen
 from PyQt5.QtWidgets import (
     QAbstractButton,
     QAbstractScrollArea,
+    QButtonGroup,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QPushButton,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -398,6 +401,61 @@ def _load_all_items() -> list:
     return items
 
 
+# ── 命令分类 ──────────────────────────────────────────────
+
+_CATEGORY_ORDER = ("会话", "界面", "浏览器", "编程", "智能体", "工具", "其他")
+
+# 已知系统命令直接归类，避免描述调整后落进错误分区。
+_EXACT_CATEGORY = {
+    "new": "会话",
+    "new-window": "会话",
+    "clear": "会话",
+    "history": "会话",
+    "share": "会话",
+    "team": "会话",
+    "wordcloud": "会话",
+    "settings": "界面",
+    "toggle-sidebar": "界面",
+    "toggle-workbench": "界面",
+    "toggle-window": "界面",
+    "tool_control": "界面",
+    "model_selector": "界面",
+    "project_selector": "界面",
+    "browser": "浏览器",
+    "browser-new": "浏览器",
+    "browser-devtools": "浏览器",
+    "browser-passwords": "浏览器",
+    "browser-incognito": "浏览器",
+    "branch": "编程",
+    "release": "编程",
+    "subagents": "智能体",
+    "todos": "工具",
+    "selftest": "工具",
+}
+
+
+def _command_category(cmd: dict) -> str:
+    """按命令名/说明归类；未知插件命令走关键词兜底，最终落「其他」。"""
+    name = str(cmd.get("name") or "")
+    description = str(cmd.get("description") or "")
+    if name in _EXACT_CATEGORY:
+        return _EXACT_CATEGORY[name]
+    text = f"{name} {description}".casefold()
+    if name.startswith(("browser", "web")) or any(k in text for k in ("浏览器", "网页", "网址", "隐身", "devtools")):
+        return "浏览器"
+    if any(k in text for k in ("子代理", "智能体", "subagent", "agent")):
+        return "智能体"
+    if any(k in text for k in ("分支", "发布", "版本", "代码", "编程", "git", "tag", "commit", "终端")): 
+        return "编程"
+    if any(k in text for k in ("截图", "截屏", "截取", "screenshot", "待办", "todo", "自测", "selftest", "工具", "tool")):
+        return "工具"
+    if any(k in text for k in ("会话", "对话", "聊天", "消息", "历史", "分享", "词云", "团队")):
+        return "会话"
+    if any(k in text for k in ("设置", "侧栏", "侧边栏", "工作台", "面板", "窗口", "显示", "隐藏", "模型", "项目")):
+        return "界面"
+    return "其他"
+
+
 # ── 主题色 ──────────────────────────────────────────────
 
 
@@ -422,6 +480,39 @@ def _ctx_font(ctx: dict) -> tuple:
     ff = ctx.get("font_family", "")
     fs = ctx.get("font_size", 0)
     return ff, fs or 14
+
+
+def _to_qcolor(value: str, fallback: QColor) -> QColor:
+    """把主题里的 #hex / rgba() 文本解析成 QColor，键帽自绘需要真实颜色。"""
+    text = (value or "").strip()
+    match = re.fullmatch(r"rgba?\(([^)]+)\)", text)
+    if match:
+        try:
+            parts = [part.strip() for part in match.group(1).split(",")]
+            red, green, blue = (int(round(float(part))) for part in parts[:3])
+            alpha = int(round(float(parts[3]) * 255)) if len(parts) > 3 else 255
+            return QColor(max(0, min(255, red)), max(0, min(255, green)), max(0, min(255, blue)), max(0, min(255, alpha)))
+        except (ValueError, TypeError):
+            return fallback
+    color = QColor(text)
+    return color if color.isValid() else fallback
+
+
+def _shortcut_palette(tc: str, tcs: str, border_c: str, accent: str, dark: bool) -> dict:
+    text = _to_qcolor(tc, QColor(255, 255, 255, 230) if dark else QColor(0, 0, 0, 216))
+    secondary = _to_qcolor(tcs, QColor(255, 255, 255, 140) if dark else QColor(0, 0, 0, 115))
+    border = _to_qcolor(border_c, QColor(255, 255, 255, 38) if dark else QColor(0, 0, 0, 30))
+    return {
+        "text": text,
+        "secondary": secondary,
+        "border": border,
+        "accent": _to_qcolor(accent, text),
+        "chip_bg": QColor(255, 255, 255, 22) if dark else QColor(128, 128, 128, 20),
+        "chip_border": QColor(255, 255, 255, 46) if dark else QColor(0, 0, 0, 34),
+        "conflict_fg": QColor("#ff9393") if dark else QColor("#b63030"),
+        "conflict_bg": QColor(224, 82, 82, 28 if dark else 20),
+        "conflict_border": QColor(224, 82, 82, 120),
+    }
 
 
 # ── 按键捕获弹窗 ─────────────────────────────────────
@@ -455,14 +546,14 @@ class _KeyCapturePopup(QWidget):
         frame.setObjectName("captureFrame")
         frame.setStyleSheet("""
             #captureFrame {
-                background: rgba(40, 40, 50, 0.95);
-                border: 2px solid rgba(100, 140, 255, 0.6);
-                border-radius: 12px;
+                background: rgba(26, 27, 36, 0.97);
+                border: 1px solid rgba(120, 148, 255, 0.75);
+                border-radius: 14px;
             }
         """)
         fl = QVBoxLayout(frame)
-        fl.setContentsMargins(14, 10, 14, 10)
-        fl.setSpacing(4)
+        fl.setContentsMargins(16, 12, 16, 12)
+        fl.setSpacing(5)
 
         # 覆盖层始终深色背景，白色文字；与深浅主题无关
         self._hint = QLabel(frame)
@@ -478,9 +569,11 @@ class _KeyCapturePopup(QWidget):
         layout.addWidget(frame)
 
     def update_font_size(self, font_size: int):
-        self._hint.setStyleSheet(f"color: white; font-size: {font_size}px; font-weight: 500; background: transparent;")
+        self._hint.setStyleSheet(
+            f"color: white; font-size: {font_size + 1}px; font-weight: 600; background: transparent;"
+        )
         esc_fs = max(11, font_size - 2)
-        self._esc.setStyleSheet(f"color: #c9cbd6; font-size: {esc_fs}px; background: transparent;")
+        self._esc.setStyleSheet(f"color: #b8bccb; font-size: {esc_fs}px; background: transparent;")
         self.ensurePolished()
         title = f"设置 /{self._command} 的快捷键" if self._command else "设置快捷键"
         title_width = self._hint.fontMetrics().horizontalAdvance(title) + 40
@@ -526,12 +619,129 @@ class _KeyCapturePopup(QWidget):
 # ── 命令行控件 ─────────────────────────────────────────
 
 
+def _shortcut_tokens(display: str) -> list[str]:
+    """把显示文本拆成键帽：macOS 原生写法（⇧⌘N）也要逐个修饰键分开。"""
+    modifiers = "⇧⌘⌥⌃"
+    tokens: list[str] = []
+    for part in (display.split(" + ") if " + " in display else [display]):
+        part = part.strip()
+        if not part:
+            continue
+        index = 0
+        while index < len(part) - 1 and part[index] in modifiers:
+            tokens.append(part[index])
+            index += 1
+        rest = part[index:]
+        if rest:
+            tokens.append(rest)
+    return tokens
+
+
+class _ShortcutLabel(QLabel):
+    """快捷键徽标：普通组合键拆成独立键帽自绘。
+
+    text() 保持纯文本（搜索与无障碍读屏依赖它），只有绘制层负责键帽造型。
+    """
+
+    _GAP = 4
+    _PAD = 6
+    _MIN_KEY_WIDTH = 22
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("cmdRowShortcut")
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._kind = "empty"
+        self._tokens: list[str] = []
+        self._colors: Optional[dict] = None
+
+    def set_shortcut(self, text: str, kind: str):
+        super().setText(text)
+        self._kind = kind
+        if kind == "normal":
+            self._tokens = _shortcut_tokens(text)
+        else:
+            self._tokens = []
+        self.updateGeometry()
+        self.update()
+
+    def apply_theme(self, colors: Optional[dict]):
+        if not colors:
+            return
+        self._colors = colors
+        self.update()
+
+    def _shape_metrics(self) -> tuple[int, int, list[int]]:
+        fm = self.fontMetrics()
+        height = fm.height() + 8
+        if self._kind == "normal" and self._tokens:
+            widths = [max(self._MIN_KEY_WIDTH, fm.horizontalAdvance(token) + self._PAD * 2) for token in self._tokens]
+            width = sum(widths) + self._GAP * (len(widths) - 1)
+            return width, height, widths
+        width = max(self._MIN_KEY_WIDTH, fm.horizontalAdvance(self.text()) + (20 if self._kind == "conflict" else 8))
+        return width, height, []
+
+    def sizeHint(self):
+        width, height, _ = self._shape_metrics()
+        return QSize(width + 2, height)
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
+    def paintEvent(self, a0):
+        event = a0
+        colors = self._colors or {}
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        fm = self.fontMetrics()
+        rect = self.rect()
+        text_color = colors.get("text", self.palette().windowText().color())
+        secondary = colors.get("secondary", text_color)
+        border = colors.get("border", QColor(128, 128, 128, 60))
+
+        if self._kind == "empty":
+            painter.setPen(secondary)
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.text())
+            painter.end()
+            return
+
+        _width, height, widths = self._shape_metrics()
+        top = rect.center().y() - height / 2.0
+        if self._kind == "conflict":
+            width = max(widths) if widths else self._shape_metrics()[0]
+            box = QRectF(rect.right() - width - 0.5, top + 0.5, width, height - 1)
+            painter.setPen(QPen(colors.get("conflict_border", border), 1))
+            painter.setBrush(QBrush(colors.get("conflict_bg", QColor(224, 82, 82, 20))))
+            painter.drawRoundedRect(box, 6, 6)
+            painter.setPen(colors.get("conflict_fg", text_color))
+            painter.drawText(box, Qt.AlignmentFlag.AlignCenter, self.text())
+            painter.end()
+            return
+
+        tokens = self._tokens or [self.text()]
+        total = sum(widths) + self._GAP * (len(widths) - 1) if widths else self.sizeHint().width()
+        x = rect.right() - total + 1.5
+        for index, token in enumerate(tokens):
+            chip_width = widths[index] if index < len(widths) else max(self._MIN_KEY_WIDTH, fm.horizontalAdvance(token) + self._PAD * 2)
+            box = QRectF(x + 0.5, top + 0.5, chip_width - 1, height - 1)
+            painter.setPen(QPen(colors.get("chip_border", border), 1))
+            painter.setBrush(QBrush(colors.get("chip_bg", QColor(128, 128, 128, 24))))
+            painter.drawRoundedRect(box, 5, 5)
+            painter.setPen(text_color)
+            painter.drawText(box, Qt.AlignmentFlag.AlignCenter, token)
+            x += chip_width + self._GAP
+        painter.end()
+
+
 class _RowData(NamedTuple):
     name: str
     shortcut: str
     description: str
     customized: bool
     conflict: bool
+    category: str
 
 
 class _CommandRow(QFrame):
@@ -545,7 +755,9 @@ class _CommandRow(QFrame):
         self.data = data
         self._cmd_name = data.name
         self._shortcut = data.shortcut
+        self.category = data.category
         self.setObjectName("cmdRow")
+        self.setProperty("conflict", "true" if data.conflict else "false")
         self.ready = False
 
     def _scope_badge(self) -> tuple:
@@ -565,35 +777,33 @@ class _CommandRow(QFrame):
         self.ready = True
         self.setMinimumHeight(0)
 
-        # 垂直主布局：上行=名称+快捷键+按钮，下行=描述
+        # 垂直主布局：上行=中文标题+快捷键+按钮，下行=命令名小字
         vly = QVBoxLayout(self)
-        vly.setContentsMargins(12, 6, 12, 6)
-        vly.setSpacing(2)
+        vly.setContentsMargins(14, 8, 8, 8)
+        vly.setSpacing(1)
 
         # ── 上行 ──
         hly = QHBoxLayout()
         hly.setContentsMargins(0, 0, 0, 0)
         hly.setSpacing(8)
 
-        # 命令名
-        name_text = f"/{self._cmd_name}"
-        if self.data.customized:
-            name_text = f"✦ /{self._cmd_name}"
-        name_lb = QLabel(name_text, self)
+        self._secondary_labels = []
+        # 主标题优先用中文说明；没有说明的命令才把 /命令名 提上来
+        title_text = self.data.description or f"/{self._cmd_name}"
+        name_lb = QLabel(title_text, self)
         self._name_lb = name_lb
         name_lb.setObjectName("cmdRowName")
         name_lb.setTextFormat(Qt.TextFormat.PlainText)
         name_lb.setMinimumWidth(140)
+        name_lb.setWordWrap(bool(self.data.description))
+        name_lb.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         if self.data.customized:
             name_lb.setToolTip("自定义命令或快捷键")
         hly.addWidget(name_lb)
 
-        hly.addStretch(1)
-
         # 作用域徽标：全局热键在应用外也生效，应用内快捷键只在 DriFox 有焦点时生效。
         # 不标注会让用户误以为所有键都能全局呼出。
         scope_text, scope_tooltip = self._scope_badge()
-        self._secondary_labels = []
         if scope_text:
             scope_lb = QLabel(scope_text, self)
             self._secondary_labels.append(scope_lb)
@@ -602,21 +812,15 @@ class _CommandRow(QFrame):
             hly.addWidget(scope_lb)
 
         # 用样式选择器区分冲突和未配置状态，主题变更不需要逐个读写标签。
-        shortcut_lb = QLabel(self)
-        shortcut_lb.setTextFormat(Qt.TextFormat.PlainText)
-        shortcut_lb.setObjectName("cmdRowShortcut")
+        shortcut_lb = _ShortcutLabel(self)
         if self.data.conflict:
-            shortcut_lb.setProperty("state", "conflict")
-            shortcut_lb.setText(f"冲突 · {_display_keys(self._shortcut)}")
+            shortcut_lb.set_shortcut(f"冲突 · {_display_keys(self._shortcut)}", "conflict")
             shortcut_lb.setToolTip("快捷键冲突：多条命令共用同一按键，全部不会触发")
         elif self._shortcut:
-            shortcut_lb.setText(_display_keys(self._shortcut))
+            shortcut_lb.set_shortcut(_display_keys(self._shortcut), "normal")
             shortcut_lb.setToolTip(scope_tooltip)
         else:
-            shortcut_lb.setProperty("state", "empty")
-            shortcut_lb.setText("—")
-        shortcut_lb.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        shortcut_lb.setMinimumWidth(60)
+            shortcut_lb.set_shortcut("—", "empty")
         hly.addWidget(shortcut_lb)
         self._shortcut_lb = shortcut_lb
 
@@ -639,20 +843,113 @@ class _CommandRow(QFrame):
 
         vly.addLayout(hly)
 
-        # ── 下行：描述文字 ──
+        # ── 下行：/命令名 小字 ──
         if self.data.description:
-            desc_lb = QLabel(self.data.description, self)
-            desc_lb.setObjectName("cmdRowDesc")
-            desc_lb.setTextFormat(Qt.TextFormat.PlainText)
-            desc_lb.setWordWrap(True)
-            vly.addWidget(desc_lb)
-            self._secondary_labels.append(desc_lb)
+            cmd_text = f"✦ /{self._cmd_name}" if self.data.customized else f"/{self._cmd_name}"
+            cmd_lb = QLabel(cmd_text, self)
+            cmd_lb.setObjectName("cmdRowCommand")
+            cmd_lb.setTextFormat(Qt.TextFormat.PlainText)
+            if self.data.customized:
+                cmd_lb.setToolTip("自定义命令或快捷键")
+            vly.addWidget(cmd_lb)
+            self._secondary_labels.append(cmd_lb)
 
     def apply_fonts(self, name: QFont, shortcut: QFont, secondary: QFont):
         self._name_lb.setFont(name)
         self._shortcut_lb.setFont(shortcut)
+        self._shortcut_lb.updateGeometry()
         for label in self._secondary_labels:
             label.setFont(secondary)
+
+    def apply_theme(self, palette: Optional[dict]):
+        self._shortcut_lb.apply_theme(palette)
+
+
+class _CategoryBar(QWidget):
+    """分类胶囊条：宽度不够时按行自动换行，右侧保留命令计数。"""
+
+    _MARGIN_LEFT = 12
+    _MARGIN_RIGHT = 12
+    _MARGIN_BOTTOM = 8
+    _GAP_H = 6
+    _GAP_V = 6
+    # 含 1px 边框：CSS min/max-height 27 是内容高度，总高 29 才能保持半圆胶囊
+    _ROW_HEIGHT = 29
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("shortcutCategoryBar")
+        self._buttons: list[QPushButton] = []
+        self._count_lb: Optional[QLabel] = None
+        self._layout_height = 0
+
+    def set_count_label(self, label: QLabel):
+        self._count_lb = label
+        label.setParent(self)
+        self._relayout()
+
+    def add_button(self, button: QPushButton):
+        button.setParent(self)
+        self._buttons.append(button)
+        self._relayout()
+
+    def remove_button(self, button: QPushButton):
+        if button in self._buttons:
+            self._buttons.remove(button)
+        self._relayout()
+
+    def refresh_layout(self):
+        self._relayout()
+
+    def resizeEvent(self, a0):
+        super().resizeEvent(a0)
+        self._relayout()
+
+    def _relayout(self):
+        if not self._buttons:
+            if self._layout_height != 0:
+                self._layout_height = 0
+                self.setFixedHeight(0)
+            self.updateGeometry()
+            return
+        width = self.width()
+        if width <= 0:
+            parent = self.parentWidget()
+            width = parent.width() if parent is not None and parent.width() > 0 else 420
+        count_width = 0
+        if self._count_lb is not None:
+            self._count_lb.ensurePolished()
+            count_width = self._count_lb.sizeHint().width() if self._count_lb.text() else 0
+        reserved = count_width + 10 if count_width else 0
+        available = max(88, width - self._MARGIN_LEFT - self._MARGIN_RIGHT - reserved)
+        x = self._MARGIN_LEFT
+        y = 0
+        for button in self._buttons:
+            button.ensurePolished()
+            text_width = button.fontMetrics().horizontalAdvance(button.text()) + 30
+            button_width = max(44, button.sizeHint().width(), text_width)
+            if x > self._MARGIN_LEFT and x + button_width > self._MARGIN_LEFT + available:
+                x = self._MARGIN_LEFT
+                y += self._ROW_HEIGHT + self._GAP_V
+            button.setFixedSize(button_width, self._ROW_HEIGHT)
+            button.move(x, y)
+            button.show()
+            x += button_width + self._GAP_H
+        if self._count_lb is not None:
+            self._count_lb.adjustSize()
+            label_h = self._count_lb.sizeHint().height()
+            self._count_lb.move(
+                max(self._MARGIN_LEFT, width - self._MARGIN_RIGHT - count_width),
+                max(0, (self._ROW_HEIGHT - label_h) // 2),
+            )
+        total_height = y + self._ROW_HEIGHT + self._MARGIN_BOTTOM
+        if self._layout_height != total_height:
+            self._layout_height = total_height
+            self.setFixedHeight(total_height)
+        self.updateGeometry()
+
+    def sizeHint(self):
+        return QSize(super().sizeHint().width(), self._layout_height)
 
 
 # ── 主卡片 ──────────────────────────────────────────────
@@ -680,6 +977,11 @@ class ShortcutManagerCard(QWidget):
         self._pending_cmd: str = ""
         self._header_icon: Optional[IconWidget] = None
         self._scroll = None
+        # 当前分类筛选与视觉分组（_rows 保持原始顺序供定位/测试，_layout_rows 为界面顺序）
+        self._active_category: str = "全部"
+        self._layout_rows: list[_CommandRow] = []
+        self._category_order: list[str] = []
+        self._section_headers: dict[str, QLabel] = {}
         # UI 插件命令账本版本号（变化即重载列表，见 showEvent）
         self._ui_cmds_version: int = -1
         self._setup_ui()
@@ -740,6 +1042,7 @@ class ShortcutManagerCard(QWidget):
             return
         self._theme = theme
         self._cached_font_size = font_size
+        self._shortcut_palette = _shortcut_palette(tc, tcs, border_c, accent, isDarkTheme())
         # 换字号只更新文字，不让所有行和按钮重新解析样式表。
         if (font_family, font_size) != getattr(self, "_font_key", None):
             self._font_key = (font_family, font_size)
@@ -758,29 +1061,51 @@ class ShortcutManagerCard(QWidget):
                     row.apply_fonts(*self._row_fonts)
                 else:
                     row.setMinimumHeight(self._row_heights[bool(row.data.description)])
+        for row in self._rows:
+            if row.ready:
+                row.apply_theme(self._shortcut_palette)
         family = f"font-family: '{font_family}';" if font_family else ""
-        self._edit_hint.setStyleSheet(f"color: {tcs}; {family} font-size: {font_size}px; background: transparent;")
-        self._empty.setStyleSheet(self._edit_hint.styleSheet())
+        hint_style = f"color: {tcs}; {family} font-size: {max(9, font_size - 2)}px; background: transparent;"
+        self._edit_hint.setStyleSheet(hint_style)
+        self._count_lb.setStyleSheet(hint_style)
+        self._empty.setStyleSheet(hint_style + f" padding: 28px 12px; font-size: {font_size + 1}px;")
         if not self._embedded:
             self._title.setStyleSheet(f"color: {tc}; {family} font-size: {font_size}px; background: transparent;")
+        search_secondary = QColor(255, 255, 255, 150) if isDarkTheme() else QColor(0, 0, 0, 120)
+        self._search_action.setIcon(icons.SEARCH.icon(color=search_secondary))
         self._search.setStyleSheet(f"""
-            QLineEdit {{ background: rgba(128,128,128,0.08); border: 1px solid {border_c};
-                border-radius: 8px; padding: {self._search_padding}; color: {tc}; {family} font-size: {font_size}px; }}
-            QLineEdit:focus {{ border-color: {accent}; }}
+            QLineEdit {{ background: rgba(128,128,128,0.055); border: 1px solid {border_c};
+                border-radius: 17px; padding: {self._search_padding}; color: {tc}; {family} font-size: {font_size}px;
+                selection-background-color: {accent}; }}
+            QLineEdit:hover {{ border-color: {accent}; }}
+            QLineEdit:focus {{ border-color: {accent}; background: rgba(128,128,128,0.03); }}
         """)
+        pill_active_bg = "#f2f2f7" if isDarkTheme() else "#1c1c1e"
+        pill_active_fg = "#1c1c1e" if isDarkTheme() else "#ffffff"
+        self._category_bar.setStyleSheet(f"""
+            QPushButton#categoryPill {{ background: transparent; border: 1px solid {border_c};
+                border-radius: 14px; padding: 0 14px; min-height: 27px; max-height: 27px;
+                color: {tcs}; {family} font-size: {max(10, font_size - 1)}px; }}
+            QPushButton#categoryPill:hover {{ background: rgba(128,128,128,0.08); color: {tc}; }}
+            QPushButton#categoryPill:focus {{ border-color: {accent}; }}
+            QPushButton#categoryPill:checked {{ background: {pill_active_bg};
+                border-color: {pill_active_bg}; color: {pill_active_fg}; }}
+        """)
+        self._category_bar.refresh_layout()
         self._separator.setStyleSheet(f"background: {border_c}; border: none;")
         # 只有内容区接收行样式，录入浮层与标题栏不受影响。
         style = f"""
-            QFrame#cmdRow {{ background: transparent; border: 1px solid {border_c}; border-radius: 8px; }}
-            QFrame#cmdRow:hover {{ background: rgba(128,128,128,0.06); }}
+            QFrame#cmdRow {{ background: transparent; border: 1px solid transparent; border-radius: 10px; }}
+            QFrame#cmdRow:hover {{ background: rgba(128,128,128,0.07); }}
+            QFrame#cmdRow[conflict="true"] {{ background: rgba(224,82,82,0.055);
+                border-color: rgba(224,82,82,0.16); }}
+            QFrame#cmdRow[conflict="true"]:hover {{ background: rgba(224,82,82,0.09); }}
             QLabel {{ background: transparent; color: {tc}; }}
-            QLabel#cmdRowDesc, QLabel#cmdRowScope {{ color: {tcs}; }}
-            QLabel#cmdRowScope {{ background: rgba(128,128,128,0.08); border-radius: 4px; padding: 1px 6px; }}
-            QLabel#cmdRowShortcut {{ background: rgba(128,128,128,0.08);
-                border: 1px solid {border_c}; border-radius: 6px; padding: 2px 10px; }}
-            QLabel#cmdRowShortcut[state="empty"] {{ color: {tcs}; background: transparent; border: none; }}
-            QLabel#cmdRowShortcut[state="conflict"] {{ color: {"#ff9393" if isDarkTheme() else "#b63030"};
-                background: rgba(224,82,82,0.10); border-color: rgba(224,82,82,0.45); }}
+            QLabel#cmdRowCommand {{ color: {tcs}; }}
+            QLabel#cmdRowScope {{ color: {tcs}; background: rgba(128,128,128,0.10);
+                border-radius: 5px; padding: 1px 7px; }}
+            QLabel#cmdSectionTitle {{ color: {tc}; {family} font-size: {font_size}px; font-weight: 600;
+                padding: 14px 14px 6px 14px; border-bottom: 1px solid {border_c}; }}
         """
         if self._content.styleSheet() != style:
             self._content.setStyleSheet(style)
@@ -803,15 +1128,12 @@ class ShortcutManagerCard(QWidget):
         hly = QHBoxLayout(header)
         if self._embedded:
             # 设置页上方已有宿主标题与间距，这里贴紧标题、左右对齐列表
-            hly.setContentsMargins(12, 0, 12, 4)
+            hly.setContentsMargins(12, 8, 12, 6)
         else:
-            hly.setContentsMargins(16, 12, 16, 4)
+            hly.setContentsMargins(16, 12, 16, 8)
         hly.setSpacing(8)
 
-        if self._embedded:
-            # 设置页顶部已有页面标题，这里只留搜索与刷新，靠右对齐
-            hly.addStretch(1)
-        else:
+        if not self._embedded:
             ic = IconWidget(icons.COMMAND_PROMPT, header)
             ic.setFixedSize(22, 22)
             hly.addWidget(ic)
@@ -819,21 +1141,22 @@ class ShortcutManagerCard(QWidget):
 
             self._title = StrongBodyLabel("快捷键管理器", header)
             hly.addWidget(self._title)
-            hly.addStretch(1)
+            hly.addSpacing(8)
 
         self._edit_hint = QLabel("回车修改", header)
         self._edit_hint.hide()
         hly.addWidget(self._edit_hint)
         self._search = QLineEdit(header)
-        self._search.setPlaceholderText("搜索命令或快捷键")
+        self._search.setPlaceholderText("搜索快捷键")
         self._search.setAccessibleName("搜索命令或快捷键")
         self._search.setClearButtonEnabled(True)
-        self._search.setMaximumWidth(260)
-        self._search_padding = "2px 8px" if self._embedded else "4px 8px"
+        self._search.setMinimumHeight(36)
+        self._search_padding = "6px 12px 6px 6px" if self._embedded else "7px 12px 7px 6px"
         self._search.textChanged.connect(self._on_search)
         self._search.installEventFilter(self)
         self._search.returnPressed.connect(self._edit_unique_match)
         self._search.setToolTip("搜索命令、说明、快捷键、冲突或自定义。上下键选择，回车修改，Esc 返回搜索或清空。")
+        self._search_action = self._search.addAction(icons.SEARCH.icon(), QLineEdit.LeadingPosition)
         hly.addWidget(self._search, 1)
 
         self._refresh_btn = TransparentToolButton(icons.SYNC, header)
@@ -852,6 +1175,18 @@ class ShortcutManagerCard(QWidget):
 
             install_title_drag(header, excluded=(self._search, close_btn))
         root.addWidget(header)
+
+        # 分类快捷筛选条（宽度不够时胶囊自动换行）
+        self._category_bar = _CategoryBar(self)
+        self._category_bar.setStyleSheet("background: transparent;")
+        self._category_group = QButtonGroup(self._category_bar)
+        self._category_group.setExclusive(True)
+        self._category_buttons: dict[str, QPushButton] = {}
+        self._count_lb = QLabel("", self._category_bar)
+        self._count_lb.setObjectName("shortcutCount")
+        self._count_lb.setTextFormat(Qt.TextFormat.PlainText)
+        self._category_bar.set_count_label(self._count_lb)
+        root.addWidget(self._category_bar)
 
         # 分隔线
         sep = QFrame(self)
@@ -874,8 +1209,8 @@ class ShortcutManagerCard(QWidget):
         self._content = QWidget(content_parent)
         self._content.setStyleSheet("background: transparent;")
         self._content_layout = QVBoxLayout(self._content)
-        self._content_layout.setContentsMargins(12, 8, 12, 8)
-        self._content_layout.setSpacing(6)
+        self._content_layout.setContentsMargins(12, 4, 12, 10)
+        self._content_layout.setSpacing(2)
         self._content_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         if self._scroll is None:
             root.addWidget(self._content, 1)
@@ -955,12 +1290,28 @@ class ShortcutManagerCard(QWidget):
                     self._search.clear()
                     return True
                 if key in (Qt.Key.Key_Down, Qt.Key.Key_Up):
-                    rows = self._rows if key == Qt.Key.Key_Down else reversed(self._rows)
+                    rows = self._layout_rows if key == Qt.Key.Key_Down else reversed(self._layout_rows)
                     for row in rows:
                         if not row.isHidden():
                             self._prepare_row(row)
                             row.edit_btn.setFocus(Qt.FocusReason.TabFocusReason)
                             return True
+            elif isinstance(obj, QPushButton) and obj in self._category_buttons.values():
+                if key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+                    buttons = list(self._category_buttons.values())
+                    step = 1 if key == Qt.Key.Key_Right else -1
+                    index = (buttons.index(obj) + step) % len(buttons)
+                    buttons[index].setChecked(True)
+                    self._set_category(buttons[index].text())
+                    buttons[index].setFocus(Qt.FocusReason.TabFocusReason)
+                    return True
+                if key in (Qt.Key.Key_Home, Qt.Key.Key_End):
+                    buttons = list(self._category_buttons.values())
+                    target = buttons[0 if key == Qt.Key.Key_Home else -1]
+                    target.setChecked(True)
+                    self._set_category(target.text())
+                    target.setFocus(Qt.FocusReason.TabFocusReason)
+                    return True
             elif isinstance(obj, QAbstractButton) and isinstance(obj.parentWidget(), _CommandRow):
                 if key == Qt.Key.Key_Escape:
                     self._search.setFocus(Qt.FocusReason.ShortcutFocusReason)
@@ -972,13 +1323,13 @@ class ShortcutManagerCard(QWidget):
                 if key in (Qt.Key.Key_Down, Qt.Key.Key_Up):
                     row = obj.parentWidget()
                     step = 1 if key == Qt.Key.Key_Down else -1
-                    if row not in self._rows:
+                    if row not in self._layout_rows:
                         return False
-                    index = self._rows.index(row) + step
-                    while 0 <= index < len(self._rows):
-                        if not self._rows[index].isHidden():
-                            self._prepare_row(self._rows[index])
-                            self._rows[index].edit_btn.setFocus(Qt.FocusReason.TabFocusReason)
+                    index = self._layout_rows.index(row) + step
+                    while 0 <= index < len(self._layout_rows):
+                        if not self._layout_rows[index].isHidden():
+                            self._prepare_row(self._layout_rows[index])
+                            self._layout_rows[index].edit_btn.setFocus(Qt.FocusReason.TabFocusReason)
                             return True
                         index += step
                     if step < 0:
@@ -1016,6 +1367,72 @@ class ShortcutManagerCard(QWidget):
         if len(matches) == 1:
             self._on_edit(matches[0]._cmd_name)
 
+    def _set_category(self, category: str):
+        if category not in self._category_buttons:
+            category = "全部"
+        self._active_category = category
+        for name, button in self._category_buttons.items():
+            button.setChecked(name == category)
+        self._on_search(self._search.text(), reorder=True)
+        if self._scroll_host is not None:
+            self._scroll_host.verticalScrollBar().setValue(0)
+
+    def _refresh_categories(self):
+        """按当前命令重新生成分类胶囊；只保留实际有命令的分类。"""
+        present = {row.category for row in self._rows}
+        categories = ["全部"] + [category for category in _CATEGORY_ORDER if category in present]
+        if self._active_category not in categories:
+            self._active_category = "全部"
+        self._category_bar.setVisible(bool(self._rows))
+        if categories == getattr(self, "_category_order", None):
+            for name, button in self._category_buttons.items():
+                button.setChecked(name == self._active_category)
+            self._category_bar.refresh_layout()
+            return
+        self._category_order = categories
+        for button in self._category_buttons.values():
+            self._category_group.removeButton(button)
+            self._category_bar.remove_button(button)
+            button.deleteLater()
+        self._category_buttons.clear()
+        for category in categories:
+            button = QPushButton(category, self._category_bar)
+            button.setObjectName("categoryPill")
+            button.setCheckable(True)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setToolTip("显示全部分类" if category == "全部" else f"只看「{category}」分类")
+            button.setChecked(category == self._active_category)
+            button.clicked.connect(lambda _checked=False, name=category: self._set_category(name))
+            button.installEventFilter(self)
+            self._category_group.addButton(button)
+            self._category_bar.add_button(button)
+            self._category_buttons[category] = button
+
+    def _rebuild_content_layout(self):
+        """按分类插入分组标题并排列行，顺序变化只在结构刷新时重建。"""
+        while self._content_layout.count():
+            self._content_layout.takeAt(0)
+        categories = []
+        for row in self._layout_rows:
+            if row.category not in categories:
+                categories.append(row.category)
+        for category in list(self._section_headers):
+            if category not in categories:
+                header = self._section_headers.pop(category)
+                header.hide()
+                header.deleteLater()
+        for category in categories:
+            header = self._section_headers.get(category)
+            if header is None:
+                header = QLabel(category, self._content)
+                header.setObjectName("cmdSectionTitle")
+                header.setTextFormat(Qt.TextFormat.PlainText)
+                self._section_headers[category] = header
+            self._content_layout.addWidget(header)
+            for row in self._layout_rows:
+                if row.category == category:
+                    self._content_layout.addWidget(row)
+
     def _on_search(self, text: str, *, reorder=False):
         self._edit_hint.setText("回车修改")
         # 搜索覆盖完整索引，优先构建命中项。已经生成的行仅切换可见性。
@@ -1028,9 +1445,13 @@ class ShortcutManagerCard(QWidget):
             first_page = max(first_page, self._scroll_host.viewport().height() // self._row_heights[0] + 1)
         self._fill_timer.stop()
         self._pending_rows.clear()
+        visible_categories = set()
         for row in self._rows:
-            match = chord in row.key_chords if chord else query in row.search_index
+            in_category = self._active_category == "全部" or row.category == self._active_category
+            match = in_category and (chord in row.key_chords if chord else query in row.search_index)
             matches += match
+            if match:
+                visible_categories.add(row.category)
             if not row.ready and (match or len(self._rows) <= first_page):
                 if prepared < first_page:
                     self._prepare_row(row)
@@ -1039,12 +1460,25 @@ class ShortcutManagerCard(QWidget):
                     self._pending_rows.append(row)
             if row.isHidden() == match:
                 row.setVisible(match)
+        for category, header in self._section_headers.items():
+            header.setVisible(category in visible_categories)
         if reorder or prepared:
             self._sync_tab_order()
         if self._pending_rows and self.isVisible():
             self._fill_timer.start()
+        total = len(self._rows)
+        filtered = bool(query.strip()) or self._active_category != "全部"
+        self._count_lb.setText(f"{matches} / {total} 条" if filtered else f"{total} 条命令")
+        self._count_lb.setVisible(total > 0)
+        self._category_bar.refresh_layout()
         self._edit_hint.setVisible(bool(query) and matches == 1)
-        self._empty.setText("没有匹配的命令或快捷键" if query else "暂无命令数据")
+        if query:
+            empty_text = "没有匹配的命令或快捷键"
+        elif self._active_category != "全部":
+            empty_text = f"「{self._active_category}」分类下没有命令"
+        else:
+            empty_text = "暂无命令数据"
+        self._empty.setText(empty_text)
         self._empty.setVisible(not matches)
 
     # ── 渲染列表 ──
@@ -1054,6 +1488,7 @@ class ShortcutManagerCard(QWidget):
             return
         row._setup_ui()
         row.apply_fonts(*self._row_fonts)
+        row.apply_theme(getattr(self, "_shortcut_palette", None))
         row.edit_clicked.connect(self._on_edit)
         row.restore_clicked.connect(self._on_restore)
         row.edit_btn.installEventFilter(self)
@@ -1087,7 +1522,7 @@ class ShortcutManagerCard(QWidget):
 
     def _sync_tab_order(self):
         previous = self._refresh_btn
-        for row in self._rows:
+        for row in self._layout_rows:
             if not row.ready:
                 continue
             QWidget.setTabOrder(previous, row.edit_btn)
@@ -1107,14 +1542,19 @@ class ShortcutManagerCard(QWidget):
         for cmd in self._all_commands:
             name = cmd["name"]
             data = _RowData(
-                name, cmd.get("shortcut") or "", cmd.get("description") or "", name in customized, name in conflicts
+                name,
+                cmd.get("shortcut") or "",
+                cmd.get("description") or "",
+                name in customized,
+                name in conflicts,
+                _command_category(cmd),
             )
             if reusable := available.get(data):
                 row = reusable.pop()
             else:
                 row = _CommandRow(data, self._content)
                 row.setMinimumHeight(self._row_heights[bool(data.description)])
-                row.search_index = _search_index(cmd)
+                row.search_index = _search_index(cmd) + _search_text(data.category)
                 row.key_chords = {
                     _key_chord(_search_text(_display_keys(data.shortcut))),
                     _key_chord(_search_text(_portable_keys(data.shortcut))),
@@ -1134,12 +1574,11 @@ class ShortcutManagerCard(QWidget):
                 self._content_layout.removeWidget(row)
                 row.hide()
                 row.deleteLater()
-            for index, row in enumerate(rows):
-                item = self._content_layout.itemAt(index)
-                if item is None or item.widget() is not row:
-                    self._content_layout.removeWidget(row)
-                    self._content_layout.insertWidget(index, row)
             self._rows = rows
+            category_rank = {category: index for index, category in enumerate(_CATEGORY_ORDER)}
+            self._layout_rows = sorted(rows, key=lambda row: category_rank.get(row.category, len(category_rank)))
+            self._refresh_categories()
+            self._rebuild_content_layout()
             self._on_search(filter_text, reorder=True)
             if restore:
                 target = self._find_edit_button(restore)

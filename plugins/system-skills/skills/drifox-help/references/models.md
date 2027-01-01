@@ -1,5 +1,32 @@
 # 接入模型并开始聊天
 
+## 盘点哪些地方可以选供应商和模型
+
+用户问“找出所有需要配置供应商以及模型的配置”时，先调用 `drifox_settings(scope="models")`。工具按需加载时先用 tool_search 查 drifox_settings，再用 tool_execute 调用。直接使用运行中注册的表单，不需要搜索项目或本地配置文件。has_more 为真时原样传 next 继续。各页 revision 应一致，若中途变化，重新盘点后再修改。
+
+- app 给出供应商管理入口、已保存的供应商数量和默认选择。不要把它当成本次会话的实际选择，也不要索取密钥。
+- 按 plugin 和 section 列出每个模型选择器及其当前状态。区分必填待配置、已指定、跟随会话、跟随统一模型和不使用备用模型。子代理分级关闭时，档案暂不生效。
+- 仅列已注册的公开项。若 AI 接管未授权，说明“能力管理 → 总览 → AI 接管”的位置。不要把未声明的自绘设置、停用插件和未加载插件算入已检查范围。
+
+## 统一插件模型
+
+“全部统一为某供应商的某模型”承接刚才的插件模型清单。已有完整清单可直接复用，否则先用 `drifox_settings(scope="models")`。不猜测配置路径，不执行脚本改文件。按以下步骤执行。
+
+1. 通过 `drifox_settings(scope="model_options", query="供应商 模型名")` 找到已启用的聊天候选。使用返回的完整 value，保留重名编号。存在多个同名候选且用户未指定时，请用户选择。
+2. 用户明确要求全部统一时，一次调用 `manage_settings(key="plugin_models", expected=清单的revision, value=候选的value)`。这会覆盖所有公开选择项，包括备用模型和分级关闭的档案。保留开关、档案说明、默认供应商和本会话模型。只改某插件时，查询清单和写入都要传相同 plugin。
+3. 单项修改用 plugin、实际 key、当前 value 作为 expected 和新的候选 value。仅改一份档案时传 key=model_profiles 和 profile 的 ID。不要提交档案 JSON。
+4. 核对 verified、changed 和逐项回读。跨插件保存可能部分成功，冲突时先查清单，报告已完成与未完成范围。配置已保存不能证明供应商请求已经成功。
+
+## 新增子代理等级
+
+子代理等级是可自定义的模型档案。用户只问是否支持时说明操作，不改偏好。要求新建时先查 `drifox_settings(scope="models", plugin="system-subagent")`，核对 ID 和分级开关。用户指定模型时从 model_options 取准确值。没有指定时可留空跟随统一模型。
+
+用 `manage_settings(plugin="system-subagent", key="add_model_profile", profile="coding", label="编码", description="前端实现", expected=该插件清单的revision, value=候选原值)` 新建。ID 以小写字母开头，最长 48 字符，可含数字、下划线和短横线。保留已有档案，重名时不要覆盖。不要手写整份 JSON。
+
+创建后回读。仅在用户要求启用时，另用 `manage_settings(plugin="system-subagent", key="tiered_models", expected=false, value=true)` 开启分级。此时可通过 subagent_list 核对新档案，派发时传 model_profile。关闭分级时档案仍保存，派发使用统一模型。
+
+## 添加供应商
+
 1. 首次引导页点「添加供应商」。已跳过引导时，在系统设置的供应商列表里添加。选择提供模型的供应商，按表单填写 API Key；表单显示「登录」时，点它并在浏览器完成授权。密钥填在供应商表单里即可。
 2. 使用自己的 OpenAI 兼容端点时，选「自定义供应商」，在空白的「API URL」中填写服务的基础地址，聊天用途选能力类型 `chat`。本机服务无需认证时可留空 API Key。新建时切换供应商会清空已输入的密钥。点「获取模型列表」，或点「添加」手动输入模型 ID。直接点「添加并保存」就能保存刚输入的模型，也可以按回车逐个添加，核对开关后再保存。模型 ID 以该端点实际提供的名称为准。
 3. 在引导页点「选择模型」，选好后点「开始对话」。已有对话可以点窗口底部的模型选择器切换。发送一条简短消息，收到回复即可确认这个对话页的配置可用。

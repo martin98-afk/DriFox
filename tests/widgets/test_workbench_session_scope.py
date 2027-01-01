@@ -11,7 +11,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from PyQt5.QtCore import pyqtSignal
+from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QWidget
 
 from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
@@ -289,3 +289,161 @@ def test_double_click_tab_toggles_fullscreen(tm_window, add_chat, qtbot):
     assert tm_window.is_workbench_fullscreen() is True
     qtbot.mouseDClick(btn, Qt.LeftButton)
     assert tm_window.is_workbench_fullscreen() is False
+
+
+@pytest.fixture
+def sidebar_pair(tm_window, add_chat, qtbot, monkeypatch):
+    from plugins.foundation.utils.config import Settings
+    from plugins.qt_frontend.utils.design_tokens import Animations
+
+    monkeypatch.setattr(Settings.get_instance().ui_sidebar_collapsed, "value", False)
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
+    add_chat("A")
+    tm_window.resize(1500, 800)
+    qtbot.wait(160)
+    assert not tm_window._tab_panel._collapsed
+    return tm_window
+
+
+def test_sidebar_pair_overlapping_clicks_keep_both_targets(sidebar_pair):
+    tm = sidebar_pair
+    tm.toggle_workbench()
+    right = tm._wb_anim
+    right.setCurrentTime(40)
+    tm.titleBar._sidebar_btn.click()
+    left = tm._sidebar_anim
+    left.setCurrentTime(left.duration() // 2)
+    mid = tm._splitter.sizes()[0]
+    right.setCurrentTime(85)
+    assert tm._splitter.sizes()[0] == mid
+    left.setCurrentTime(left.duration())
+    assert tm.get_current_window()._suppress_resize_preview
+    right.setCurrentTime(right.duration())
+    assert tm._tab_panel._collapsed
+    assert tm._splitter.sizes()[0] == tm._sidebar_anim_target_width
+    assert tm._splitter.sizes()[2] == tm._workbench_preferred_width()
+    assert not tm.get_current_window()._suppress_resize_preview
+
+
+def test_sidebar_pair_drag_interrupts_left_animation(sidebar_pair, qtbot):
+    tm = sidebar_pair
+    tm.titleBar._sidebar_btn.click()
+    anim = tm._sidebar_anim
+    anim.setCurrentTime(anim.duration() // 3)
+    handle = tm._splitter_left_handle
+    qtbot.mousePress(handle, Qt.LeftButton)
+    try:
+        tm._splitter.moveSplitter(360, 1)
+        assert anim.state() == anim.Stopped
+        assert not tm._tab_panel._animating
+    finally:
+        qtbot.mouseRelease(handle, Qt.LeftButton)
+    assert not tm._tab_panel._collapsed
+    assert tm._sidebar_collapsed_by_scope["A"] is False
+    tm._apply_restored_panel_width()
+    assert tm._splitter.sizes()[0] == 360
+
+
+def test_sidebar_pair_very_narrow_reopen_and_return(sidebar_pair, qtbot):
+    tm = sidebar_pair
+    tm.resize(950, 800)
+    qtbot.wait(160)
+    tm.set_workbench_visible(True, animate=False, auto=False)
+    assert tm._tab_panel._collapsed
+    tm.titleBar._sidebar_btn.click()
+    tm._sidebar_anim.setCurrentTime(tm._sidebar_anim.duration())
+    assert not tm.is_workbench_visible(), tm._splitter.sizes()
+    assert tm._wb_visible_by_scope["A"]
+    assert tm._splitter.sizes()[1] >= 450
+    tm.titleBar._sidebar_btn.click()
+    qtbot.waitUntil(tm.is_workbench_visible, timeout=1000)
+    assert tm._tab_panel._collapsed
+
+
+def test_sidebar_pair_auto_fold_restores_on_growth(sidebar_pair, qtbot):
+    tm = sidebar_pair
+    tm.resize(1100, 800)
+    qtbot.wait(160)
+    tm.set_workbench_visible(True, animate=False, auto=False)
+    assert tm._tab_panel._collapsed
+    tm.resize(1500, 800)
+    qtbot.waitUntil(lambda: not tm._tab_panel._collapsed and not tm._tab_panel._animating, timeout=1200)
+    assert tm._splitter.sizes()[2] == tm._workbench_preferred_width()
+    assert not tm._sidebar_auto_collapsed_by_workbench
+
+
+def test_sidebar_pair_double_click_after_preview(sidebar_pair, qtbot):
+    tm = sidebar_pair
+    tm._wb_preview_enter()
+    tm.titleBar._workbench_btn.click()
+    tm._wb_anim.setCurrentTime(tm._wb_anim.duration())
+    handle = tm._splitter.handle(2)
+    qtbot.mouseDClick(handle, Qt.LeftButton)
+    assert not tm.is_workbench_visible()
+    assert tm._wb_visible_by_scope["A"] is False
+    assert not tm._tab_panel._collapsed
+    assert not tm._wb_collapsed_by_squeeze
+
+
+def test_sidebar_pair_startup_replay_preserves_both_widths(sidebar_pair):
+    tm = sidebar_pair
+    tm.set_workbench_visible(True, animate=False)
+    tm._splitter.moveSplitter(368, 1)
+    tm._on_splitter_idle()
+    before = tm._splitter.sizes()
+    tm._apply_restored_panel_width()
+    assert tm._splitter.sizes() == before
+
+
+def test_sidebar_pair_borrows_and_returns_width_in_motion(sidebar_pair, qtbot):
+    tm = sidebar_pair
+    tm.resize(1100, 800)
+    qtbot.wait(160)
+    tm.set_workbench_visible(True, animate=False)
+    initial = tm._splitter.sizes()[2]
+    tm.titleBar._sidebar_btn.click()
+    anim = tm._sidebar_anim
+    anim.setCurrentTime(anim.duration() // 2)
+    mid = tm._splitter.sizes()
+    anim.setCurrentTime(anim.duration())
+    end = tm._splitter.sizes()
+    assert initial > mid[2] > end[2], (initial, mid, end)
+    assert min(mid[1], end[1]) >= 450
+    tm.titleBar._sidebar_btn.click()
+    anim.setCurrentTime(anim.duration() // 2)
+    assert end[2] < tm._splitter.sizes()[2] < initial
+    anim.setCurrentTime(anim.duration())
+    assert tm._splitter.sizes()[2] == initial
+    assert tm._wb_yielded_width is None
+
+
+def test_sidebar_pair_right_open_during_left_reveal(sidebar_pair, qtbot):
+    tm = sidebar_pair
+    tm.resize(950, 800)
+    qtbot.wait(160)
+    tm.titleBar._sidebar_btn.click()
+    left = tm._sidebar_anim
+    left.setCurrentTime(left.duration())
+    tm.titleBar._sidebar_btn.click()
+    left.setCurrentTime(left.duration() // 3)
+    tm.titleBar._workbench_btn.click()
+    if left.state() == left.Running:
+        left.setCurrentTime(left.duration())
+    tm._wb_anim.setCurrentTime(tm._wb_anim.duration())
+    assert tm._tab_panel._collapsed and tm.is_workbench_visible(), tm._splitter.sizes()
+    assert tm._splitter.sizes()[1] >= 450
+    tm.set_workbench_visible(False, animate=False)
+    assert not tm._tab_panel._collapsed
+
+
+def test_sidebar_pair_switch_then_immediate_click(sidebar_pair, qtbot):
+    tm = sidebar_pair
+    chat = tm.get_current_window()
+    session = SimpleNamespace(session_id="B")
+    chat.session_manager = SimpleNamespace(get_current_session=lambda: session)
+    tm._apply_active_window_switch(chat, -1)
+    tm.titleBar._sidebar_btn.click()
+    tm._sidebar_anim.setCurrentTime(tm._sidebar_anim.duration())
+    qtbot.wait(30)
+    assert tm._sidebar_collapsed_by_scope["B"]
+    assert tm._tab_panel._collapsed

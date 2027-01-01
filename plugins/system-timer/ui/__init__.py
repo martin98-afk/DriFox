@@ -1,12 +1,8 @@
 # -*- coding: utf-8 -*-
 """system-timer UI 组件入口：register_ui 启动调度器，unload_ui 释放。
 
-调度器必须由本模块在主线程创建（QTimer 线程限制）；tools 组件经
-sys.modules["ui_plugin_system_timer"] 解析单例（两个组件是独立加载的模块）。
-
-⚠️ scheduler 符号必须在模块级导入：tools 侧 _resolve_scheduler 从本模块
-命名空间 getattr get_scheduler——函数体内 import 是局部绑定，父模块上
-没有该符号，工具侧会恒解析 None（「定时调度器未就绪」断裂根因）。
+调度器必须在桌面主线程创建。宿主的 timer_scheduler 能力从当前加载的
+UI 包读取 get_scheduler，因此该函数必须保留在模块级。
 """
 
 from loguru import logger

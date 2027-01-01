@@ -188,6 +188,23 @@ class MaximizeButton(_WindowButton):
         self.setToolTip(label)
 
 
+class _PageTabLabel(_ElidedLabel):
+    """文件页签优先保留完整扩展名，避免 Qt 中间省略时只剩后两位。"""
+
+    def _plain_elide(self, width: int) -> str:
+        shown = super()._plain_elide(width)
+        if shown == self._single_line:
+            return shown
+        stem, dot, ext = self._single_line.rpartition(".")
+        if not stem or len(ext) > 8 or not ext.isalnum() or shown.endswith(dot + ext):
+            return shown
+        fm = self.fontMetrics()
+        available = width - fm.horizontalAdvance(dot + ext)
+        if available < fm.horizontalAdvance(stem[0] + "…"):
+            return shown
+        return fm.elidedText(stem, Qt.ElideRight, available) + dot + ext
+
+
 class CustomTabButton(QWidget):
     """顶栏 tab（分段控件风格）：自绘胶囊底 + 状态过渡动画
 
@@ -282,11 +299,11 @@ class CustomTabButton(QWidget):
             self._icon_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
             layout.addWidget(self._icon_label)
         #: 页签最大宽度（None = 不限制，宽度由文本 sizeHint 决定）。设置后
-        #: 超长标题走 _ElidedLabel 右侧省略，完整文案挂到按钮 tooltip。
+        #: 超长标题走 _ElidedLabel 省略，完整文案挂到按钮 tooltip。
         self._max_width = int(max_width) if max_width else None
         if self._max_width is not None:
             self.setMaximumWidth(self._max_width)
-            self._label = _ElidedLabel(text, self, elide_mode=Qt.ElideRight)
+            self._label = _PageTabLabel(text, self) if closable else _ElidedLabel(text, self, elide_mode=Qt.ElideRight)
             # _ElidedLabel 构造时自动 setToolTip(全文)：label 鼠标事件穿透，
             # tooltip 收不到，还会被全局 monkey-patch 装成双 tooltip；清掉改挂按钮侧
             self._label.setToolTip("")
@@ -642,8 +659,10 @@ class CustomTabButton(QWidget):
             icon = None
         if icon is None or icon.isNull():
             self._icon_label.clear()
+            self._icon_label.hide()
             return
         self._icon_label.setPixmap(icon.pixmap(14, 14))
+        self._icon_label.show()
 
     #: 文字色插值量化步长：1/64 色阶肉眼无差，量化后进度不变就不重设 QSS。
     COLOR_STEPS = 64
@@ -674,7 +693,7 @@ class CustomTabButton(QWidget):
         q = int(t * self.COLOR_STEPS + 0.5)
         px = int(scale_font_size(self._font_size))
         family_css = get_font_family_css()
-        key = (q, weight, from_c.rgb(), to_c.rgb(), px, family_css)
+        key = (q, weight, from_c.rgba(), to_c.rgba(), px, family_css)
         if key == self._label_css_key:
             return
         self._label_css_key = key
@@ -684,9 +703,15 @@ class CustomTabButton(QWidget):
             int(round(from_c.green() + (to_c.green() - from_c.green()) * t)),
             int(round(from_c.blue() + (to_c.blue() - from_c.blue()) * t)),
         )
+        rgb = f"{color.red()}, {color.green()}, {color.blue()}"
+        # 工作台的未选中文字常与主色同 RGB，保留主题透明度才能区分层级。
+        ink = f"rgb({rgb})"
+        if self._max_width is not None:
+            alpha = round(from_c.alpha() + (to_c.alpha() - from_c.alpha()) * t)
+            ink = f"rgba({rgb}, {alpha})"
         self._label.setStyleSheet(
             f"background: transparent; {family_css} font-size: {px}px;"
-            f" color: rgb({color.red()}, {color.green()}, {color.blue()});"
+            f" color: {ink};"
             f" font-weight: {weight};"
         )
 
@@ -713,15 +738,23 @@ class SidebarPageButton(CustomTabButton):
         self.set_active(False)
         self.refresh_style()
 
+    def set_rail_mode(self, compact: bool):
+        height, icon = (34, 18) if compact else (30, 16)
+        if self.height() != height:
+            self.setFixedHeight(height)
+            self._icon_label.setFixedSize(icon, icon)
+            self._apply_page_icon()
+
     def _apply_page_icon(self):
-        """激活页签图标染成 accent；非激活保持主题图标本色。"""
+        """激活页签：单色主题图标染成 accent，插件自带彩色图标保持本色。"""
         if self._icon_label is None:
             return
         page_icon = getattr(self, "page_icon", None)
         if page_icon is None:
             return
-        pm = page_icon.pixmap(16, 16)
-        if self._active:
+        pm = page_icon.pixmap(self._icon_label.size())
+        # 彩色插件图标整块染成 accent 会变成纯色方块（底色与图形混成一片）。
+        if self._active and getattr(self, "_tint_icon", False):
             pm = _tint_pixmap(pm, Colors.TEXT_ACCENT)
         self._icon_label.setPixmap(pm)
 
@@ -739,6 +772,7 @@ class SidebarPageButton(CustomTabButton):
             if paths:
                 theme = "light" if theme_manager.is_light_theme() else "dark"
                 icon = QIcon(str(paths.get(theme) or ""))
+        self._tint_icon = icon.isNull()
         self.page_icon = get_icon(self._fallback_icon) if icon.isNull() else icon
         self._apply_page_icon()
 
@@ -827,11 +861,13 @@ class _TabSegment(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
         fill = _qcolor(Colors.TEXT_PRIMARY, "#ffffff")
-        fill.setAlphaF(self.ALPHA_PLATE * self._plate_alpha)
+        subtle = _IS_MAC and self._plate_mode == "rail"
+        alpha = 0.035 if subtle else self.ALPHA_PLATE
+        fill.setAlphaF(alpha * self._plate_alpha)
         stroke = _qcolor(Colors.DIVIDER_COLOR, "rgba(255,255,255,0.06)")
         stroke.setAlphaF(stroke.alphaF() * self._plate_alpha)
         painter.setBrush(fill)
-        painter.setPen(QPen(stroke, 1))
+        painter.setPen(Qt.NoPen if subtle else QPen(stroke, 1))
         painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
         painter.end()
 
@@ -883,7 +919,7 @@ class _PageGridMenu(GridMenu):
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(self.PAD, self.PAD, self.PAD, self.PAD)
         entries = [
-            GridEntry(page.page_icon, page.toolTip(), page.tab_id, getattr(page, "_closable", False))
+            GridEntry(page.page_icon, page.accessibleName(), page.tab_id, getattr(page, "_closable", False))
             for page in pages
         ]
         limit = min(420, (max_height if max_height is not None else 640) - 2 * self.PAD)
@@ -1203,16 +1239,18 @@ class _TopRowDragFilter(QObject):
                 self.install_tree(child)
 
     def _in_workbench_tab_button(self, obj) -> bool:
-        """obj 是否位于右侧工作台页签标签内（仅页签按钮，不含 tab 行空白/其它按钮）。"""
+        """工作台页签、全屏对话及其退出箭头自行处理点击，空白处仍可拖动窗口。"""
         if not isinstance(obj, QWidget):
             return False
         win = self.bar.window()
         panel = getattr(win, "workbench_panel", None)
-        buttons = getattr(panel, "_tab_buttons", None)
-        if not buttons:
+        if panel is None:
             return False
+        buttons = getattr(panel, "_tab_buttons", ())
         widget = obj
         while widget is not None:
+            if widget is getattr(panel, "_chat_tab", None) or widget is getattr(panel, "_chat_exit_button", None):
+                return True
             if isinstance(widget, CustomTabButton) and widget in buttons:
                 return True
             widget = widget.parentWidget()
@@ -1272,6 +1310,30 @@ class _TopRowDragFilter(QObject):
         elif kind in (QEvent.Hide, QEvent.UngrabMouse):
             self.press_pos = None
         return False
+
+
+def _panel_toggle_icon(*, right: bool, expanded: bool) -> QIcon:
+    """两侧开关镜像绘制，填充对应侧表示已展开。"""
+    if not _IS_MAC:
+        return get_icon("右侧边栏" if right else "侧边栏")
+    pix = QPixmap(72, 72)
+    pix.fill(Qt.transparent)
+    painter = QPainter(pix)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.scale(4, 4)
+    if right:
+        painter.translate(18, 0)
+        painter.scale(-1, 1)
+    ink = _qcolor(Colors.TEXT_PRIMARY, "#808080")
+    painter.setPen(QPen(ink, 1.4))
+    painter.drawRoundedRect(QRectF(1.5, 2, 15, 14), 2.8, 2.8)
+    painter.drawLine(6, 2, 6, 16)
+    if expanded:
+        painter.setClipRect(QRectF(1, 1, 5, 16))
+        painter.setBrush(ink)
+        painter.drawRoundedRect(QRectF(1.5, 2, 15, 14), 2.8, 2.8)
+    painter.end()
+    return QIcon(pix)
 
 
 class CustomTitleBar(TitleBarBase):
@@ -1349,9 +1411,9 @@ class CustomTitleBar(TitleBarBase):
         # ── 左区：仅侧栏开关（透明无边框，图标主题感知） ──
         # 品牌（DriFox + 版本号）已移除：顶栏走极简，只保留功能控件。
         self._sidebar_btn = QPushButton(self)
-        self._sidebar_btn.setIcon(get_icon("侧边栏"))
+        self._sidebar_btn.setIcon(_panel_toggle_icon(right=False, expanded=True))
         mac_toggle = self._is_mac and sidebar_pages
-        self._sidebar_btn.setFixedSize(QSize(34, 30) if mac_toggle else QSize(30, 28))
+        self._sidebar_btn.setFixedSize(30, 28)
         self._sidebar_btn.setIconSize(QSize(18, 18) if mac_toggle else QSize(17, 17))
         self._sidebar_btn.setCursor(Qt.PointingHandCursor)
         self._sidebar_btn.setToolTip("收起侧边栏")
@@ -1366,15 +1428,14 @@ class CustomTitleBar(TitleBarBase):
         # ── 右区：工作台浮层开关（右侧边栏图标，位于最小化按钮左侧）──
         # mac 上系统交通灯由 NSWindow 提供且系统按钮隐藏，此按钮仍保留（浮层开关独立于系统按钮）
         self._workbench_btn = QPushButton(self)
-        self._workbench_btn.setIcon(get_icon("右侧边栏"))
         # 与 min/max/close 同高：四个按钮都贴栏底，图标中线才落在同一条带
         # （会话标题行图标中线约 26px）。宽度沿用 30px 保持既有左右间距。
-        self._workbench_btn.setFixedSize(30, 28)
-        self._workbench_btn.setIconSize(QSize(17, 17))
+        self._workbench_btn.setFixedSize(self._sidebar_btn.size())
+        self._workbench_btn.setIconSize(self._sidebar_btn.iconSize())
         self._workbench_btn.setCursor(Qt.PointingHandCursor)
         self.set_workbench_expanded(False)
         self._workbench_btn.clicked.connect(self.workbench_toggle_requested.emit)
-        self._workbench_btn.setFocusPolicy(Qt.NoFocus)  # 同上，避免点击后残留焦点框
+        self._workbench_btn.setFocusPolicy(Qt.TabFocus if mac_toggle else Qt.NoFocus)
         self._workbench_btn.setAttribute(Qt.WA_Hover, True)
         self._workbench_btn.setMouseTracking(True)
         self._workbench_btn.installEventFilter(self)
@@ -1390,7 +1451,7 @@ class CustomTitleBar(TitleBarBase):
         self._wb_full_btn.setToolTip("撑满对话区")
         self._wb_full_btn.setAccessibleName("撑满对话区")
         self._wb_full_btn.clicked.connect(self.workbench_fullscreen_toggle_requested.emit)
-        self._wb_full_btn.setFocusPolicy(Qt.NoFocus)
+        self._wb_full_btn.setFocusPolicy(Qt.TabFocus if mac_toggle else Qt.NoFocus)
         self._wb_full_btn.setAttribute(Qt.WA_Hover, True)
         self._wb_full_btn.setMouseTracking(True)
         self._wb_full_btn.hide()
@@ -1450,7 +1511,7 @@ class CustomTitleBar(TitleBarBase):
         if self.sidebar_pages:
             # 系统控件固定在右上角，左侧空白保留原生拖动与双击热区。
             # macOS：品牌并入顶行（交通灯右侧），折叠钮贴侧栏右缘；
-            # 侧栏折叠时标题栏宽度收缩，按钮自然落到交通灯右侧。
+            # 折叠后开关留在交通灯右侧，与工作台开关同高。
             layout.setContentsMargins(left_pad if self._is_mac else 0, 0, right_pad, 0)
             if self._is_mac:
                 layout.addWidget(self._ensure_titlebar_brand(), 0, Qt.AlignVCenter)
@@ -1596,10 +1657,23 @@ class CustomTitleBar(TitleBarBase):
                     pass
         self.update()
 
-    def set_workbench_expanded(self, expanded: bool) -> None:
-        action = "收起当前会话的工作台" if expanded else "展开当前会话的工作台"
+    def set_workbench_preview_hint(self, previewing: bool) -> None:
+        if previewing:
+            action = "固定当前会话的工作台"
+            hint = "点击固定工作台，移开鼠标收起预览"
+        elif self._workbench_expanded:
+            action = hint = "收起当前会话的工作台"
+        else:
+            action = "展开当前会话的工作台"
+            hint = f"{action}（悬停可预览）"
         self._workbench_btn.setAccessibleName(action)
-        self._workbench_btn.setToolTip(action if expanded else f"{action}（悬停可预览）")
+        self._workbench_btn.setToolTip(hint)
+
+    def set_workbench_expanded(self, expanded: bool) -> None:
+        if getattr(self, "_workbench_expanded", None) != expanded:
+            self._workbench_expanded = expanded
+            self._workbench_btn.setIcon(_panel_toggle_icon(right=True, expanded=expanded))
+        self.set_workbench_preview_hint(False)
         # 撑满按钮只在工作台展开时有意义；收起态隐藏（撑满态随收起一起复位）
         full_btn = getattr(self, "_wb_full_btn", None)
         if full_btn is not None:
@@ -1617,6 +1691,7 @@ class CustomTitleBar(TitleBarBase):
             return
         self._sidebar_toggle_collapsed = collapsed
         self._apply_sidebar_toggle_state()
+        self._sync_chat_page_hint()
 
     def set_sidebar_toggle_occluded(self, occluded: bool) -> None:
         """卡片遮住 macOS 侧栏开关时隐藏图标并禁用点击。"""
@@ -1631,7 +1706,9 @@ class CustomTitleBar(TitleBarBase):
         button = self._sidebar_btn
         occluded = self._sidebar_toggle_occluded
         action = "展开侧边栏" if self._sidebar_toggle_collapsed else "收起侧边栏"
-        button.setIcon(QIcon() if occluded else get_icon("侧边栏"))
+        button.setIcon(
+            QIcon() if occluded else _panel_toggle_icon(right=False, expanded=not self._sidebar_toggle_collapsed)
+        )
         button.setEnabled(not occluded)
         button.setToolTip("" if occluded else action)
         button.setAccessibleName("" if occluded else action)
@@ -1647,8 +1724,32 @@ class CustomTitleBar(TitleBarBase):
             )
         button.setStyleSheet(style)
 
+    def _style_workbench_full_button(self) -> None:
+        full = self._wb_fullscreen
+        style = get_icon_button_style(radius=14 if full else 6)
+        style += f"QPushButton {{ color: {Colors.TEXT_PRIMARY}; font-size: 12px; }}"
+        if full:
+            style += (
+                f"QPushButton {{ background: {Colors.HOVER_BG}; }}"
+                f"QPushButton:hover {{ background: {Colors.HOVER_BG_STRONG}; }}"
+                f"QPushButton:pressed {{ background: {Colors.SELECTED_BG}; }}"
+            )
+        if self._is_mac:
+            style += f"QPushButton:focus {{ border: 1px solid {Colors.BORDER_ACCENT}; }}"
+        self._wb_full_btn.setStyleSheet(style)
+
+    def sync_workbench_exit_label(self, pane_width: int) -> None:
+        """紧凑时只保留退出图标，提示与无障碍名称保持不变。"""
+        btn = self._wb_full_btn
+        text = "退出全屏" if self._wb_fullscreen and pane_width >= 600 else ""
+        if btn.text() == text:
+            return
+        btn.setText(text)
+        # 图标 17 + 间距 6 + 文字 + 左右留白 20
+        btn.setFixedWidth(43 + btn.fontMetrics().horizontalAdvance(text) if text else 30)
+
     def set_workbench_fullscreen(self, full: bool) -> None:
-        """切换撑满按钮形态：图标态（撑满）↔ 图标+文字态（退出全屏）"""
+        """切换工作台撑满与退出按钮。"""
         full = bool(full)
         if full == getattr(self, "_wb_fullscreen", False):
             return
@@ -1657,19 +1758,15 @@ class CustomTitleBar(TitleBarBase):
         if btn is None:
             return
         if full:
-            btn.setText("退出全屏")
             btn.setIcon(get_icon("退出撑满"))
             btn.setToolTip("退出全屏，恢复对话区")
             btn.setAccessibleName("退出全屏")
-            # 图标 17 + 间距 6 + 文字 + 左右留白 20：按钮宽度随文案自适应
-            text_w = btn.fontMetrics().horizontalAdvance("退出全屏")
-            btn.setFixedSize(17 + 6 + text_w + 20, 28)
         else:
-            btn.setText("")
             btn.setIcon(get_icon("撑满"))
             btn.setToolTip("撑满对话区")
             btn.setAccessibleName("撑满对话区")
-            btn.setFixedSize(30, 28)
+            self.sync_workbench_exit_label(0)
+        self._style_workbench_full_button()
         # 按钮宽度变了：重算标题栏按钮位置与工作台 tab 栏右侧避让
         try:
             self.window()._sync_window_controls_geometry()
@@ -2045,6 +2142,7 @@ class CustomTitleBar(TitleBarBase):
             b.set_active(tid == tab_id)
         if self.sidebar_pages:
             self._fit_sidebar_pages()
+            self._sync_chat_page_hint()
         target = self._active_tab_geometry()
         if target is not None:
             self._indicator_ctl.move_to(target, animate=animate)
@@ -2250,6 +2348,9 @@ class CustomTitleBar(TitleBarBase):
             self._sync_titlebar_brand()
         # 非 mac：品牌行常驻可见，紧凑态由 _layout_brand_row 收成只留折叠钮；
         # 不能按宽度隐藏整行，折叠钮就在该行里。
+        if self._is_mac:
+            for page in self._tabs.values():
+                page.set_rail_mode(compact)
         active._label.setVisible(not compact)
         if active._close_btn is not None:
             active._close_btn.setVisible(not compact)
@@ -2281,11 +2382,11 @@ class CustomTitleBar(TitleBarBase):
                 # 品牌行同步收成窄条：只留折叠钮，与页签同宽同轴
                 self._layout_brand_row(True)
             for btn in pages:
-                btn.setFixedWidth(30)
+                btn.setFixedWidth(34 if self._is_mac else 30)
                 btn.setVisible(btn in visible)
                 # 逐 item 归中：layout 级对齐在 TopToBottom 下会把「更多」推到右缘
                 self._set_page_alignment(btn, Qt.AlignHCenter)
-            self._page_menu_btn.setFixedWidth(24)
+            self._page_menu_btn.setFixedSize(QSize(34, 32) if self._is_mac else QSize(24, 24))
             self._page_menu_btn.setVisible(show_menu)
             self._set_page_alignment(self._page_menu_btn, Qt.AlignHCenter)
             # 高度按布局实测：行高由按钮 sizeHint / QSS padding 决定，旧公式
@@ -2306,13 +2407,14 @@ class CustomTitleBar(TitleBarBase):
         self._tab_container.setFixedHeight(self.HEIGHT)
         # 页签靠左、更多靠右：spacer 插在「更多」之前吃满中间空白
         self._set_tab_tail_spacer(True)
-        self._page_menu_btn.setFixedWidth(24)
-        self._page_menu_btn.show()
+        self._page_menu_btn.setFixedSize(24, 24)
+        self._page_menu_btn.setVisible(not self._is_mac or len(self._tabs) > 1 or active._closable)
         self._set_page_alignment(self._page_menu_btn, Qt.Alignment())
         if not self._is_mac:
             self._layout_brand_row(False)
-        active_width = min(active.sizeHint().width(), max(0, width - 24))
-        room = width - 24 - active_width
+        available = max(0, width - (0 if self._page_menu_btn.isHidden() else 24))
+        active_width = min(active.sizeHint().width(), available)
+        room = available - active_width
         for btn in self._tabs.values():
             self._set_page_alignment(btn, Qt.Alignment())
             if btn is active:
@@ -2534,7 +2636,7 @@ class CustomTitleBar(TitleBarBase):
         mac 主窗的标题栏铺满整宽，但左段（交通灯、折叠钮）没有任何需要底衬
         的文字；整宽铺雾会在侧栏顶部压出一条比卡片更暗的色带（深色主题实测
         侧栏顶 (33,31,29) vs 其下 (60,48,38)）。雾层改从内容区左缘起画；
-        侧栏收起时内容区左缘退到折叠钮左侧（钮在 66~100），还须让过按钮，
+        侧栏收起时内容区左缘退到折叠钮左侧，还须让过按钮，
         否则钮周围留一块暗底。
         """
         rect = self.rect()
@@ -2592,11 +2694,10 @@ class CustomTitleBar(TitleBarBase):
         self._tab_container.update()
         icon_button_style = get_icon_button_style()
         self._apply_sidebar_toggle_state()
-        self._workbench_btn.setStyleSheet(icon_button_style)
-        self._wb_full_btn.setStyleSheet(
-            icon_button_style
-            + f"QPushButton {{ color: {Colors.TEXT_PRIMARY}; font-size: 12px; }}"
-        )
+        self._workbench_btn.setIcon(_panel_toggle_icon(right=True, expanded=self._workbench_expanded))
+        focus = f"QPushButton:focus {{ border: 1px solid {Colors.BORDER_ACCENT}; }}" if self._is_mac else ""
+        self._workbench_btn.setStyleSheet(icon_button_style + focus)
+        self._style_workbench_full_button()
         self._apply_brand_style()
         if self.sidebar_pages:
             self._page_menu_btn.setStyleSheet(icon_button_style)
@@ -2622,6 +2723,27 @@ class CustomTitleBar(TitleBarBase):
 
     # ── 内部 ──
 
+    def _sync_chat_page_hint(self) -> None:
+        if not self.sidebar_pages:
+            return
+        from .tab_manager_window import CHAT_TAB_ID
+
+        button = self._tabs.get(CHAT_TAB_ID)
+        if button is None:
+            return
+        action = "展开会话列表" if self._sidebar_toggle_collapsed and self._active_id == CHAT_TAB_ID else ""
+        if action != button.accessibleDescription():
+            button.setAccessibleDescription(action)
+            name = button.accessibleName()
+            button.setToolTip(f"{name}（{action}）" if action else name)
+
     def _on_tab_clicked(self, tab_id: str) -> None:
+        # 折叠后再次点当前的「编码」图标，直接回到会话列表。切换页面和
+        # 程序同步选中态不展开。
+        if self.sidebar_pages and self._sidebar_toggle_collapsed and tab_id == self._active_id:
+            from .tab_manager_window import CHAT_TAB_ID
+
+            if tab_id == CHAT_TAB_ID:
+                self.sidebar_toggle_requested.emit()
         self.set_active_tab(tab_id)
         self.tab_clicked.emit(tab_id)

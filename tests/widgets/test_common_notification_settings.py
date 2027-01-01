@@ -65,6 +65,7 @@ def test_catalog_wav_contents_and_legacy_settings(cfg):
 
 def test_player_switches_and_cancels_pending_audio(monkeypatch, qapp):
     monkeypatch.setattr(sounds, "_WINDOWS", False)
+    monkeypatch.setattr(sounds, "_MAC", False)
     media = pytest.importorskip("PyQt5.QtMultimedia")
     effect = Mock(Ready=2, Error=3)
     effect.status.return_value = 1
@@ -99,6 +100,54 @@ def test_player_switches_and_cancels_pending_audio(monkeypatch, qapp):
     assert create.call_count == 2
     assert effect.play.call_count == 2
     assert beep.call_count == 2
+
+
+def test_mac_sound_replacement_and_failure(monkeypatch, qapp):
+    from PyQt5 import QtCore
+
+    from PyQt5 import sip
+
+    def fake_player():
+        player = QtCore.QObject()
+        player.start = Mock()
+        player.kill = Mock()
+        player.finished = Mock()
+        player.errorOccurred = Mock()
+        player.deleteLater = Mock()
+        return player
+
+    first, second, third, closing = [fake_player() for _ in range(4)]
+    process = Mock(side_effect=[first, second, third, closing], FailedToStart=1)
+    monkeypatch.setattr(QtCore, "QProcess", process)
+    monkeypatch.setattr(sounds.Path, "is_file", lambda self: True)
+    monkeypatch.setattr(sounds, "_WINDOWS", False)
+    monkeypatch.setattr(sounds, "_MAC", True)
+    monkeypatch.setattr(sounds, "_mac_sound", None)
+    monkeypatch.setattr(sounds, "_effect", None)
+    monkeypatch.setattr(QApplication, "beep", Mock())
+    sounds.play_notification_sound("short")
+    first.start.assert_called_once_with("/usr/bin/afplay", [str(sounds._SOUND_DIR / "short.wav")])
+    sounds.play_notification_sound("wood")
+    first.kill.assert_called_once()
+    first.finished.connect.call_args.args[0](1)
+    assert sounds._mac_sound is second
+    sounds.play_notification_sound("none")
+    second.kill.assert_called_once()
+    second.finished.connect.call_args.args[0](1)
+    QApplication.beep.assert_not_called()
+    sounds.play_notification_sound("wood")
+    third.errorOccurred.connect.call_args.args[0](process.FailedToStart)
+    QApplication.beep.assert_called_once()
+    assert sounds._mac_sound is None
+    for player in (first, second, third):
+        player.deleteLater.assert_called_once()
+    sounds.play_notification_sound("short")
+    on_finished = closing.finished.connect.call_args.args[0]
+    sip.delete(closing)
+    on_finished(1)
+    assert sounds._mac_sound is None
+    closing.deleteLater.assert_not_called()
+    QApplication.beep.assert_called_once()
 
 
 @pytest.fixture
@@ -272,7 +321,7 @@ def test_unsupported_options_and_cancel_are_not_saved(cfg, monkeypatch):
     card.commonWebSection = Mock()
     card.window = lambda: None
     monkeypatch.setattr(InfoBar, "error", Mock())
-    monkeypatch.setattr(llm_settings_card, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(llm_settings_card, "sys", SimpleNamespace(platform="unsupported"))
     for key in ("auto_start", "lock_screen_remote"):
         card._write_common_value(key, "true")
         card.commonWebSection.push_value.assert_called_with(key, False)
@@ -294,6 +343,38 @@ def test_unsupported_options_and_cancel_are_not_saved(cfg, monkeypatch):
     monkeypatch.setattr("plugins.foundation.utils.startup_manager.get_registered_command", Mock(side_effect=[None, "drifox"]))
     card._write_common_value("auto_start", "true")
     assert cfg.auto_start.value and json.loads(cfg.file.read_bytes())["General"]["AutoStart"]
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+def test_login_and_remote_round_trip_in_common_settings(cfg, tmp_path, monkeypatch, platform):
+    from pathlib import Path
+
+    from plugins.foundation.utils import startup_manager as startup
+    from plugins.integrations.system import lock_screen_remote
+
+    card = LLMSettingsCard.__new__(LLMSettingsCard)
+    card.cfg = cfg
+    card.commonWebSection = Mock()
+    card.window = lambda: None
+    runtime = SimpleNamespace(platform=platform, executable=sys.executable)
+    monkeypatch.setattr(llm_settings_card, "sys", runtime)
+    monkeypatch.setattr(startup, "sys", runtime)
+    monkeypatch.setattr(startup, "_is_windows", lambda: False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    mgr = Mock()
+    mgr.enable.return_value = {"enabled": True}
+    monkeypatch.setattr(lock_screen_remote, "get_lock_screen_remote_manager", lambda: mgr)
+    for enabled in (True, False):
+        for key in ("auto_start", "lock_screen_remote"):
+            card._write_common_value(key, str(enabled).lower())
+            assert card._common_values()[key] is enabled
+        assert startup._login_path().exists() is enabled
+        data = json.loads(cfg.file.read_bytes())
+        assert data["General"]["AutoStart"] is enabled
+        assert data["System"]["LockScreenRemote"] is enabled
+    mgr.enable.assert_called_once_with(lock_now=False, keep_display_on=True)
+    mgr.disable.assert_called_once_with()
 
 
 def test_visual_preference_persists_and_refreshes_open_sessions(cfg, monkeypatch):
@@ -340,13 +421,10 @@ def test_existing_cards_follow_switch_without_viewer_replacement(cfg, qtbot):
 
 
 def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch):
-    from plugins.qt_frontend.widgets.card_render_core import _should_use_qt_renderer
     from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     if servo_host_path() is None:
         pytest.skip("需要本地 Servo 宿主")
-    monkeypatch.delenv("DRIFOX_QT_RENDERER", raising=False)
-    monkeypatch.delenv("DRIFOX_RENDER_CHANNEL_AUTO", raising=False)
     play = Mock()
     monkeypatch.setattr(sounds, "play_notification_sound", play)
     scan = Mock()
@@ -357,6 +435,10 @@ def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch)
     card._set_active_page("common")
     card.show()
     page = card.commonWebSection
+    index = card._settings_search_index()
+    for title, key in (("窗口置顶", "window_always_on_top"), ("锁屏远程", "lock_screen_remote"), ("开机自启", "auto_start")):
+        result = index.results([title], [])[0]
+        assert (result.tab, result.key) == ("common", key)
     qtbot.waitUntil(lambda: bool(page._view and page._committed_height), timeout=12000)
 
     def js(code):
@@ -367,23 +449,25 @@ def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch)
 
     visual_checked = """return document.querySelector('[data-key="visual_preference"]').getAttribute('aria-checked')"""
     assert js(visual_checked) == "true"
-    assert js("return document.querySelectorAll('button.switch').length") == 9
-    if sys.platform != "win32":
-        assert js("return document.querySelectorAll('button.switch:disabled').length") == 2
+    assert js("return document.querySelectorAll('button.switch').length") == 11
+    expected_disabled = 0 if sys.platform in ("win32", "darwin", "linux") else 2
+    assert js("return document.querySelectorAll('button.switch:disabled').length") == expected_disabled
     for key in (
+        "window_always_on_top",
         "notify_skip_focused",
         "notify_enabled",
         "crash_notify",
         "single_instance",
+        "remember_desktop_state",
         "message_identity",
         "visual_preference",
-        "qt_renderer",
+        "ctrl_enter_send",
     ):
         item = getattr(cfg, card._COMMON_ITEMS[key])
         before = item.value
         js(f"""document.querySelector('[data-key="{key}"]').click()""")
         qtbot.waitUntil(lambda: item.value != before)
-    assert _should_use_qt_renderer("正文")
+    assert cfg.ctrl_enter_send.value is True
     for key, value in (
         ("agent_runtime", "fox-runtime"), ("busy_enter", "queue"),
         ("session_auto_archive_days", "14"), ("notify_sound", "wood"),
@@ -406,6 +490,13 @@ def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch)
         item = getattr(cfg, attr)
         assert on_disk[item.group][item.name] == item.value
     assert js(visual_checked) == "false"
+    from plugins.qt_frontend.widgets.cards.settings.personal_account_row import _PersonalMorePopup
+
+    topmost = """return document.querySelector('[data-key="window_always_on_top"]').getAttribute('aria-checked')"""
+    assert js(topmost) == "true"
+    _PersonalMorePopup._on_topmost_toggled(SimpleNamespace(_cfg=cfg), False)
+    qtbot.waitUntil(lambda: js(topmost) == "false")
+    assert not json.loads(cfg.file.read_bytes())["UI"]["WindowAlwaysOnTop"]
     cfg.llm_visual_preference.value = True
     qtbot.waitUntil(lambda: js(visual_checked) == "true")
     cfg.llm_agent_runtime.value = "builtin"

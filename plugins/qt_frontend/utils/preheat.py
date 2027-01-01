@@ -198,6 +198,34 @@ def warm_render_imports() -> None:
         logger.debug("[Preheat] 解析模块预热失败", exc_info=True)
 
 
+def prepare_window_modules(parent, modules):
+    """后台准备解析器，GUI 线程分批导入内置控件，返回服务就绪后等待的步骤。"""
+    ready = StartupReady(parent)
+    retry = False
+
+    def warm():
+        nonlocal retry
+        try:
+            yield from modules()
+        except Exception:
+            # 预热时可能有依赖尚未就绪。正常启动路径再试一次，不让等待方永久挂起。
+            retry = True
+            logger.debug("[Preheat] 内置控件将等服务就绪后导入", exc_info=True)
+
+    def start():
+        run_startup_steps(parent, warm(), ready.set)
+
+    run_startup_io(parent, warm_render_imports, start, start, name="render-imports")
+
+    def complete():
+        if not ready():
+            yield ready.when_ready
+        if retry:
+            yield from modules()
+
+    return complete()
+
+
 def run_startup_steps(
     parent,
     steps: Generator[int | None | Callable[[Callable[[], None]], None], None, None],
@@ -223,7 +251,7 @@ def _advance(parent, steps, on_ready):
             cleanup = _OwnerCleanup(parent, steps.close)
 
             def resume():
-                if not sip.isdeleted(parent):
+                if not sip.isdeleted(parent) and cleanup.cancel():
                     parent.destroyed.disconnect(cleanup.run)
                     cleanup.deleteLater()
                     _advance(parent, steps, on_ready)

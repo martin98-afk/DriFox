@@ -154,6 +154,37 @@ def test_empty_hooks_and_live_subscription(monkeypatch):
     assert [c.args[0] for c in hook.trigger_event.call_args_list] == ["PostToolUse", "PreToolUse", "PostToolUse"]
 
 
+@pytest.mark.parametrize(
+    ("inputs", "expected"),
+    [
+        ([], ""),
+        ([{"role": "user", "content": "创建模型"}], "创建模型"),
+        ([{"role": "user", "_interject": True, "content": "只检查场景"}], "只检查场景"),
+        ([{"role": "user", "_hook_event": "TeamMail", "content": "团队任务"}], "团队任务"),
+        ([{"role": "user", "content": "<system-reminder>用户原文"}], "<system-reminder>用户原文"),
+    ],
+)
+def test_tool_hooks_use_session_input_after_plugin_change(monkeypatch, inputs, expected):
+    """市场安装后第一轮，工具钩子仍需拿到用户指令，避免插件通知盖掉它。"""
+    messages = [
+        *inputs,
+        {"role": "user", "_hook_event": "PluginChanged", "content": "新增工具"},
+        {"role": "user", "_hook_injected": True, "content": "工具返回的提醒"},
+        {"role": "assistant", "content": "准备调用"},
+    ]
+    trigger = Mock(return_value=[])
+    session = SimpleNamespace(session_id="test", messages=messages)
+    tools = _new_resources()
+    tools._backend = SimpleNamespace(
+        hook_manager=SimpleNamespace(trigger_event=trigger), session_manager=True, get_current_session=lambda sid: session
+    )
+    monkeypatch.setattr(tools, "_resolve_session_workdir", lambda sid: "/wd")
+    hooks = tool_hooks.ToolHooks(tools)
+    for event in ("PreToolUse", "PostToolUse"):
+        hooks.runtime_hook(event, "bash", {"command": "echo ok"}, "test", {"ok": True}, [], usage=(1, 100))
+    assert [c.kwargs["current_message"] for c in trigger.call_args_list] == [expected, expected]
+
+
 def test_parallel_failure_and_forwarded_denial_keep_original_order(monkeypatch):
     register()
     register("forward", metadata={"resolve_call": lambda args: ("hidden", args)})

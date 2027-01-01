@@ -83,7 +83,7 @@ class TurnEvents:
         self.state = {}
         self.had_tools = False
         # 实例由当前工具服务绑定，事件实现只负责回合结束时释放。
-        self.review = self.evidence = None
+        self.readback_only, self.evidence = False, None
         self.sequence = 0
         self.closed = False
         self.allowed_tools = None
@@ -112,7 +112,7 @@ class TurnEvents:
         closing = event in ("finish", "abort")
         if closing:
             self.closed = True
-            self.review = self.evidence = None
+            self.readback_only, self.evidence = False, None
             # 终态回调仍能读取本轮数据，已关闭的连接不再持有插件或向新工具注入它。
             if state:
                 self.state = {}
@@ -144,9 +144,9 @@ class TurnEvents:
             worker.tools = [t for t in worker.tools if t.get("function", {}).get("name") in self.allowed_tools]
         if getattr(worker, "tools", None) and review:
             try:
-                dependencies.capability_delivery.bind_review(self, worker)
+                dependencies.capability_delivery.bind_receipts(self, worker)
             except Exception as exc:
-                log.debug("跳过本轮回执核对 %s", type(exc).__name__)
+                log.debug("跳过本轮工具回执绑定 %s", type(exc).__name__)
         return ""
 
 

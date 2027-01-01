@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-开机自启管理 — HKLM Run 键 + UAC 提权 helper（PeekAgent 模式）
+登录自启管理。macOS 使用用户 LaunchAgent，Linux 使用 XDG Autostart。
+
+Windows 使用 HKLM Run 键 + UAC 提权 helper。
 
 - 写 HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Run
   （带 KEY_WOW64_64KEY，避免 32/64 位注册表重定向），所有用户生效
@@ -44,8 +46,90 @@ def _main_py_path() -> Path:
     return Path(__file__).resolve().parents[3] / "main.py"
 
 
+_LAUNCH_LABEL = "com.drifox.autostart"
+
+
+def _login_path() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "LaunchAgents" / f"{_LAUNCH_LABEL}.plist"
+    if sys.platform == "linux":
+        root = Path(os.environ.get("XDG_CONFIG_HOME", ""))
+        if not root.is_absolute():
+            root = Path.home() / ".config"
+        return root / "autostart" / "drifox.desktop"
+    raise RuntimeError("当前平台不支持开机自启配置。")
+
+
+def _login_target() -> tuple[list[str], Path]:
+    # 保留虚拟环境的解释器路径，resolve() 会将其展开到全局 Python。
+    exe = Path(sys.executable).absolute()
+    if not (getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS")):
+        main = _main_py_path()
+        return [str(exe), str(main)], main.parent
+    if sys.platform == "darwin" and exe.parent.parts[-2:] == ("Contents", "MacOS"):
+        bundle = exe.parents[2]
+        if bundle.suffix == ".app":
+            return ["/usr/bin/open", str(bundle)], bundle.parent
+    # AppImage 挂载点在退出后失效。
+    if sys.platform == "linux" and os.environ.get("APPIMAGE"):
+        exe = Path(os.environ["APPIMAGE"]).absolute()
+    return [str(exe)], exe.parent
+
+
+def _desktop_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+
+
+def _desktop_arg(arg: str) -> str:
+    # Desktop Entry 先解码字符串，再解析 Exec 引号和 % 字段，不经过 shell。
+    escaped = "".join("\\" + c if c in '\\"$\x60' else c for c in arg)
+    return '"' + _desktop_escape(escaped.replace("%", "%%")) + '"'
+
+
+def _login_entry() -> str:
+    args, cwd = _login_target()
+    if sys.platform == "darwin":
+        import plistlib
+
+        return plistlib.dumps(
+            {
+                "Label": _LAUNCH_LABEL,
+                "ProgramArguments": args,
+                "WorkingDirectory": str(cwd),
+                "RunAtLoad": True,
+                "LimitLoadToSessionType": "Aqua",
+            }
+        ).decode()
+    if sys.platform == "linux":
+        command = " ".join(map(_desktop_arg, args))
+        return (
+            "[Desktop Entry]\nType=Application\nName=DriFox\n"
+            f"Exec={command}\nPath={_desktop_escape(str(cwd))}\nTerminal=false\n"
+        )
+    raise RuntimeError("当前平台不支持开机自启配置。")
+
+
+def _update_login_entry(enabled: bool) -> None:
+    path = _login_path()
+    if not enabled:
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = _login_entry().encode()
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        try:
+            tmp.write(data)
+            tmp.close()
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
 def build_startup_command() -> str:
-    """构建写入注册表的开机自启命令"""
+    """构建本机应登记的启动命令或登录项文件内容。"""
+    if not _is_windows():
+        return _login_entry()
+
     if getattr(sys, "frozen", False) or hasattr(sys, "_MEIPASS"):
         # 打包后：后台静默启动，使用 cmd /c 设置工作目录为 exe 所在目录，
         # 避免注册表 Run 键默认 CWD（system32）导致相对路径资源加载失败
@@ -96,9 +180,12 @@ def configure_auto_start(enabled: bool):
 
 
 def get_registered_command() -> str | None:
-    """读取 HKLM 注册表当前记录的启动命令；不存在返回 None（读不需要提权）"""
+    """读取本机登记内容。只有不存在时返回 None，读取错误交给调用方处理。"""
     if not _is_windows():
-        return None
+        try:
+            return _login_path().read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
 
     import winreg
 
@@ -190,14 +277,10 @@ def shell_execute_and_wait(verb: str, file: str, parameters: str = "") -> int:
 
 
 def request_auto_start_update(enabled: bool):
-    """
-    请求更新开机自启：弹 UAC，由提权 helper 子进程完成实际写入。
-
-    Raises:
-        RuntimeError: 非 Windows / 用户取消 UAC / helper 写入失败（含错误详情）
-    """
+    """更新当前用户的登录项。Windows 保留原来的 UAC 提权流程。"""
     if not _is_windows():
-        raise RuntimeError("当前平台不支持开机自启配置。")
+        _update_login_entry(enabled)
+        return
 
     error_file = tempfile.NamedTemporaryFile(prefix="drifox_startup_", suffix=".txt", delete=False)
     error_path = error_file.name
@@ -263,18 +346,8 @@ def maybe_handle_startup_helper(argv: list[str]) -> int | None:
 
 
 def sync_auto_start_from_config():
-    """
-    启动时同步：校验 HKLM 注册表健康度，防止云端配置覆盖打回本机自启状态。
-
-    HKLM 写入需要 UAC，启动时不能自动提权，因此本函数**只读不写注册表**：
-    - 注册表命令与当前预期一致（本机真实开启）：
-      配置为 False（多见于云端 app.config 覆盖）→ 回写配置为 True，注册表为准
-    - 注册表命令过期（exe 挪位置 / 开发↔打包切换）：
-      保持配置 False，日志提示需在设置中重新开启（重开会触发 UAC 重写）
-    - 注册表无项：
-      配置为 True 时回写 False，不自动提权补写
-    """
-    if not _is_windows():
+    """启动只读本机启动项。命令过期时由用户重新开启，禁止自动写入或提权。"""
+    if not _is_windows() and sys.platform not in ("darwin", "linux"):
         return
 
     try:
@@ -282,30 +355,14 @@ def sync_auto_start_from_config():
 
         cfg = Settings.get_instance()
         if not Settings._config_loaded:
-            logger.warning("[AutoStart] 配置未成功加载，跳过注册表同步，保留现有状态")
+            logger.warning("[AutoStart] 配置未成功加载，跳过启动项同步")
             return
 
-        config_enabled = bool(cfg.auto_start.value)
-        reg_cmd = get_registered_command()
-        logger.info(f"[AutoStart] 配置={config_enabled}, HKLM注册表={'无' if reg_cmd is None else '有'}")
-
-        if reg_cmd is None:
-            if config_enabled:
-                logger.warning("[AutoStart] 注册表无自启项，已按本机状态关闭开关")
-                cfg.set(cfg.auto_start, False, save=True)
-            return
-
-        expected_cmd = build_startup_command()
-        if reg_cmd != expected_cmd:
-            # 命令过期：exe 挪位置或开发↔打包切换。配置回 False 引导用户重开（触发 UAC 重写）
-            logger.warning("[AutoStart] 注册表命令过期，自启不会生效，请在设置中关闭后重新开启")
-            if config_enabled:
-                cfg.set(cfg.auto_start, False, save=True)
-            return
-
-        # 本机真实开启：云端覆盖把配置打成 False 时，以本机注册表为准回写
-        if not config_enabled:
-            logger.info("[AutoStart] 配置为关但注册表有效（疑似云端覆盖），以本机注册表为准回写配置")
-            cfg.set(cfg.auto_start, True, save=True)
+        registered = get_registered_command()
+        enabled = registered is not None and registered == build_startup_command()
+        if registered is not None and not enabled:
+            logger.warning("[AutoStart] 本机启动项与当前版本不符，请在设置中重新开启")
+        if bool(cfg.auto_start.value) != enabled:
+            cfg.set(cfg.auto_start, enabled, save=True)
     except Exception:
         logger.exception("[AutoStart] 同步开机自启状态失败")

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
 from loguru import logger
-from PyQt5.QtCore import QSize, Qt, pyqtSignal
+from PyQt5.QtCore import QSize, Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QFrame, QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget
 
 from drifox_zero.sdk import LoopTimer
@@ -159,6 +159,9 @@ class SubAgentRunPanel(QWidget):
         self._scroll.setWidget(self._body_wrap)
         layout.addWidget(self._scroll)
 
+        self._layout_timer = QTimer(self)
+        self._layout_timer.setSingleShot(True)
+        self._layout_timer.timeout.connect(self._notify_height)
         self._motion = DisclosureMotion(self._scroll, self._notify_height, self._settled)
         self._motion.progressChanged.connect(self._collapse_btn.set_progress)
         self._collapse_btn.set_progress(1.0)
@@ -303,7 +306,15 @@ class SubAgentRunPanel(QWidget):
         self._sync_visibility()
         self._update_stats()
         self._start_ticks()
-        self._emit_height()
+        # 首行决定挂载高度。并发新增的其余行共用一次外层布局和滚动锚点补偿。
+        if len(self._rows) == 1:
+            self._emit_height()
+        else:
+            # 滚动范围必须立即与新行一致，延后内部几何会在首次展开时丢失末行锚点。
+            self._sync_scroll_height()
+            self._motion.refresh_target()
+            if not self._layout_timer.isActive():
+                self._layout_timer.start(0)
 
     def finish_task(self, task_id: str, success: bool = True) -> None:
         """全部完成时仅自动模式收起。"""
@@ -315,10 +326,14 @@ class SubAgentRunPanel(QWidget):
             self._finished_order.append(task_id)
         self._enforce_finished_fifo()
         self._update_stats()
-        if not self._has_running():
-            self._stop_ticks()
-            if self._view_state.manual_collapsed is None:
-                self._set_collapsed(True, animate=True)
+        if self._has_running():
+            # 结束单行只更新状态和标题。最后一行负责同步结算高度与折叠动画。
+            if not self._layout_timer.isActive():
+                self._layout_timer.start(0)
+            return
+        self._stop_ticks()
+        if self._view_state.manual_collapsed is None:
+            self._set_collapsed(True, animate=True)
         self._emit_height()
 
     def reopen_task(
@@ -433,6 +448,7 @@ class SubAgentRunPanel(QWidget):
             items: [{task_id, agent_name, description, model_name?, tool_call_count?,
                      elapsed_seconds?, context_usage?, success?}, ...]
         """
+        changed = False
         for item in items or []:
             if not isinstance(item, dict):
                 continue
@@ -449,7 +465,11 @@ class SubAgentRunPanel(QWidget):
                 context_usage=str(item.get("context_usage") or ""),
                 success=bool(item.get("success", True)),
                 current_task_id=str(item.get("current_task_id") or ""),
+                _batch=True,
             )
+            changed = True
+        if changed:
+            self._sync_completed_rows()
 
     def show_completed_task(
         self,
@@ -462,6 +482,8 @@ class SubAgentRunPanel(QWidget):
         context_usage: str = "",
         success: bool = True,
         current_task_id: str = "",
+        *,
+        _batch: bool = False,
     ) -> None:
         """补一条已完成任务行（会话重载 / 历史回看）。
 
@@ -500,7 +522,10 @@ class SubAgentRunPanel(QWidget):
         if task_id not in self._finished_order:
             self._finished_order.append(task_id)
         self._enforce_finished_fifo()
+        if not _batch:
+            self._sync_completed_rows()
 
+    def _sync_completed_rows(self):
         if self._view_state.manual_collapsed is None and not self._has_running():
             self._set_collapsed(True)
         self._sync_visibility()
@@ -602,6 +627,7 @@ class SubAgentRunPanel(QWidget):
                 self._emit_height()
 
     def _emit_height(self) -> None:
+        self._layout_timer.stop()
         self._sync_scroll_height()
         self._motion.refresh_target()
         self._notify_height()

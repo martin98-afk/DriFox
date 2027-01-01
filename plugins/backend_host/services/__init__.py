@@ -65,16 +65,24 @@ def _activate_desktop():
     if _desktop_scope is None:
         raise RuntimeError("桌面执行进程启动作用域不可用")
     if _desktop_scope["hub"] is None:
-        _desktop_scope["hub"] = start_process(
-            entry="main.py", flag="--backend-worker", post=dispatch.post, describe=_context,
+        from ..desktop_ipc import DesktopCallAudit, DesktopInbox
+
+        inbox = DesktopInbox(dispatch.post)
+        _desktop_scope["inbox"] = inbox
+        hub = _desktop_scope["hub"] = start_process(
+            entry="main.py", flag="--backend-worker", post=inbox.post, describe=_context,
             parallel=not _desktop_scope["migrating"],
         )
+        hub.channel.owner_call_observer = DesktopCallAudit()
 
 
 def _stop_desktop():
     if _desktop_scope is not None and (hub := _desktop_scope["hub"]) is not None:
         _desktop_scope["hub"] = None
-        hub.close()
+        try:
+            hub.close()
+        finally:
+            _desktop_scope.pop("inbox").close()
 
 
 @contextmanager

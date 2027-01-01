@@ -5,9 +5,32 @@ T19 批次1 上收：fresh_registry（UIPluginRegistry 变体）原散布于本�
 测试文件，定义体一致：新建实例并 monkeypatch 单例入口，
 用例结束由 monkeypatch 自动还原 get_instance；_instance 直接赋值覆盖。
 """
+import importlib.util
+import os
+from pathlib import Path
+
 import pytest
 
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+
+
+@pytest.fixture(scope="session")
+def community_plugins_dir() -> Path:
+    """按显式来源或本地安装位置加载插件，独立源码包不需要复制个人配置。"""
+    source = os.environ.get("DRIFOX_COMMUNITY_SOURCE")
+    root = Path(source).expanduser() if source else Path(__file__).resolve().parents[2] / ".drifox"
+    return root / "plugins"
+
+
+@pytest.fixture(scope="module")
+def project_dashboard(community_plugins_dir):
+    path = community_plugins_dir / "project-dashboard" / "ui" / "dashboard.py"
+    assert path.is_file(), f"找不到 {path}，可通过 DRIFOX_COMMUNITY_SOURCE 指定 DriFoxPlugins 仓库根目录"
+    spec = importlib.util.spec_from_file_location("pd_dashboard", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 @pytest.fixture()

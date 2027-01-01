@@ -25,14 +25,14 @@ from plugins.tool_backend.toolkit.registry import ToolRegistry
 
 
 @pytest.fixture()
-def installed_tool(tmp_path, monkeypatch):
+def installed_tool(tmp_path, monkeypatch, community_plugins_dir):
     """经实际加载器在临时用户目录加载，同一份旧 SDK 插件不能直接交给 Python 导入。"""
     from plugins.extension_host.loaders import legacy_sdk
     from plugins.foundation.utils import app_paths
     from plugins.tool_backend.loaders import plugin_tool_loader
 
     owner = "live-data"
-    source = _ROOT / ".drifox" / "plugins" / owner
+    source = community_plugins_dir / owner
     target = tmp_path / "plugins" / owner
     for relative in (".drifox-plugin/plugin.json", "tools/live_data.py"):
         (target / relative).parent.mkdir(parents=True, exist_ok=True)

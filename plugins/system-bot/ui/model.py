@@ -19,9 +19,33 @@ def capability(name: str) -> Callable[..., Any]:
     return value
 
 
+def _host_default():
+    with suppress(ValueError):
+        config = capability("model.config")() or {}
+        if config.get("模型名称") and config.get("API_URL"):
+            return config
+    # 首次进入 Bot 时，宿主可能还没有当前会话。只沿用当前或唯一聊天供应商。
+    providers = [p for p in (capability("provider.list")() or []) if p.get("capability_type", "chat") == "chat"]
+    preferred = [p for p in providers if p.get("is_current")] or providers
+    if len(preferred) != 1 or not (provider := preferred[0].get("id")):
+        return {}
+    models = capability("model.enumerate")(provider) or []
+    current = [m for m in models if m.get("is_current")]
+    if len(current) == 1 and (name := current[0].get("name")):
+        return capability("model.config_for")(f"{provider}:{name}") or {}
+    # 动态供应商可能只有已保存的模型名，还未同步下拉列表。
+    with suppress(ValueError):
+        saved = capability("model.config_for")(provider) or {}
+        if saved.get("模型名称") and saved.get("API_URL"):
+            return saved
+    if len(models) == 1 and (name := models[0].get("name")):
+        return capability("model.config_for")(f"{provider}:{name}") or {}
+    return {}
+
+
 def resolve(bot):
     query = bot.get("modelKey")
-    config = dict((capability("model.config_for")(query) if query else capability("model.config")()) or {})
+    config = dict((capability("model.config_for")(query) if query else _host_default()) or {})
     if not config.get("模型名称") or not config.get("API_URL"):
         raise ValueError(f"请为 {bot['name']} 选择可用的聊天模型")
     level = bot.get("thinkingLevel")
@@ -91,8 +115,9 @@ def stream(config, messages, tools, session, token):
     return requests.stream(config, messages, tools, session, token)
 
 
-def schema(name, description, *fields):
-    params = dict(type="object", properties={f: {"type": "string"} for f in fields}, required=list(fields))
+def schema(name: str, description: str, *fields: str, **optional: dict[str, Any]) -> dict[str, Any]:
+    properties = {f: {"type": "string"} for f in fields} | optional
+    params = dict(type="object", properties=properties, required=list(fields))
     return dict(type="function", function=dict(name=name, description=description, parameters=params))
 
 
@@ -104,7 +129,14 @@ def mcp_schemas():
 def allowed_tools(bot, folder):
     tools = []
     if bot.get("questions"):
-        tools.append(schema("ask_user", "需要用户补充信息时提出问题", "question"))
+        question = schema(
+            "ask_user",
+            "仅在确实缺少信息时提问。可提供 2 至 6 个简短选项，允许多选时设 multiSelect。",
+            "question",
+            options=dict(type="array", items=dict(type="string", maxLength=100), minItems=2, maxItems=6),
+            multiSelect=dict(type="boolean"),
+        )
+        tools.append(question)
         tools.append(schema("ask_form", "用表单向用户提问，labels 为换行分隔的字段名称，最多六个", "title", "labels"))
     if folder and bot.get("files"):
         tools.extend(

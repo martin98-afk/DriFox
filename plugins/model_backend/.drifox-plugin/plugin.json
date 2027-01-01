@@ -25,6 +25,13 @@
         "description": "同一会话的连接最多空闲 55 秒，可续接的 Codex 连接最多空闲 5 分钟。切换模型、凭据或代理后重新建立。"
       },
       {
+        "key": "draft_preconnect",
+        "label": "输入时提前建立聊天模型的 HTTPS 连接",
+        "type": "bool",
+        "default": true,
+        "description": "需开启连接预热。仅准备所选 Chat 服务的网络连接，服务和代理可见建连。不会发送草稿、模型请求或模型密钥。"
+      },
+      {
         "key": "codex_followup",
         "type": "bool",
         "default": true,

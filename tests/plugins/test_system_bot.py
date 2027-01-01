@@ -6,6 +6,7 @@ import threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -58,12 +59,18 @@ def test_first_show_decodes_local_avatars_without_inlining_panel(bot, qtbot, mon
     side.show()
     wait_web(qtbot, side)
     qtbot.waitUntil(
-        lambda: bool(evaluate(qtbot, side, """
+        lambda: bool(
+            evaluate(
+                qtbot,
+                side,
+                """
             const images = [...root.querySelectorAll('img.bt-raster')];
             return ['01.png', 'custom-079.webp'].every(name => images.some(
                 image => image.src.endsWith('/assets/avatars/' + name) && image.naturalWidth === 256
             ));
-        """))
+        """,
+            )
+        )
     )
     assert sizes and max(sizes) < 64 * 1024
 
@@ -202,7 +209,9 @@ def test_collapse_toggle_keeps_avatar_nodes(bot, qtbot):
     qtbot.waitUntil(
         lambda: bool(
             evaluate(
-                qtbot, side, "return !!root.querySelector('.bt-tile .bt-mark') && !!root.querySelector('.pi-section-toggle')"
+                qtbot,
+                side,
+                "return !!root.querySelector('.bt-tile .bt-mark') && !!root.querySelector('.pi-section-toggle')",
             )
         )
     )
@@ -503,7 +512,8 @@ def test_schedule_and_template(bot, qtbot, monkeypatch):
     )
 
 
-def test_openai_sse(bot, qtbot, monkeypatch, tmp_path):
+@pytest.mark.parametrize("main_entry", [False, True])
+def test_openai_sse(bot, qtbot, monkeypatch, tmp_path, main_entry):
     from plugins.model_backend.registries.serializer_registry import SerializerRegistry
     from plugins.model_backend.registries.transport_registry import TransportRegistry
 
@@ -546,8 +556,12 @@ def test_openai_sse(bot, qtbot, monkeypatch, tmp_path):
             c = bot.controller()
             c.current["workDir"] = str(tmp_path)
             (tmp_path / "sse-check.txt").write_bytes(b"ok")
-            c.start(c.current, "开始")
             key = c.current["id"]
+            if main_entry:
+                c.api.invoke("team.private.send", dict(botId=key, content="开始"))
+                assert c.data["jobs"][-1]["autoTeam"] and len(c.data["bots"]) == 1
+            else:
+                c.start(c.current, "开始")
             qtbot.waitUntil(lambda: bool(c.pending.get(key)) or not c.active, timeout=8000)
             assert c.pending.get(key), c.current["chat"][-1]["text"]
             assert "openai_chat" in transports.transports()
@@ -1374,6 +1388,7 @@ def test_fetch_local_preview(bot, qtbot, monkeypatch, fmt):
 
         assert not hasattr(bot.api.hosttools.available("preview")["webfetch"][1], "impl")
         entry = ToolRegistry.get_instance().get("webfetch")
+        assert entry is not None and entry.impl is not None
         monkeypatch.setitem(entry.impl.__globals__, "_tinyfish_fetch", lambda *a: pytest.fail("本机链接不应提交给远端"))
         try:
             assert c.start(b, "查看本机预览")
@@ -1448,7 +1463,10 @@ def test_registered_skill_tool_and_batch(bot, qtbot, monkeypatch, tmp_path, skil
     call("team.capability.attach", change)
     call("team.capability.attach", change)
     assert b["capabilities"] == ["drifox-help", key] and other["capabilities"] == [key]
-    assert "DriFox 使用指南" not in c.store.path.read_text()
+    # 从已绑定的系统技能中取正文标识，文档标题调整不应破坏注入和移除检查。
+    source = (skill_library[0]["path"] / "drifox-help" / "SKILL.md").read_text(encoding="utf-8")
+    heading = next(line for line in source.splitlines() if line.startswith("# "))
+    assert heading not in c.store.path.read_text()
     results = []
 
     def stream(cfg, messages, tools, *args):
@@ -1462,7 +1480,7 @@ def test_registered_skill_tool_and_batch(bot, qtbot, monkeypatch, tmp_path, skil
     monkeypatch.setattr(bot.model, "stream", stream)
     assert c.start(b, "如何接入模型？")
     qtbot.waitUntil(lambda: bool(c.pending.get(b["id"])) or not c.active)
-    assert "本地内容" in results[0][0] and "DriFox 使用指南" in results[0][0]
+    assert "本地内容" in results[0][0] and heading in results[0][0]
     assert "skill" in results[0][2]
     request = c.pending[b["id"]][0]
     assert "models.md" in request["detail"]
@@ -1482,7 +1500,7 @@ def test_registered_skill_tool_and_batch(bot, qtbot, monkeypatch, tmp_path, skil
     assert b["capabilities"] == ["drifox-help"] and other["capabilities"] == []
     assert c.start(b, "继续")
     qtbot.waitUntil(lambda: not c.active)
-    assert "DriFox 使用指南" not in results[-1][0] and "skill" not in results[-1][2]
+    assert heading not in results[-1][0] and "skill" not in results[-1][2]
 
 
 def test_registered_skill_pack_and_project(bot, qtbot, monkeypatch, tmp_path, skill_library):
@@ -2951,7 +2969,7 @@ def test_ten_rounds_end_in_a_tool_free_delivery(bot, qtbot, monkeypatch, tmp_pat
     assert c.data["jobs"][-1]["status"] == "completed"
 
 
-def test_bot_progress_batch_cost(bot, monkeypatch):
+def test_bot_progress_batch_cost(bot, monkeypatch, qtbot):
     from queue import SimpleQueue
     from types import SimpleNamespace
 
@@ -2967,10 +2985,14 @@ def test_bot_progress_batch_cost(bot, monkeypatch):
     c.active[key] = turn
     c.pending[key] = []
     writes, payloads = [], []
-    save = c.store.save
+    save = c.store.write_snapshot
     pane = SimpleNamespace(c=c, isVisible=lambda: True, emit_web=lambda event, data: payloads.append(data))
     c.progress.connect(lambda *args: bot.webview.Pane.progress(pane, *args))
-    monkeypatch.setattr(c.store, "save", lambda: writes.append(save()))
+    def write(snapshot):
+        save(snapshot)
+        writes.append(snapshot[0])
+
+    monkeypatch.setattr(c.store, "write_snapshot", write)
     try:
         for _ in range(30):
             turn.events.put(("delta", row["id"], "测" * 24))
@@ -2984,7 +3006,8 @@ def test_bot_progress_batch_cost(bot, monkeypatch):
             turn.events.put(("tool", row["id"], "list"))
             turn.events.put(("tool_end", row["id"], dict(status="completed", detail="返回结果")))
         c.drain()
-        assert len(writes) == 1 and len(row["toolEvents"]) == 10
+        qtbot.waitUntil(lambda: len(writes) == 1)
+        assert len(row["toolEvents"]) == 10
         assert json.loads(c.store.path.read_bytes())["bots"][0]["chat"][-1]["toolEvents"] == row["toolEvents"]
         # 同名工具交错完成时，失败和预览均须归到原调用。
         for cid in ("one", "two"):
@@ -3129,7 +3152,7 @@ def test_web_reference_shares_only_confirmed_excerpt(bot, qtbot, monkeypatch):
     assert "交付物正文" in histories[-1] and "已更新的原文" not in histories[-1]
 
 
-def review_room(bot):
+def review_room(bot) -> dict[str, Any]:
     c = bot.controller()
     people = [c.current, *(bot.store.new_bot(name) for name in ("文档", "分析", "核查"))]
     c.data["bots"] = people
@@ -3474,3 +3497,75 @@ def test_switch_running_group_to_chat_only(bot, qtbot, monkeypatch, tmp_path):
     qtbot.waitUntil(lambda: bool(c.pending.get("g")))
     assert calls[-1] == ("文档", True)
     c.stop("g")
+
+
+def test_bot_checkpoints_use_zero_pool_and_coalesce_without_gui_wait(bot, qtbot, monkeypatch):
+    """真实插件能力池：慢盘不能阻塞 GUI，保存顺序不能倒退。"""
+    import time
+
+    from PyQt5.QtCore import QTimer
+
+    c = bot.controller()
+    assert c._checkpoint_tasks is not None
+    started, release = threading.Event(), threading.Event()
+    writes, ticks, captures = [], [], []
+    write_json = bot.store.write_json
+    capture = c.store.capture
+
+    def count_capture():
+        snapshot = capture()
+        captures.append(snapshot[0])
+        return snapshot
+
+    monkeypatch.setattr(c.store, "capture", count_capture)
+
+    def slow_write(path, data):
+        if path == c.store.path:
+            writes.append(data["bots"][0]["chat"][-1]["text"])
+            if len(writes) == 1:
+                started.set()
+                assert release.wait(4)
+        write_json(path, data)
+
+    monkeypatch.setattr(bot.store, "write_json", slow_write)
+    timer = QTimer()
+    timer.setInterval(20)
+    timer.timeout.connect(lambda: ticks.append(time.monotonic()))
+    timer.start()
+    try:
+        row = bot.store.line("User", "snapshot-0")
+        c.current["chat"].append(row)
+        assert c.checkpoint()
+        qtbot.waitUntil(started.is_set)
+        for i in range(1, 31):
+            row["text"] = f"snapshot-{i}"
+            assert c.checkpoint()
+        qtbot.wait(900)
+        assert len(ticks) >= 20 and writes == ["snapshot-0"] and len(captures) == 1
+        release.set()
+        qtbot.waitUntil(lambda: not c._checkpoint_inflight and not c._checkpoint_pending, timeout=5000)
+        assert writes == ["snapshot-0", "snapshot-30"] and len(captures) == 2
+        assert json.loads(c.store.path.read_bytes())["bots"][0]["chat"][-1]["text"] == "snapshot-30"
+    finally:
+        release.set()
+        timer.stop()
+
+
+def test_bot_late_checkpoint_cannot_overwrite_critical_save(bot):
+    c = bot.controller()
+    row = bot.store.line("User", "old")
+    c.current["chat"].append(row)
+    stale = c.store.capture()
+    row["text"] = "new"
+    assert c.save()
+    c.store.write_snapshot(stale)
+    assert json.loads(c.store.path.read_bytes())["bots"][0]["chat"][-1]["text"] == "new"
+
+
+def test_bot_checkpoint_detects_external_write(bot, qtbot):
+    c = bot.controller()
+    external = {"externally_modified": True}
+    c.store.path.write_text(json.dumps(external))
+    assert c.checkpoint()
+    qtbot.waitUntil(lambda: bool(c.fault))
+    assert json.loads(c.store.path.read_bytes()) == external

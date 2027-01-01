@@ -63,6 +63,7 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
 
     def __init__(self, parent=None):
         self.cfg = base_settings()
+        self._management_dialog = None
         self._current_tab = "overview"
         self._skills_cache = self._skills_save_timer_obj = None
         self._suppress_plugin_changed = False
@@ -129,6 +130,8 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
 
     def _create_view(self):
         super()._create_view()
+        # 切回保留期内的能力页时，用已有画面等候 Servo 恢复后的首帧。
+        self._view._preserve_hidden_frame = True
         self._wheel_forwarder.enabled = False
         self.setMinimumHeight(0)
         self.setMaximumHeight(16777215)
@@ -152,6 +155,8 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             self._ensure_skills()
 
     def hideEvent(self, event):
+        if self._management_dialog is not None:
+            self._management_dialog.reject()
         self._reload.stop()
         self._skills_cache = None
         if self.mcpListCard:
@@ -176,10 +181,51 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
     def set_children(self, key, children):
         self._reload.start()
 
+    def _confirm_management(self):
+        from drifox_zero.sdk import ConfirmDialog
+
+        if self._management_dialog is not None:
+            return
+        dialog = ConfirmDialog(
+            fit_parent=True,
+            title="允许 AI 接管这些设置吗？",
+            content=(
+                "开启后，AI 可以直接保存更改。误操作也会影响后续对话。\n\n"
+                "•  管理常用技能和常驻工具，暂停普通工具。\n"
+                "•  创建提示钩子，自动触发时可能产生额外模型费用。\n"
+                "•  修改开放的软件和插件设置，批量切换插件模型、新增子代理等级。\n\n"
+                "查看当前界面和公开设置无需接管。接管工具不提供密钥读写。\n"
+                "脚本和 HTTP 钩子须由你确认保存。MCP 和工具审批仍按原权限执行。\n\n"
+                "你可以随时在这里关闭接管。已保存的更改会保留。"
+            ),
+            confirm_text="允许并开启",
+            cancel_text="取消",
+            parent=self,
+        )
+        self._management_dialog = dialog
+        dialog.confirmed.connect(self._enable_management)
+        dialog.finished.connect(self._management_closed)
+        dialog.finished.connect(dialog.deleteLater)
+        # QDialog.open() 会请求窗口模态，macOS 可能将其作为原生 Sheet 展示。
+        # 保持 MaskDialogBase 的普通子控件属性，只在当前浮卡内显示。
+        dialog.show()
+        dialog.setFocus()
+
+    def _enable_management(self):
+        if not self.cfg.ai_capability_management.value:
+            capability_management.set_management_enabled(self.cfg, True)
+        self._reload.start()
+
+    def _management_closed(self):
+        self._management_dialog = None
+        self._reload.start()
+
     def write_value(self, key, raw):
         if key == "ai_capability_management":
-            if raw in ("true", "false"):
-                capability_management.set_management_enabled(self.cfg, raw == "true")
+            if raw == "true" and not self.cfg.ai_capability_management.value:
+                self._confirm_management()
+            elif raw == "false" and self.cfg.ai_capability_management.value:
+                capability_management.set_management_enabled(self.cfg, False)
                 self._reload.start()
         elif key == "tool_loading":
             if raw in ("true", "false"):

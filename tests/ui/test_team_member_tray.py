@@ -543,6 +543,23 @@ def test_team_dialog_draft_return_and_exit(
         qtbot.waitUntil(lambda: entry.text() == "离开团队")
         confirm = open_popup()
         assert button("teamDisband").isChecked()
+        if not carry:
+            departing = view._current_session_id
+            button("teamLeaveOne").click()
+            confirm.click()
+            qtbot.waitUntil(lambda: not team_manager.is_team_member(departing))
+            successor = team_manager.get_leader_window_id(run_id=run)
+            assert successor
+            qtbot.waitUntil(lambda: view._current_session_id == successor, timeout=10000)
+            assert view._team_run_id == run and entry.text() == "离开团队"
+            host._request_history_activation(sid)
+            qtbot.waitUntil(lambda: view._current_session_id == sid)
+            qtbot.waitUntil(lambda: button("resumeTeam") is not None, timeout=2500)
+            button("resumeTeam").click()
+            qtbot.waitUntil(lambda: view._current_session_id == successor, timeout=10000)
+            assert len(team_manager.get_members(run_id=run)) == 3
+            assert not team_manager.is_team_member(departing)
+            confirm = open_popup()
         from drifox_zero.sdk import scale_font_size
 
         for control in (button("teamLeaveOne"), button("teamDisband"), button("teamCancel"), confirm):

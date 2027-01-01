@@ -986,7 +986,7 @@ class Settings(config_items.QConfig):
     auto_start = config_items.ConfigItem("General", "AutoStart", False, config_items.BoolValidator())
 
     # 版本信息
-    current_version = "v0.8.4"
+    current_version = "v0.8.6"
     # 构建变体：pyqt5 | pyside6。同一 Release 同时挂两套安装包，更新器据此选包，
     # 插件市场据此选官方插件库分支（pyqt5 → main，pyside6 → pyside6）。
     # CI 构建期由 release.yml 的 Inject build_variant 步骤按 matrix 覆写，缺省取本分支值。
@@ -1022,6 +1022,7 @@ class Settings(config_items.QConfig):
 
     # 单实例限制：开启后同时只允许运行一个 Drifox 实例（重启生效）
     enable_single_instance = config_items.ConfigItem("General", "EnableSingleInstance", False, config_items.BoolValidator())
+    remember_desktop_state = config_items.ConfigItem("General", "RememberDesktopState", True, config_items.BoolValidator())
 
     # 闲置会话自动归档：off 关闭 / 7 / 14 / 30 天无新消息自动归档为 jsonl+zstd
     # 归档文件并从历史列表移除（内容不删，可在归档页恢复）
@@ -1048,10 +1049,6 @@ class Settings(config_items.QConfig):
 
     # 密码模式批量 KDF salt（hex，持久化复用；nonce 每次随机，安全性不受影响）
     secret_kdf_salt = config_items.ConfigItem("General", "SecretKdfSalt", "")
-
-    # 灰度开关：消息正文用纯 Qt 块级渲染器（MarkdownBlockViewer）替代 QWebEngineView。
-    # 仅作用于 assistant 卡片（welcome 卡 JS 交互复杂暂不灰度）；默认关闭。
-    qt_message_renderer = config_items.ConfigItem("General", "QtMessageRenderer", False, config_items.BoolValidator())
 
     # 版本管理设置
     patch_platform = config_items.ConfigItem(
@@ -1110,8 +1107,9 @@ class Settings(config_items.QConfig):
         "short",
         config_items.OptionsValidator(config_items.NOTIFICATION_SOUNDS),
     )
-    # 繁忙时 Enter 键行为（仅智能体运行时生效；Ctrl+Enter 恒为另一行为）
+    # 繁忙时 Enter 键行为（仅智能体运行时生效，反向快捷键由发送方式决定）
     # interject=插话发送（hook 式注入当前对话流，不停 worker）；queue=排队发送（排队卡片，结束后自动续发）
+    ctrl_enter_send = config_items.ConfigItem("General", "CtrlEnterSend", False, config_items.BoolValidator())
     busy_enter_behavior = config_items.OptionsConfigItem(
         "General",
         "BusyEnterBehavior",
@@ -1276,10 +1274,8 @@ class Settings(config_items.QConfig):
 
     # ========== Tab 管理器 ==========
     enable_tab_manager = config_items.ConfigItem("UI", "EnableTabManager", True, config_items.BoolValidator())
-    # 窗口几何/面板宽度不做记忆（打开时固定默认 1100x800 居中 + 侧边栏 304），
-    # 原 tab_panel_width / tab_panel_collapsed / tab_manager_geometry 配置项已移除
-    # 实际值来源：tab_manager_window.py:_restore_geometry（1100x800 居中）、
-    # ：_DEFAULT_PANEL_WIDTH = 304（content 宽）
+    # 原 tab_panel_width / tab_panel_collapsed / tab_manager_geometry 配置项已移除。
+    # 桌面窗口现场由 qt_frontend 写入本机 app_state，不参与配置同步。
     window_always_on_top = config_items.ConfigItem("UI", "WindowAlwaysOnTop", False, config_items.BoolValidator())
 
     # 自动档沿用 Qt WARP 和 Servo 硬件优先；显式软件档让两者都使用 WARP。

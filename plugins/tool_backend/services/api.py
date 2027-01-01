@@ -78,8 +78,7 @@ def register(services):
     publish_module(
         "capability_delivery",
         "..runtime.capability_delivery",
-        "DeliveryReview",
-        "bind_review",
+        "bind_receipts",
         "non_action",
         "is_test_command",
     )
@@ -98,7 +97,7 @@ def register(services):
     publish_module(
         "command_safety", "..toolkit.command_safety", "classify_command", "needs_shell", "run_safe", "run_with_shell"
     )
-    publish_module("delivery_evidence", "..runtime.delivery_evidence", "DELIVERY_REASONS", "TurnEvidence")
+    publish_module("delivery_evidence", "..runtime.delivery_evidence", "TurnEvidence")
     publish_module("resources", "..execution.resources", "open_resources")
     publish_module("facets", "..capabilities.facets", "build_facet")
     publish_module("invocations", "..execution.execution_context", "activate_tool_context", "get_active_tool_context")

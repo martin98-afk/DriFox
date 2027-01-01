@@ -1417,6 +1417,10 @@ def _write_switch(cfg, item, raw: str) -> bool:
     return value
 
 
+def _supports_system_settings() -> bool:
+    return sys.platform in ("win32", "darwin", "linux")
+
+
 def _switch_row(key: str, title: str, desc: str, *, disabled: bool | None = None) -> dict:
     row: dict = {"type": "switch", "key": key, "title": title, "desc": desc}
     if disabled is not None:
@@ -2606,13 +2610,15 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         },
         "common": {
             "workspaces_dir": ("项目与工作区", "默认项目目录", "工作目录 工作区路径 项目路径 项目文件夹 默认文件夹"),
-            "lock_screen_remote": ("启动与运行", "锁屏远程", ""),
-            "auto_start": ("启动与运行", "开机自启", "开机启动 开机自动启动"),
+            "lock_screen_remote": ("启动与运行", "锁屏远程", "保持唤醒 防休眠 屏幕常亮"),
+            "auto_start": ("启动与运行", "开机自启", "开机启动 开机自动启动 登录启动"),
+            "window_always_on_top": ("启动与运行", "窗口置顶", "始终置顶 最前端 悬浮"),
             "single_instance": ("启动与运行", "单实例限制", ""),
+            "remember_desktop_state": ("启动与运行", "状态记忆", "恢复窗口 位置 大小 侧边栏 工作台 最后会话 重启"),
             "message_identity": ("消息与输入", "消息身份行", ""),
             "visual_preference": ("消息与输入", "可视化倾向", "截图 录屏 图片 视频 预览 成果 文字汇报"),
-            "qt_renderer": ("消息与输入", "纯 Qt 消息渲染（实验）", "纯 Qt 消息渲染"),
             "agent_runtime": ("消息与输入", "主智能体运行时", "Agent Runtime 引擎"),
+            "ctrl_enter_send": ("消息与输入", "Ctrl+Enter 发送", "回车换行 发送快捷键 消息发送方式"),
             "busy_enter": (
                 "消息与输入",
                 "繁忙时 Enter 键行为",
@@ -3353,11 +3359,13 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
     _COMMON_ITEMS = {
         "lock_screen_remote": "lock_screen_remote_enabled",
         "auto_start": "auto_start",
+        "window_always_on_top": "window_always_on_top",
         "single_instance": "enable_single_instance",
+        "remember_desktop_state": "remember_desktop_state",
         "message_identity": "ui_message_identity",
         "visual_preference": "llm_visual_preference",
-        "qt_renderer": "qt_message_renderer",
         "agent_runtime": "llm_agent_runtime",
+        "ctrl_enter_send": "ctrl_enter_send",
         "busy_enter": "busy_enter_behavior",
         "notify_enabled": "llm_notify_enabled",
         "notify_skip_focused": "llm_notify_skip_focused",
@@ -3387,8 +3395,14 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
         from ....utils.notification_sounds import NOTIFICATION_SOUNDS
 
-        windows = sys.platform == "win32"
+        supported = _supports_system_settings()
+        wake_hint = (
+            "运行时请求保持系统唤醒，屏幕常亮取决于桌面环境（需要 systemd-inhibit）"
+            if sys.platform == "linux" else "运行时请求保持系统唤醒和屏幕常亮，不会主动锁屏"
+        )
         isolated = bool(os.environ.get("DRIFOX_DATA_DIR"))
+        # 旧进程可先热更新界面，新增的系统配置项要到下次进程启动才会注册。
+        memory_available = hasattr(self.cfg, "remember_desktop_state")
         self._agent_runtime_options = self._runtime_options()
         self.commonWebSection = self._add_web_page(
             "common",
@@ -3418,18 +3432,29 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                             _switch_row(
                                 "lock_screen_remote",
                                 "锁屏远程",
-                                "运行期间保持系统唤醒、屏幕常亮"
-                                if windows
-                                else "保持系统唤醒和屏幕常亮，仅支持 Windows",
-                                disabled=not windows,
+                                wake_hint if supported else "当前平台不支持保持唤醒",
+                                disabled=not supported,
                             ),
                             _switch_row(
                                 "auto_start",
                                 "开机自启",
-                                "系统启动时自动运行 DriFox" if windows else "当前仅支持 Windows",
-                                disabled=not windows,
+                                "登录桌面后自动运行 DriFox" if supported else "当前平台不支持登录自启",
+                                disabled=not supported,
+                            ),
+                            _switch_row(
+                                "window_always_on_top",
+                                "窗口置顶",
+                                "让主窗口保持在其他普通窗口上方，实际效果取决于窗口管理器"
+                                if sys.platform == "linux" else "让主窗口保持在其他普通窗口上方",
                             ),
                             _switch_row("single_instance", "单实例限制", "开启后只允许一个 DriFox 实例，重启生效"),
+                            _switch_row(
+                                "remember_desktop_state",
+                                "状态记忆",
+                                "重启时恢复窗口位置和大小、上次会话及左右侧栏。关闭后从新对话开始"
+                                if memory_available else "重启 DriFox 后可设置状态记忆",
+                                disabled=not memory_available,
+                            ),
                         ],
                     },
                     {
@@ -3448,14 +3473,14 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                                 "主动用图片和录屏展示进度与成果。关闭后优先使用文字，仍可按需展示",
                             ),
                             _switch_row(
-                                "qt_renderer",
-                                "纯 Qt 消息渲染（实验）",
-                                "新加载的助手消息改用原生控件渲染，已显示的消息保持原样",
+                                "ctrl_enter_send",
+                                "Ctrl+Enter 发送",
+                                "开启后按 Enter 换行，Ctrl+Enter 发送，Ctrl+Shift+Enter 使用另一种繁忙发送方式。",
                             ),
                             _select_row(
                                 "busy_enter",
                                 "繁忙时 Enter 键行为",
-                                "回复中按 Enter 可插话或排队，Ctrl+Enter 使用另一种方式。按 Shift+Enter 换行。",
+                                "回复中发送可插话或排队。默认按 Enter 发送，Ctrl+Enter 使用另一种方式。Shift+Enter 换行。",
                                 options=[
                                     {"value": "interject", "label": "插话发送"},
                                     {"value": "queue", "label": "排队发送"},
@@ -3513,14 +3538,17 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         from ....dispatch import watch_setting
 
         for attr in (*self._COMMON_ITEMS.values(), "default_workspaces_dir"):
-            watch_setting(getattr(self.cfg, attr), self._refresh_common_values)
+            if (item := getattr(self.cfg, attr, None)) is not None:
+                watch_setting(item, self._refresh_common_values)
 
     def _refresh_common_values(self, item):
         # 只推送变更字段，避免旧快照覆盖 Web 页上快速连点的其他开关。
         for key, attr in self._COMMON_ITEMS.items():
-            if item is getattr(self.cfg, attr):
-                unsupported = sys.platform != "win32" and key in ("auto_start", "lock_screen_remote")
-                self._sync_common_value(key, self._common_values()[key] if key == "agent_runtime" else (False if unsupported else item.value))
+            if item is getattr(self.cfg, attr, None):
+                value = self._common_values()[key] if key == "agent_runtime" else item.value
+                if not _supports_system_settings() and key in ("auto_start", "lock_screen_remote"):
+                    value = False
+                self._sync_common_value(key, value)
                 return
         self._sync_common_value("workspaces_dir", self._common_values()["workspaces_dir"])
 
@@ -3534,11 +3562,12 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         from ....dependencies import base_paths
 
         override = str(self.cfg.default_workspaces_dir.value or "").strip()
-        values = {key: getattr(self.cfg, attr).value for key, attr in self._COMMON_ITEMS.items()}
+        values = {key: item.value for key, attr in self._COMMON_ITEMS.items() if (item := getattr(self.cfg, attr, None)) is not None}
+        values.setdefault("remember_desktop_state", True)
         from ....dependencies import agent_runtimes
         values["agent_runtime"] = agent_runtimes.normalize_id(values["agent_runtime"], global_choice=True)
         values["workspaces_dir"] = str(base_paths.get_default_workspaces_dir(override))
-        if sys.platform != "win32":
+        if not _supports_system_settings():
             values.update(lock_screen_remote=False, auto_start=False)
         return values
 
@@ -3554,7 +3583,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 self._sync_common_value(key, self._common_values()[key])
                 return
         if not item.validator.validate(value) or (
-            sys.platform != "win32" and key in ("auto_start", "lock_screen_remote")
+            not _supports_system_settings() and key in ("auto_start", "lock_screen_remote")
         ):
             self._sync_common_value(key, self._common_values()[key])
             return
@@ -6566,6 +6595,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         mgr = lock_screen_remote.get_lock_screen_remote_manager()
         if enabled:
             if not mgr.enable(lock_now=False, keep_display_on=True)["enabled"]:
+                if sys.platform == "linux":
+                    raise RuntimeError("无法保持唤醒，请检查 systemd-inhibit 和登录会话权限。")
                 raise RuntimeError("系统未接受保持唤醒请求，请检查电源设置。")
         else:
             mgr.disable()

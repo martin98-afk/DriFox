@@ -98,13 +98,6 @@ def _project_messages(
                 if prune is None:
                     prune = engine_messages.prune_tool_content_for_api
                 content = prune(content)
-            trace = normalized.get("ptc_trace")
-            if (
-                normalized.get("name") == "programmatic"
-                and isinstance(trace, dict)
-                and trace.get("partial_attempt") is True
-            ):
-                content += "\n[本次脚本有子调用失败或返回内容不完整，已生效的操作勿重复执行。]"
         elif role == "user" and ctx.supports_vision and isinstance(content, list):
             if attachments := normalized.get("_image_attachments"):
                 content = _label_image_attachments(content, attachments)

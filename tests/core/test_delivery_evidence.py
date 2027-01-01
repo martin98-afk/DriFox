@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from plugins.tool_backend.runtime.capability_delivery import bind_review
+from plugins.tool_backend.runtime.capability_delivery import bind_receipts
 from plugins.tool_backend.runtime.delivery_evidence import TurnEvidence, delivery_state
 from drifox_zero import sdk
 from plugins.tool_backend.loaders.plugin_tool_loader import _PluginRegistryProxy
@@ -30,7 +30,7 @@ def host(lab):
     worker.llm_config = {"模型名称": "local"}
     worker._is_cancelled = False
     worker._lifetime_expired = worker._has_pending_interject = lambda: False
-    bind_review(events, worker)
+    bind_receipts(events, worker)
     return worker, events, events.evidence
 
 
@@ -61,7 +61,7 @@ def test_ticket_completion_bound_to_provider_id_and_call(host):
     assert state.open
     assert all(v not in str(vars(state)) for v in ("sensitive-job", "do-not-export"))
     record(state, "query", job("complete"))
-    assert not state.open and not state.summary()
+    assert not state.open and not state.outcome_states()
 
 
 @pytest.mark.parametrize("value", [True, None, {}, {"id": "", "state": "complete"}, {"id": "a", "state": []}])
@@ -69,7 +69,7 @@ def test_bad_delivery_can_never_clear_a_valid_failure(host, value):
     _, _, state = host
     record(state, "submit", job("failed"))
     record(state, "query", {"delivery": value})
-    assert len(state.open) == 2 and "业务验收失败" in state.summary()
+    assert len(state.open) == 2 and "failed" in state.outcome_states()
     assert not delivery_state({"success": True, "status": "done"})
 
 
@@ -79,12 +79,12 @@ def test_exit_zero_and_unrelated_success_do_not_prove_tests(host, status):
     cmd: dict = dict(source="plugin:system-core", args={"command": "pytest -q a.py"})
     passed = {"exit_code": 0, "test_summary": "passed"}
     record(state, "bash", dict(passed, test_summary=status), **cmd)
-    assert state.needs_check()
+    assert state.open
     record(state, "bash", passed, source="plugin:system-core", args={"command": "pytest -q b.py"})
     record(state, "bash", dict(passed, exit_code=1), **cmd)
     assert state.open
     record(state, "bash", passed, **cmd)
-    assert not state.open and not state.needs_check()
+    assert not state.open
     record(state, "submit", job("pending"))
     assert state.outcome_states() == ["pending"]
 
@@ -100,8 +100,8 @@ def test_partial_children_and_failed_write_are_independent(host):
     record(state, "write", {"write_verified": True}, source=core, args={"path": "b.txt"})
     assert len(state.open) == 2
     record(state, "edit", {"write_verified": True}, source=core, args={"path": "a.txt"})
-    assert len(state.open) == 1 and "部分" in state.summary()
-    assert not state.needs_check()
+    assert len(state.open) == 1 and any(r.state == "partial" for r in state.open.values())
+    assert not state.outcome_states()
     assert "secret" not in repr(vars(state))
 
 
@@ -115,27 +115,25 @@ def test_real_executed_failure_does_not_replace_other_results_or_replay(lab, run
     lab.add("queue", "送入队列", queue)
     result = run([("queue", {}), ("queue", {}), "已保存文件，归档还要等。"], "整理一下")
     assert len(calls) == 1 and result.answer == "已保存文件，归档还要等。"
-    assert result.activity == result.stored_activity == [{"kind": "verification", "reasons": ["pending"]}]
+    assert result.activity == result.stored_activity == []
     assert "sensitive-job" not in str(result.requests) + result.saved
 
 
-def test_user_change_clears_receipts_and_repair(host):
+def test_user_change_clears_receipts(host):
     worker, events, state = host
     record(state, "submit", job("pending"))
-    state.repair = "old"
     worker.session_messages.append({"role": "user", "_turn_id": "next", "content": "还有呢"})
-    bind_review(events, worker)
-    assert not events.evidence.open and not events.evidence.repair
+    bind_receipts(events, worker)
+    assert not events.evidence.open and events.evidence is not state
     events.emit("abort")
     assert events.evidence is None
 
 
-def test_local_check_preserves_summary_and_emits_separate_gap(host):
+def test_local_check_preserves_summary_and_keeps_internal_receipt(host):
     worker, events, state = host
     record(state, "submit", job("failed"))
-    answer = state.check(events, "部分产物已经保存。")
-    assert answer == "部分产物已经保存。" and not hasattr(events, "steering")
-    assert state.activity == {"kind": "verification", "reasons": ["failed"]}
+    assert not hasattr(events, "steering")
+    assert state.outcome_states() == ["failed"]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell")
@@ -148,11 +146,11 @@ def test_real_exit_zero_cannot_hide_a_failed_test_with_management_off(direct, tm
     assert result.success and result.data["exit_code"] == 0 and result.data["test_summary"] == "failed"
     state = direct.events.evidence
     state.observe([dict(name="bash", tool_call_id="private-call-1", success=True)])
-    assert state.open and "验收失败" in state.summary()
+    assert state.open and "test_failed" in state.outcome_states()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell")
-def test_real_failed_test_receipt_corrects_contradictory_draft(direct, tmp_path):
+def test_real_failed_test_receipt_does_not_change_draft(direct, tmp_path):
     direct.start("运行测试")
     state = direct.events.evidence
     assert state.requested_tests
@@ -161,28 +159,21 @@ def test_real_failed_test_receipt_corrects_contradictory_draft(direct, tmp_path)
     result = direct.invoke("bash", command=command, description="运行测试")
     assert not result.success and result.data["test_summary"] == "failed"
     state.observe([dict(name="bash", tool_call_id="private-call-1", success=False)])
-    assert state.check(direct.events, "所有测试通过。") == "测试验收失败，尚未确认复测通过。其他步骤请以实际工具返回为准。"
-    assert state.activity == {"kind": "verification", "reasons": ["test_failed"]}
-    assert state.check(direct.events, "测试失败。") == "测试失败。"
-    assert "测试验收失败" in state.check(direct.events, "已修改配置。")
+    assert state.outcome_states() == ["test_failed"]
     # 与前一版错开文件长度，避免同秒改写时 pytest 命中失败用例的旧字节码。
     write(tmp_path / "test_delivery.py", "def test_delivery():\n    assert 1 + 1 == 2\n")
     result = direct.invoke("bash", command=command, description="运行测试")
     assert result.success and result.data["test_summary"] == "passed"
     state.observe([dict(name="bash", tool_call_id="private-call-2", success=True)])
-    assert not state.open and state.check(direct.events, "所有测试通过。") == "所有测试通过。"
+    assert not state.open
 
 
-def test_structured_test_failure_cannot_be_claimed_success_even_if_incidental(host):
+def test_incidental_test_failure_never_replaces_the_model_summary(host):
     _, events, state = host
     record(state, "bash", {"exit_code": 1, "test_summary": "failed"}, source="plugin:system-core",
            args={"command": "pytest -q"}, success=False)
     assert not state.requested_tests
-    summary = "已保存配置。"
-    assert state.check(events, summary) == summary
-    for draft in ("测试通过。", "测试失败，但全部测试通过。", "All tests passed."):
-        answer = state.check(events, draft)
-        assert "测试验收失败" in answer and answer != draft
+    assert state.outcome_states() == ["test_failed"]
 
 
 def test_opaque_failure_needs_verified_retest_not_exit_zero(host):
@@ -191,11 +182,11 @@ def test_opaque_failure_needs_verified_retest_not_exit_zero(host):
     def result(command, ok):
         return dict(name="bash", tool_call_id="local", arguments={"command": command}, success=ok)
     state.observe([result("pytest -q test_one.py", False), result("pytest -q test_one.py", True)])
-    assert state.open and "测试验收失败" in state.check(events, "测试通过。")
+    assert state.open
     state.observe([result("pytest -q test_other.py", True)])
     assert state.open
     state.observe([result("pytest -q test_one.py", True)])
-    assert state.open and "测试验收失败" in state.check(events, "测试通过。")
+    assert state.open
 
 
 def test_captured_untyped_failure_can_be_cleared_by_same_scope_verified_retest(host):
@@ -209,7 +200,7 @@ def test_captured_untyped_failure_can_be_cleared_by_same_scope_verified_retest(h
     assert state.open
     record(state, "bash", {"exit_code": 0, "test_summary": "passed"}, source="plugin:system-core",
            args={"command": command})
-    assert not state.open and state.check(events, "测试通过。") == "测试通过。"
+    assert not state.open
 
 
 @pytest.mark.parametrize("command", ["pytest --collect-only", "python -m pytest --version", "pytest --help"])
@@ -219,10 +210,9 @@ def test_test_inspection_cannot_create_verified_receipt(host, command):
     record(state, "bash", {"exit_code": 0, "test_summary": "passed"}, source="plugin:system-core",
            args={"command": command})
     assert not state.test_seen and not state.open
-    assert "未取得可确认通过的测试摘要" in state.check(events, "测试通过。")
     record(state, "bash", {"exit_code": 0, "test_summary": "passed"}, source="plugin:system-core",
            args={"command": "pytest -q"})
-    assert state.test_seen and state.check(events, "测试通过。") == "测试通过。"
+    assert state.test_seen
 
 
 def test_hidden_discovery_and_opaque_alternatives(host):
@@ -230,7 +220,7 @@ def test_hidden_discovery_and_opaque_alternatives(host):
     record(state, "tool_search", None, source="plugin:assistant_hub")
     assert not state.open
     record(state, "bash", {"exit_code": 0}, source="plugin:system-core")
-    assert not state.needs_check()
+    assert not state.outcome_states()
 
 
 @pytest.mark.parametrize(
@@ -256,8 +246,7 @@ def test_command_entry_is_not_a_text_search(command, expected):
 def test_verified_write_preserves_normal_summary(host):
     worker, events, state = host
     record(state, "write", {"write_verified": True}, source="plugin:system-core", args={"path": "a.txt"})
-    summary = "a.txt 的版本号是 1.0.0，其他内容保持不变。"
-    assert state.check(events, summary) == summary
+    assert not state.open
     assert not hasattr(events, "steering")
 
 
@@ -266,27 +255,25 @@ def test_unresolved_ticket_survives_incomplete_ledger(host, monkeypatch):
     record(state, "send", job("pending"))
     for _ in range(80):
         record(state, "other", None)
-    answer = state.check(events, "部分产物已经保存。")
-    assert answer == "部分产物已经保存。"
-    assert state.activity == {"kind": "verification", "reasons": ["pending"]}
+    assert not hasattr(events, "steering")
+    assert state.outcome_states() == ["pending"]
 
 
 def test_no_extra_check_on_opaque_success_without_counterevidence(host, monkeypatch):
     worker, events, state = host
     record(state, "alternate", job("complete"))
-    assert not state.needs_check()
-    assert state.check(events, "green") == "green"
+    assert not state.outcome_states()
 
 
 def test_restricted_and_child_sessions_do_not_hold_receipts(host):
     worker, events, state = host
     record(state, "send", job("failed"))
     events.allowed_tools = {"read"}
-    bind_review(events, worker)
+    bind_receipts(events, worker)
     assert events.evidence is None
     events.allowed_tools = None
     events.child = True
-    bind_review(events, worker)
+    bind_receipts(events, worker)
     assert events.evidence is None
 
 
@@ -305,10 +292,10 @@ def test_three_step_receipt_matrix(lab):
             elif ok:
                 pending.discard(target)
             assert len(state.open) == len(pending)
-            assert bool(state.summary()) == bool(pending)
+            assert bool(state.outcome_states()) == bool(pending)
 
 
-def test_model_repeating_an_unsettled_request_cannot_spin_forever(lab, run):
+def test_repeated_requests_cannot_replay_or_insert_a_reply(lab, run):
     submits = []
 
     def queue():
@@ -316,21 +303,20 @@ def test_model_repeating_an_unsettled_request_cannot_spin_forever(lab, run):
         return sdk.ToolResult(True, "accepted", data=job("pending"))
 
     lab.add("queue", "送入队列", queue)
-    result = run([("queue", {})] * 8 + ["green"], "打个包")
+    result = run([("queue", {})] * 3 + ["green"], "打个包")
     assert submits == [1]
-    assert len(result.requests) <= 4 and "尚未取得" in result.answer
+    assert len(result.requests) == 4 and result.answer == "green"
 
 
-def test_any_useful_batch_resets_repeat_limit(host):
+def test_any_useful_batch_preserves_replay_protection(host):
     _, _, state = host
     record(state, "submit", job("pending"))
     for i in range(3):
         cid = str(i)
         assert state.blocked("plugin:test", "submit", {}, cid)
         state.observe([dict(tool_call_id=cid, name="submit", success=False)])
-        assert not state.repair
         record(state, "check", job("complete", "other"))
-    assert state.open and not state.repair
+    assert state.open and state.blocked("plugin:test", "submit", {})
 
 
 def _run_test(state, command, status, *, workdir="/workspace", timeout=22, count=None):
@@ -375,12 +361,11 @@ def test_failed_read_only_exploration_and_red_then_green_preserve_final_summary(
     _run_test(state, runner + node, "failed")
     assert state.open
     _run_test(state, runner + node + " tests/test_timing.py", "passed", timeout=35, count=7)
-    assert not state.open and not state.summary()
+    assert not state.open and not state.outcome_states()
     _run_test(
         state, runner + "tests/test_tabs.py tests/test_timing.py tests/test_stack.py", "passed", timeout=65, count=78
     )
-    draft = "修复前复现，修复后 78 项通过。原生窗口未验证。"
-    assert state.check(events, draft) == draft
+    assert not state.open
     assert "test_tabs" not in repr(vars(state))
 
 
@@ -399,7 +384,7 @@ def test_partial_or_unknown_script_is_not_discarded(host, lab, changes):
     _, _, state = host
     _script_trace(state, lab, **changes)
     _run_test(state, "pytest tests/test_other.py", "passed", count=3)
-    assert "部分" in state.summary()
+    assert any(r.state == "partial" for r in state.open.values())
 
 
 @pytest.mark.parametrize(
@@ -421,8 +406,8 @@ def test_partial_coverage_cannot_erase_failure(host, later, workdir, count):
     worker, events, state = host
     _run_test(state, "pytest tests/a.py::test_one", "failed")
     _run_test(state, later, "passed", workdir=workdir, count=count)
-    assert state.open and state.check(events, "报告") == "报告"
-    assert state.activity == {"kind": "verification", "reasons": ["test_failed"]}
+    assert state.open
+    assert state.outcome_states() == ["test_failed"]
 
 
 def test_only_covered_test_is_cleared_on_retry(host):
@@ -458,7 +443,7 @@ def test_recover_real_pytest_after_repair_and_larger_run(direct, tmp_path):
     write(tmp_path / "test_tab.py", "def test_drag():\n    assert True\n")
     result = invoke(command + " test_more.py", 30)
     assert result.success and result.data["pytest_clean_passes"] == 2
-    assert not state.open and not state.summary()
+    assert not state.open and not state.outcome_states()
 
 
 @pytest.mark.parametrize("reverse", [True, False])
@@ -494,7 +479,7 @@ def test_only_unambiguous_pytest_results_confirm_wider_run(text, count):
     assert evidence(0, text, True) == {"exit_code": 0, "test_summary": "passed", "pytest_clean_passes": count}
 
 
-@pytest.mark.parametrize("reason", ["disabled", "overflow", "long"])
+@pytest.mark.parametrize("reason", ["disabled", "overflow"])
 def test_script_attempt_never_appends_diagnostic_to_summary(host, lab, monkeypatch, reason):
     worker, events, state = host
     _script_trace(state, lab, success=True)
@@ -506,10 +491,7 @@ def test_script_attempt_never_appends_diagnostic_to_summary(host, lab, monkeypat
         for _ in range(65):
             record(state, "other", None)
 
-    draft = "已调整项目菜单。相关测试 5 passed。尚未在实际界面核验。"
-    if reason == "long":
-        draft = "变更明细\n" * 700 + draft
-    assert state.check(events, draft) == draft
+    assert not state.outcome_states()
     assert state.open and state.blocked("plugin:system-ptc", "programmatic", {"code": "private"})
 
 
@@ -523,7 +505,7 @@ def test_worker_script_attempt_preserves_stream_and_history(lab, run, data, stor
         impl=lambda **kw: sdk.ToolResult(True, "执行结束", data=data),
         danger="safe",
     )
-    draft = "已调整菜单并通过测试。**实际界面尚未核验。**"
+    draft = "变更明细\n" * 700 + "已调整菜单并通过测试。**实际界面尚未核验。**"
     result = run([(name, {}), draft], "好，优化")
     assert result.answer == draft
     assert "programmatic：只完成了部分操作" not in result.saved + str(result.requests)
@@ -543,7 +525,7 @@ def test_worker_script_attempt_preserves_stream_and_history(lab, run, data, stor
             previous = anthropic.build_anthropic_messages(previous)[1]
             current = anthropic.build_anthropic_messages(current)[1]
         assert json.dumps(previous) == json.dumps(current[: len(previous)])
-        assert str(previous).count("子调用失败或返回内容不完整") == 1
+        assert "子调用失败或返回内容不完整" not in str(previous)
 
 
 def test_auxiliary_grep_failure_preserves_kimi_followup_prefix(direct, run, store, tmp_path):
@@ -578,12 +560,11 @@ def test_script_uncertainty_does_not_mask_real_failed_receipt(host, lab):
     worker, events, state = host
     _script_trace(state, lab, success=True)
     record(state, "send", job("failed"))
-    answer = state.check(events, "文件已保存。")
-    assert answer == "文件已保存。"
-    assert state.activity == {"kind": "verification", "reasons": ["failed"]}
+    assert not hasattr(events, "steering")
+    assert state.outcome_states() == ["failed"]
 
 
-def test_delivery_activity_sanitized_and_separate_from_json(lab, run):
+def test_verification_is_neither_emitted_nor_rendered_from_old_history(lab, run):
     from plugins.context_pipeline.core.context.activity import clean_activity
     from plugins.qt_frontend.widgets.render.context_activity import render_activity
 
@@ -592,11 +573,10 @@ def test_delivery_activity_sanitized_and_separate_from_json(lab, run):
     result = run([("submit", {}), draft], "按 JSON 格式答复")
     assert result.answer == draft
     event = {"kind": "verification", "reasons": ["failed"]}
-    assert result.stored_activity == result.activity == [event]
+    assert result.stored_activity == result.activity == []
     unsafe = dict(event, content="secret", reasons=["failed", "<script>", [], "failed"], chars=999)
-    assert clean_activity(unsafe) == event
-    html = render_activity(unsafe)
-    assert "业务验收失败" in html and "secret" not in html and "<script>" not in html
+    assert clean_activity(unsafe) == {}
+    assert not render_activity(event) and not render_activity(unsafe)
     assert not render_activity(dict(event, reasons=["invalid-code"]))
 
 

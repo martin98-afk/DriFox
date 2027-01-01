@@ -150,6 +150,7 @@ class WebViewPool:
         self._failures = 0
         self._stats["hit"] += 1
         viewer.__dict__.pop("_transfer_in_pool", None)
+        viewer.__dict__.pop("_pool_large_frame", None)
         viewer.__dict__.pop("_pool_idle_since", None)
         viewer.__dict__.pop("_pool_held", None)
         viewer._heal_suppressed = False
@@ -186,6 +187,14 @@ class WebViewPool:
             if viewer.__dict__.get("_pool_held"):
                 return True
             viewer._pool_held = True
+            # 暂停绘制会清空映射容量，先记下大帧。显式配置的回收期限优先。
+            large = (
+                kind == "chat"
+                and not light
+                and "DRIFOX_WEBVIEW_POOL_IDLE_SECONDS" not in os.environ
+                and viewer.__dict__.get("_frame_capacity", 0) >= 1024 * 1024
+            )
+            viewer._pool_large_frame = large
             viewer._pool_idle_since = time.time()
             viewer.setParent(host)
             viewer.setUpdatesEnabled(False)
@@ -222,7 +231,7 @@ class WebViewPool:
             self._safe_delete(oldest)
         bucket.append(viewer)
         # 为首个空闲页面启动计时，其他页面沿用同一计时器。
-        self._schedule_idle_gc()
+        self._schedule_idle_gc(min(1000, _IDLE_GC_DELAY_MS) if large else _IDLE_GC_DELAY_MS)
         self._stats["release"] += 1
         self._failures = 0
         if view_id and kind == "chat" and _IDLE_GC_ENABLED:
@@ -270,7 +279,7 @@ class WebViewPool:
             timer.setSingleShot(True)
             timer.timeout.connect(self._idle_gc)
             self._idle_gc_timer = timer
-        if not timer.isActive():
+        if not timer.isActive() or timer.remainingTime() > delay_ms:
             timer.start(delay_ms)
 
     def _cancel_idle_gc(self) -> None:
@@ -289,7 +298,8 @@ class WebViewPool:
             keep = []
             for viewer in bucket:
                 since = viewer.__dict__.get("_pool_idle_since") or 0
-                remaining = _IDLE_GC_DELAY_S - (now - since)
+                ttl = min(1.0, _IDLE_GC_DELAY_S) if viewer.__dict__.get("_pool_large_frame") else _IDLE_GC_DELAY_S
+                remaining = ttl - (now - since)
                 if remaining <= 0 or not math.isfinite(remaining) or not self._is_alive(viewer):
                     expired.append(viewer)
                 else:

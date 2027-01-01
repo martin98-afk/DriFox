@@ -65,6 +65,14 @@ _TOOLS = [
 ]
 
 
+def test_schema_path_repeating_the_exact_name_reads_the_root(monkeypatch):
+    _setup_registry(monkeypatch, _TOOLS)
+    exact = m._search_impl(tool_names=["read"])
+    repeated = m._search_impl(tool_names=["read"], schema_path="read")
+    assert repeated.success and repeated.content == exact.content
+    assert not m._search_impl(tool_names=["read"], schema_path="write").success
+
+
 def test_lookup_by_exact_name(monkeypatch):
     _setup_registry(monkeypatch, _TOOLS)
     out = m._search_impl(tool_ctx={"services": {}}, tool_names=["write"])

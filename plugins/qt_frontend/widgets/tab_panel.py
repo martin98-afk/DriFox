@@ -505,6 +505,7 @@ class _TabProjectIcon(QWidget):
         # 状态环（折叠窄条项目/团队方块用）："" 无环 / streaming / question / error
         self._ring_state = ""
         self._ring_phase = 0.0
+        self.compact_activity = False
         # 方块内缩量：紧凑态 3px（给外侧 2px 环 + 1px 间隙让位），展开态 0
         self._block_inset = 0
         self.setFixedSize(size, size)
@@ -618,6 +619,15 @@ class _TabProjectIcon(QWidget):
         """方块外侧状态环（折叠/展开同一套），绘制原语见模块级 _paint_status_ring_on"""
         if not self._ring_state:
             return
+        if self._ring_state == "streaming" and self.compact_activity:
+            # 窄栏已有状态字，单色细弧表示仍在运行，避免与相邻项目色竞争。
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(qcolor_from_token(Colors.TEXT_ACCENT), 1.8, Qt.SolidLine, Qt.RoundCap))
+            points = _status_ring_points(1.0, 1.0, rect.width() - 2, rect.height() - 2, 6.0)
+            start = int(self._ring_phase * len(points) / 360) % len(points)
+            end = start + len(points) // 3
+            painter.drawPolyline(*(points[start:end] + points[:max(0, end - len(points))]))
+            return
         if self._ring_state == "streaming":
             dpr = painter.device().devicePixelRatioF()
             frame = _streaming_frame(rect.width(), rect.height(), dpr, self._ring_phase, isDarkTheme())
@@ -712,10 +722,10 @@ class _SidebarRow(QFrame):
             self._tint_alpha = alpha
             self.update()
 
-    def _refresh_tint(self):
+    def _refresh_tint(self, *, animate: bool = True):
         highlighted = self._hovered or self._keyboard_focus
         target = self._SELECTED_ALPHA if self._selected else self._HOVER_ALPHA if highlighted else 0.0
-        if not self.isVisible() or not Animations.motion_enabled():
+        if not animate or not self.isVisible() or not Animations.motion_enabled():
             if self._tint_anim is not None:
                 self._tint_anim.stop()
             self._set_tint_alpha(target)
@@ -774,7 +784,7 @@ class _SidebarRow(QFrame):
         )
         painter.setBrush(tint)
         painter.drawRoundedRect(QRectF(self.rect()).adjusted(1, 1, -1, -1), 8, 8)
-        if progress and not getattr(self, "_compact", False):
+        if progress:
             bar = QColor(_ACCENT_TINT)
             bar.setAlphaF(progress)
             painter.setBrush(bar)
@@ -941,6 +951,9 @@ class _PluginGridMenu(GridMenu):
         self._on_create()
 
 
+_ACTIVITY_LABELS = {"streaming": "生成中", "question": "待回答", "error": "出错", "unread": "未读"}
+
+
 class TabItem(_SidebarRow):
     """单个 Tab 项的 UI 组件
 
@@ -964,9 +977,10 @@ class TabItem(_SidebarRow):
         self._streaming = False
         self._stream_error = False
         self._question = False  # AI 提问等待用户回答（橙黄脉动）
-        self._unread = False  # 后台运行结束未读滞留（蓝闪，切到该会话即清）
+        self._unread = False  # 后台运行结束后保留到用户切回该会话
         self._team_mode = False  # 团队模式：隐藏项目 icon（项目 icon 移到团队标题处）
-        self._compact = False  # 紧凑模式（侧边栏折叠态）：仅图标 + 状态指示条
+        self._compact = False
+        self._status_caption = ""
         # 树行化（列表模式复位）：28px / 无图标 / 淡靛蓝选中 / 关闭钮 hover 才显。
         # 单入口 set_tree_row 收敛，由 TabPanel 在树/列表两个重建点调用。
         self._tree_row = False
@@ -1261,7 +1275,8 @@ class TabItem(_SidebarRow):
         if self._selected == selected:
             return
         self._selected = selected
-        self._refresh_tint()
+        # 窄栏的色条是当前会话标记，不能在内容切走后还指向上一行。
+        self._refresh_tint(animate=not self._compact)
         self._apply_title_style()
 
     def set_streaming(self, streaming: bool, error: bool = False):
@@ -1281,7 +1296,7 @@ class TabItem(_SidebarRow):
         self.update()
 
     def set_unread(self, unread: bool):
-        """设置未读态：项目 icon 外侧蓝色慢闪（折叠窄条只显示 icon + 环）"""
+        """标记后台任务未读，窄栏以文字标出。"""
         unread = bool(unread)
         if self._unread == unread:
             return
@@ -1301,12 +1316,11 @@ class TabItem(_SidebarRow):
         self._sync_icon_tooltip()
 
     def _sync_icon_tooltip(self) -> None:
-        """折叠态 icon tooltip = 标题 + 状态文案（hover 即确认状态，零视觉成本）
-
-        折叠窄条只有方块可见，标题不可见；环只表达「有事在发生」，
-        具体是流式/待答/报错靠 tooltip 补全。团队模式下图标与普通 Tab 同为
-        项目 icon（成员不可由图标区分），tooltip 前置角色名 + 统一任务标题。
-        """
+        """图标、读屏和已显示的悬停卡跟随同一份活动状态。"""
+        state = self._ring_spec()[0]
+        self.setAccessibleDescription(_ACTIVITY_LABELS.get(state, ""))
+        if self._hover_card is not None and self._hover_card.isVisible():
+            self._show_hover_card()
         title = self._unified_title or self._title
         if self._team_mode:
             role = self._role_text.strip()
@@ -1336,6 +1350,11 @@ class TabItem(_SidebarRow):
         标题 label 自带 hover 横向滚动（_ElidedLabel hover_scroll），这里只
         旁听 Enter/Leave，绝不 consume 事件，滚动照常工作。
         """
+        if self._compact and obj is self._icon_widget:
+            # 紧凑态整行响应悬停，图标与状态文字之间移动不重置计时。
+            if event.type() == QEvent.ToolTip:
+                return True
+            return super().eventFilter(obj, event)
         if (
             obj is self._icon_widget
             or obj is self._title_label
@@ -1361,7 +1380,8 @@ class TabItem(_SidebarRow):
             self._hover_timer.setSingleShot(True)
             self._hover_timer.timeout.connect(self._on_hover_timeout)
         self._hover_pending = show
-        self._hover_timer.start(800 if show else 140)
+        show_delay = 350 if self._compact else 800
+        self._hover_timer.start(show_delay if show else 140)
 
     def _on_hover_timeout(self):
         if self._hover_pending:
@@ -1420,11 +1440,12 @@ class TabItem(_SidebarRow):
         """延迟到期：弹出信息卡（数据从宿主窗口现取，不缓存）"""
         if self._hover_suppressed or not self.isVisible() or self._panel is None:
             return
-        payload = self._hover_payload()
-        if not payload:
-            return
         try:
             from .tab_hover_card import TabHoverCard
+
+            payload = self._hover_payload()
+            if not payload:
+                return
 
             if self._hover_card is None:
                 # 卡片是 parent=None 的独立顶层窗口（同 SimpleHoverTooltip），
@@ -1449,14 +1470,7 @@ class TabItem(_SidebarRow):
         会话轻量记录，项目/分支/工作树与展开历史列表共用同一口径。
         """
         title = self._unified_title or self._title
-        if self._stream_error:
-            state = "error"
-        elif self._streaming:
-            state = "streaming"
-        elif self._question:
-            state = "question"
-        else:
-            state = "idle"
+        state = self._ring_spec()[0] or "idle"
 
         project = ""
         workdir = ""
@@ -1467,6 +1481,7 @@ class TabItem(_SidebarRow):
         time_text = ""
         sid = ""
         record: dict = {}
+        host = win = None
         panel = self._panel
         if panel is not None:
             try:
@@ -1475,7 +1490,6 @@ class TabItem(_SidebarRow):
             except Exception:
                 idx = -1
                 host = None
-            win = None
             if host is not None:
                 # 单窗口化：TabPanel 行 = 活动会话条（index ↔ session_id），与
                 # host._windows 下标不再对齐。项目名按该行会话读活动表
@@ -1549,6 +1563,23 @@ class TabItem(_SidebarRow):
                     branch, worktree, branch_label = TabHoverCard.git_labels(workdir, project)
                 except Exception:
                     branch = ""
+
+        if sid and not self._unified_title:
+            # 活动事件的标题是启动时快照。当前会话读主标题，后台只查本会话的内存索引。
+            from ..dependencies import chat_session
+
+            current = getattr(host, "_current_view_session_id", None)
+            display_title = getattr(win, "_get_session_display_title", None)
+            live = display_title() if callable(current) and current() == sid and callable(display_title) else ""
+            for candidate in (live, record.get("title"), title):
+                candidate = str(candidate or "").strip()
+                if candidate not in ("对话", "新对话") and not chat_session.is_default_title(candidate):
+                    title = candidate
+                    break
+            else:
+                title = desc.splitlines()[0][:64] if desc else "新对话"
+            if title == desc:
+                desc = ""
 
         return {
             "title": title,
@@ -1871,6 +1902,15 @@ class TabItem(_SidebarRow):
         # 取实际外框尺寸而非重算 scale_icon_size(...)：外框档位在 _apply_compact_icon_box
         # 里按团队/紧凑档位决定，两处各算一次必然再踩「行高按 24 档、控件按 26 档」的偏差。
         box = self._icon_widget.width()
+        if self._compact:
+            # 状态文字由行绘制，给它留出固定的一行，切换状态时头像不跳动。
+            caption = self._status_caption
+            row_pad = 2 if _IS_MAC else 3
+            extra = self._caption_height() if caption else 0
+            self.layout().setContentsMargins(0, row_pad, 0, row_pad + extra)
+            if extra:
+                self.setFixedHeight(box + 2 * row_pad + extra)
+                return
         # 紧凑态只留头像：行高压到 32（icon 外框 26 + 上下 3px），
         # 与插件行 30 的节奏接近；仍保持 40 会让 rail 底部会话列表
         # 两个头像之间空出接近一行的高度。
@@ -1942,7 +1982,7 @@ class TabItem(_SidebarRow):
     def _apply_compact_icon(self):
         """紧凑态图标：团队成员 = 角色单字母头像；非团队 = 项目 icon
 
-        紧凑态隐藏标题，缺项目数据时用标题首字保留会话入口和状态环。
+        紧凑态的活动会话优先用项目头像，缺失时显示历史会话图标。
         """
         if self._team_mode:
             self._apply_member_icon()
@@ -1950,24 +1990,34 @@ class TabItem(_SidebarRow):
         if self._tree_row:
             self._icon_widget.hide()
             return
+        self._sync_compact_ring()
+        self._set_compact_avatar()
+
+    def _set_compact_avatar(self) -> None:
         if self._has_icon():
             self._apply_project_to_icon()
+        elif self._status_caption or self._title.startswith("对话 ") or self._title in ("", "对话", "新对话"):
+            # 活动事件可能只带「对话 MM-DD HH:MM」，不能把占位标题截成一个「对」。
+            self._icon_widget.set_fallback_pixmap(get_icon("历史对话"))
         else:
-            initial = (self._title.strip() or "聊")[0].upper()
-            self._icon_widget.set_project(initial, Colors.INFO)
+            self._icon_widget.set_project((self._title.strip() or "聊")[0].upper(), Colors.INFO)
         self._icon_widget.show()
-        self._sync_compact_ring()
 
     def _sync_compact_ring(self) -> None:
-        """图标状态环（折叠/展开都启用，项目 icon 与团队角色块共用同一套）
-
-        状态只集中在 icon 一个锚点：折叠窄条下整行流光糊成一片，展开态左侧那条
-        随相位变色的粗边与选中底色打架。两种形态统一用 icon 外侧环表达——
-        流式彩虹旋转 / 待答橙黄慢闪 / 报错红色快闪。相位在 _on_anim_tick
-        中逐帧推进（与本方法同源，不另设定时器）。
-        """
+        """窄栏用常显文字区分状态，只有运行中的任务需要持续动效。"""
         state, phase = self._ring_spec()
-        self._icon_widget.set_status_ring(state, phase)
+        compact = self._compact and not self._team_mode and not self._tree_row
+        caption = _ACTIVITY_LABELS.get(state, "") if compact else ""
+        self._icon_widget.compact_activity = compact
+        if self._status_caption != caption:
+            changed_height = bool(self._status_caption) != bool(caption)
+            self._status_caption = caption
+            if changed_height:
+                if compact and not self._has_icon():
+                    self._set_compact_avatar()
+                self._refresh_row_height()
+            self.update()
+        self._icon_widget.set_status_ring("" if caption and state != "streaming" else state, phase)
 
     def _ring_spec(self):
         """返回 (state, phase)，供 set_status_ring 与动画帧共用"""
@@ -1998,6 +2048,7 @@ class TabItem(_SidebarRow):
         self._compact = compact
         self._sync_action_space()
         if compact:
+            self._refresh_tint(animate=False)
             # 进入紧凑态：关闭确认态无意义（按钮被隐藏），直接取消恢复
             self._cancel_close_confirm()
             # 保存恢复现场（用 isHidden 逆：显式隐藏状态，与父链显示无关）
@@ -2164,6 +2215,8 @@ class TabItem(_SidebarRow):
         close_btn.setToolTip("")
 
     def enterEvent(self, event):
+        if self._compact:
+            self._schedule_hover_card(True)
         # 紧凑态 / 团队模式守卫：折叠态不弹关闭按钮（矩阵 C3），团队成员行
         # 也不弹单个关闭按钮（右键菜单可关，悬停按钮破坏列表齐整）
         if not self._compact and not self._team_mode:
@@ -2193,11 +2246,28 @@ class TabItem(_SidebarRow):
                 close_btn.setVisible(False)
         self._sync_pin()
 
+    @staticmethod
+    def _caption_height() -> int:
+        return min(13, scale_font_size(11)) + 5
+
     def paintEvent(self, event):
         super().paintEvent(event)
         if self._tree_row:
             painter = QPainter(self)
             draw_tree_guide(painter, 0, self.height())
+        elif caption := self._status_caption:
+            painter = QPainter(self)
+            height = self._caption_height()
+            font = get_unified_font()
+            font.setPixelSize(min(height - 5, max(9, (self.width() - 4) // len(caption))))
+            painter.setFont(font)
+            color = {
+                "error": Colors.REALTIME_ERROR if isDarkTheme() else "#b42318",
+                "question": Colors.RING_WARNING if isDarkTheme() else "#925000",
+                "unread": Colors.TEXT_ACCENT,
+            }.get(self._ring_spec()[0], Colors.TEXT_PRIMARY)
+            painter.setPen(qcolor_from_token(color))
+            painter.drawText(0, self._icon_widget.geometry().bottom() + 1, self.width(), height, Qt.AlignCenter, caption)
 
     def hideEvent(self, event):
         super().hideEvent(event)
@@ -2455,12 +2525,22 @@ class UIPluginRow(_SidebarRow):
         self._icon_label.setStyleSheet("background: transparent;")
 
     def set_icon(self, icon: Optional[QIcon]):
-        size = scale_icon_size(18)
+        self._icon_source = icon
+        size = 18 if _IS_MAC and self._compact else scale_icon_size(18)
         self._icon_label.setFixedSize(size, size)
-        if icon is not None:
-            self._icon_label.setPixmap(icon.pixmap(size, size))
-        else:
-            self._icon_label.clear()
+        pixmap = icon.pixmap(size, size) if icon is not None else QPixmap()
+        if pixmap.isNull():
+            # 插件发现或主题切换期间暂时取不到资源时，窄栏也必须有可见入口。
+            pixmap = get_icon("插件扩展").pixmap(size, size)
+        self._icon_label.setAlignment(Qt.AlignCenter)
+        self._icon_label.setPixmap(pixmap)
+
+    def set_docked(self, visible: bool):
+        if self._selected == visible:
+            return
+        self._selected = visible
+        self.setAccessibleDescription("已在左侧打开" if visible else "")
+        self._refresh_tint(animate=not self._compact)
 
     def set_title(self, text: str):
         """改行文案（接管槽位按插件注册标题换字；不重建控件）"""
@@ -2536,7 +2616,11 @@ class UIPluginRow(_SidebarRow):
         if self._compact == compact:
             return
         self._compact = compact
+        if _IS_MAC:
+            self.setMinimumHeight(34 if compact else 30)
+            self.set_icon(self._icon_source)
         if compact:
+            self._refresh_tint(animate=False)
             self._compact_saved = {
                 "title_visible": not self._title_label.isHidden(),
                 "margins": self.layout().getContentsMargins(),
@@ -2583,6 +2667,8 @@ class UIPluginRow(_SidebarRow):
         _is_dark = isDarkTheme()
         if getattr(self, "_icon_theme_is_dark", None) != _is_dark:
             self._icon_theme_is_dark = _is_dark
+            if self._icon_source is None or self._icon_source.isNull():
+                self.set_icon(None)
             if self._plugin_name:
                 try:
                     from ..dependencies import plugin_catalog
@@ -3057,7 +3143,8 @@ class TabPanel(QWidget):
         # 跳过自动折叠/展开。几何收拢完成后由 TabManagerWindow 按最终宽度
         # 统一判定（_evaluate_squeeze_collapse），避免最大化/还原等几何瞬变
         # 被误判成"用户把面板拖窄"。
-        if self._auto_collapse_suppressed:
+        # 插件开合动画的中间宽度不代表用户拖动，不能据此改变按钮下一次的操作。
+        if self._auto_collapse_suppressed or self._animating:
             return
         # ★ left 卡片占位期（卡片打开，与卡片区共享 sidebarSplitter）+
         #   ★★ 拖拽期：只跟随 UI 形态，绝不 emit。
@@ -3332,7 +3419,9 @@ class TabPanel(QWidget):
         self.sidebarToggled.emit(self._collapsed)
         # 规则 4：记忆用户手动终态（挤压自动折叠不落盘）
 
-        base_settings().ui_sidebar_collapsed.value = self._collapsed
+        cfg = base_settings()
+        if getattr(getattr(cfg, "remember_desktop_state", None), "value", True):
+            cfg.ui_sidebar_collapsed.value = self._collapsed
         # 会话级记忆：每个会话记住自己的侧栏折叠意图（对齐右侧工作台）
         try:
             from .tab_manager_window import TabManagerWindow
@@ -3396,6 +3485,8 @@ class TabPanel(QWidget):
             return
 
         self._apply_platform_compact_style(self._collapsed)
+        if _IS_MAC:
+            self._update_new_chat_icon()
 
         if self._collapsed:
             # 收起时新建行只剩 icon（46px 窄条容不下文案与搜索按钮）
@@ -3486,7 +3577,10 @@ class TabPanel(QWidget):
                 (s for s in sidebar_items if s.item_id == replacement["key"] and s.on_click is not None),
                 None,
             )
+        previous = self._custom_entry_takeover
         self._custom_entry_takeover = info
+        if getattr(previous, "card_id", None) != getattr(info, "card_id", None):
+            self._custom_plugin_row.set_docked(False)
         if info is None:
             self._custom_plugin_row.set_title("插件扩展")
             self._custom_plugin_row.set_icon(get_icon("插件扩展"))
@@ -3663,6 +3757,19 @@ class TabPanel(QWidget):
             except RuntimeError:  # 行已被 deleteLater
                 continue
 
+    def set_card_badge(self, card_id, badge):
+        """只更新浮动卡派生的行，保留同名窗口或独立侧栏项自己的角标。"""
+        for row in self._system_plugin_buttons:
+            if row._kind == "card" and row._card_id == card_id:
+                row.set_badge(badge)
+
+    def set_left_card_visible(self, card_id: str, visible: bool) -> None:
+        if getattr(self._custom_entry_takeover, "card_id", None) == card_id:
+            self._custom_plugin_row.set_docked(visible)
+        for row in self._system_plugin_buttons:
+            if row._kind == "card" and row._card_id == card_id:
+                row.set_docked(visible)
+
     def _on_ui_plugin_clicked(self, card_id: str):
         """在当前活动 Tab 中打开 UI 插件卡片"""
         parent = self.parent()
@@ -3771,7 +3878,7 @@ class TabPanel(QWidget):
         """刷新「新建对话」行图标（主题感知，浅/深色主题图标不同，需重取 pixmap）"""
         if getattr(self, "_new_chat_icon", None) is None:
             return
-        size = scale_icon_size(16)
+        size = 18 if _IS_MAC and self._collapsed else scale_icon_size(16)
         self._new_chat_icon.setFixedSize(size, size)
         icon = get_icon("新建会话")
         if icon is not None and not icon.isNull():
@@ -4811,6 +4918,24 @@ class TabPanel(QWidget):
         except Exception:
             logger.exception("工作区模式提醒弹窗失败")
 
+    @staticmethod
+    def _embedded_history_context(registry):
+        """仅允许随包的侧栏历史页复用桌面文档宿主，覆盖版仍走插件宿主。"""
+        from pathlib import Path
+
+        context = {"embedded": True}
+        if os.environ.get("DRIFOX_SHARED_PLUGIN_SERVO") == "0" or os.environ.get("DRIFOX_SHARED_SERVO") == "0":
+            return context
+        path = registry.get_plugin_path("history-manager")
+        if path and Path(path).resolve() == Path(__file__).resolve().parents[2] / "history-manager":
+            from .servo_view import chat_servo_owner, plugin_servo_owner
+
+            def owner(remote):
+                return plugin_servo_owner(remote=True) if remote else chat_servo_owner(None)
+
+            context["owner_factory"] = owner
+        return context
+
     def _ensure_history_page(self, *, allow_create: bool):
         """确保侧栏历史会话 Web 页已创建（history-manager 插件提供）。
 
@@ -4821,7 +4946,8 @@ class TabPanel(QWidget):
         try:
             from ..ui_plugin_registry import UIPluginRegistry
 
-            svc = UIPluginRegistry.get_instance().get_service("service.history-manager:history")
+            registry = UIPluginRegistry.get_instance()
+            svc = registry.get_service("service.history-manager:history")
         except Exception:
             svc = None
         page = getattr(self, "_history_page", None)
@@ -4850,7 +4976,7 @@ class TabPanel(QWidget):
         if not callable(create_page):
             return None
         try:
-            page = create_page(self._history_host, {"embedded": True})
+            page = create_page(self._history_host, self._embedded_history_context(registry))
         except Exception:
             logger.exception("[TabPanel] 创建历史会话 Web 页失败")
             return None
@@ -5699,6 +5825,9 @@ class TabPanel(QWidget):
         装饰性**的无限循环动画，关掉后仍有静态状态色与图标反馈，不需要运动。
         放在这个唯一入口上，``set_resizing(False)`` 的恢复路径也自动受控。
         """
+        if self._collapsed and not self._streaming_count and not self._team_groups:
+            self._stop_anim_timer()
+            return
         if self._is_resizing or not self.isVisible() or not self._native_rows_active() or not Animations.motion_enabled():
             return
         if self._anim_timer is None:
@@ -5751,6 +5880,9 @@ class TabPanel(QWidget):
         resize 期间动画定时器已完全暂停（见 set_resizing），
         此处不再需要 _is_resizing 判断。
         """
+        if not self._animated_icons:
+            self._stop_anim_timer()
+            return
         # 正常帧跟随真实间隔，长时间阻塞后不追赶整段位移。隐藏或拖动后从当前帧续播。
         elapsed = min(100, self._anim_clock.restart()) if self._anim_clock.isValid() else 66
         self._anim_phase = (self._anim_phase + elapsed * 0.24) % 360

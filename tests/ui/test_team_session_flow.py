@@ -867,3 +867,76 @@ def test_team_new_task_fallback_leader(ui_app, qtbot, tmp_path, monkeypatch):
         from plugins.session_backend.core.conversation.service import ConversationService
 
         ConversationService.get_instance()
+
+
+@pytest.mark.parametrize("departing", ["leader", "plan"])
+def test_leave_member_keeps_team_view_and_reenter_does_not_restore_departed(ui_app, qtbot, tmp_path, monkeypatch, departing):
+    """单人离队、重新进入活跃团队、模拟重启恢复均只保留幸存成员。"""
+    from types import SimpleNamespace
+    from plugins.tool_backend.team import team_manager as tm_mod
+    from plugins.qt_frontend.capabilities.team_controls import team_controls
+
+    host, mw = ui_app["tm"], ui_app["chat_window"]
+    _wait_idle_init(mw, qtbot)
+    monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path / "teams"))
+    tm_mod.TeamManager.reset_instance()
+    manager = tm_mod.TeamManager.get_instance()
+    roles = ("leader", "plan", "build", "review")
+    monkeypatch.setattr(mw.backend.agent_manager, "list_agents", lambda *a, **k: [
+        SimpleNamespace(name=role, mode="all") for role in roles
+    ])
+    ids = set()
+    try:
+        mw._create_new_session()
+        mw._handle_team_load("default-team", confirmed_roles=roles)
+        qtbot.waitUntil(lambda: len(manager.get_members()) == len(roles), timeout=10000)
+        members = {m["agent_name"]: m["window_id"] for m in manager.get_members()}
+        ids.update(members.values())
+        run = manager.get_member_run_id(members["leader"])
+        left = members[departing]
+        assert host._bind_session(left) is not None
+        qtbot.waitUntil(lambda: mw._current_session_id == left, timeout=10000)
+        api = team_controls(mw)
+        described = api["describe"](left)
+        assert api["leave"](
+            expected_session_id=left, run_id=run,
+            members=described["members"], leader=described["leader"],
+        )
+        successor = manager.get_leader_window_id(run_id=run)
+        assert successor == members["plan" if departing == "leader" else "leader"]
+        qtbot.waitUntil(lambda: mw._current_session_id == successor, timeout=10000)
+        assert mw._team_run_id == run and mw._team_agent_name == ("plan" if departing == "leader" else "leader")
+        assert not manager.is_team_member(left)
+        former = mw.history_manager.get_session_header(left)
+        assert former and not former.get("team_run_id")
+        assert run in former["metadata"]["past_team_runs"]
+        # Former member remains selectable as a normal history conversation.
+        host._request_history_activation(left)
+        qtbot.waitUntil(lambda: mw._current_session_id == left, timeout=10000)
+        assert not mw._team_run_id
+        from copy import deepcopy
+
+        survivor_records = deepcopy(manager.get_members(run_id=run))
+        mw._on_team_restore_requested(run)
+        qtbot.waitUntil(lambda: mw._current_session_id == successor, timeout=10000)
+        assert manager.get_leader_window_id(run_id=run) == successor
+        assert manager.get_members(run_id=run) == survivor_records
+        assert {m["window_id"] for m in survivor_records} == ids - {left}
+        # Simulate the member registry being unavailable after restart, but keep historical records.
+        mw._create_new_session()
+        for row in list(manager.get_members(run_id=run)):
+            manager.leave_team(row["window_id"])
+        mw._on_team_restore_requested(run)
+        qtbot.waitUntil(lambda: mw._team_run_id == run, timeout=10000)
+        assert {m["window_id"] for m in manager.get_members(run_id=run)} == ids - {left}
+        assert not manager.is_team_member(left)
+    finally:
+        mw._stop_team_watcher()
+        mw._create_new_session()
+        for row in list(manager.get_members()):
+            ids.add(row["window_id"])
+            manager.leave_team(row["window_id"])
+        mw._drop_session_workspace_states(ids)
+        for sid in ids:
+            mw.history_manager.delete_history_by_id(sid, missing_ok=True)
+        tm_mod.TeamManager.reset_instance()

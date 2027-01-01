@@ -699,7 +699,7 @@ def _team_leave(tool_ctx, team_name: str = "") -> ToolResult:
     ui_note = ""
     try:
         if action_queue.submit_immediate(window_id, "team_leave", {"window_id": window_id}):
-            ui_note = "\nUI 已同步：胶囊/团队分组已移除，标签页将自动关闭。"
+            ui_note = "\nUI 已同步请求：离队会话保留为普通对话，若还有团队成员则切换到剩余成员视角。"
         else:
             ui_note = "\n⚠ UI 未同步（主窗口实时通道未就绪）：左侧团队框可能残留，可用 /team --leave 完成 UI 退出。"
     except Exception as e:  # noqa: BLE001

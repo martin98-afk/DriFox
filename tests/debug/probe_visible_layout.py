@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""探针 v8：可见态 QTextEdit 装载超长文本后，Qt 自身的排版成本（offscreen）
+r"""探针 v8：可见态 QTextEdit 装载超长文本后，Qt 自身的排版成本（offscreen）
 
 背景：v6 显示 PlainTextViewer._update_height 的全量测量 500k=4362ms；
 但真机上 QTextEdit 可见时，即使跳过测量，Qt 也会在 paint/几何索取时排版整篇。

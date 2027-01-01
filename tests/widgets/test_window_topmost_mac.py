@@ -1,19 +1,20 @@
-"""macOS 软置顶回归测试
+"""macOS 失焦置顶回归测试
 
 背景：`Qt.Window | Qt.WindowStaysOnTopHint` 在 macOS 上会把窗口提到
 NSStatusWindowLevel(8)，WindowServer 对非 normal 层级窗口丢弃标题栏
-最小化点击（黄按钮无反应）。修复后 macOS 走软置顶分支，不再给主窗口
+最小化点击（黄按钮无反应）。修复后 macOS 失焦时使用原生浮动层，不再给主窗口
 加该 hint；Windows/Linux 保持原 hint 行为。
 """
 
-from unittest.mock import patch
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication, QWidget
 
 pytest.importorskip("PyQt5")
-
 
 
 class _FakeTopmostCfg:
@@ -50,8 +51,8 @@ def test_mac_strips_residual_topmost_hint(qapp):
     assert not (w.windowFlags() & Qt.WindowStaysOnTopHint)
 
 
-def test_mac_enabled_strips_residual_and_raises(qapp):
-    """macOS + 置顶开启：残留 hint 也必须摘除（置顶改由软置顶实现）"""
+def test_mac_enabled_strips_residual_hint(qapp):
+    """macOS + 置顶开启：残留 hint 也必须摘除（置顶改由原生窗口层级实现）"""
     w = QWidget()
     w.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)
     _apply(w, enabled=True, is_mac=True)
@@ -72,3 +73,30 @@ def test_windows_disabled_strips_topmost_hint(qapp):
     w.setWindowFlags(Qt.Window | Qt.WindowStaysOnTopHint)
     _apply(w, enabled=False, is_mac=False)
     assert not (w.windowFlags() & Qt.WindowStaysOnTopHint)
+
+
+def test_mac_inactive_level_restores_on_focus_disable_and_minimize(monkeypatch, qapp):
+    from plugins.qt_frontend.widgets import tab_manager_window as tmw
+
+    native = Mock()
+    window = Mock()
+    window.winId.return_value = 10
+    window.isVisible.return_value = True
+    window.isMinimized.return_value = window.isFullScreen.return_value = False
+    monkeypatch.setitem(sys.modules, "Cocoa", SimpleNamespace(NSFloatingWindowLevel=3, NSNormalWindowLevel=0))
+    monkeypatch.setitem(sys.modules, "qframelesswindow.utils.mac_utils", SimpleNamespace(getNSWindow=lambda _: native))
+    monkeypatch.setattr(tmw, "QApplication", SimpleNamespace(platformName=lambda: "cocoa"))
+    for enabled, state, minimized, expected in (
+        (True, Qt.ApplicationInactive, False, 3),
+        (True, Qt.ApplicationActive, False, 0),
+        (False, Qt.ApplicationInactive, False, 0),
+        (True, Qt.ApplicationInactive, True, 0),
+    ):
+        window.isMinimized.return_value = minimized
+        native.setLevel_.reset_mock()
+        tmw._sync_mac_window_level(window, enabled, state)
+        native.setLevel_.assert_called_once_with(expected)
+    window.isVisible.return_value = False
+    window.winId.reset_mock()
+    tmw._sync_mac_window_level(window, True, Qt.ApplicationInactive)
+    window.winId.assert_not_called()

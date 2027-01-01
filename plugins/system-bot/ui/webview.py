@@ -4,7 +4,7 @@ import json
 from html import escape
 from pathlib import Path
 
-from PyQt5.QtCore import QEvent, QObject, Qt, QTimer, QUrl, pyqtSlot
+from PyQt5.QtCore import QEvent, QObject, Qt, QThreadPool, QTimer, QUrl, pyqtSlot
 from PyQt5.QtGui import QCursor, QGuiApplication
 from PyQt5.QtWebChannel import QWebChannel
 from PyQt5.QtWidgets import (
@@ -118,6 +118,48 @@ class Bridge(QObject):
             return self.scan.snapshot()
         raise ValueError("未知分析操作")
 
+    @pyqtSlot(dict)
+    def photo_finished(self, result):
+        self.pane.emit_web("avatarPhoto", result)
+
+    def choose_photo(self, ticket):
+        if self.pane.side or not self.pane.isVisible() or self.pane.c.closed:
+            return False
+        from .avatar import PhotoImport
+
+        name, _ = QFileDialog.getOpenFileName(self.pane, "选择头像", "", "头像图片 (*.png *.jpg *.jpeg *.webp *.gif)")
+        pool = QThreadPool.globalInstance()
+        if not name or self.pane.c.closed or pool is None:
+            return False
+        job = PhotoImport(Path(name), ticket)
+        job.result.finished.connect(self.photo_finished)
+        pool.start(job)
+        return True
+
+    @pyqtSlot(str)
+    def export_finished(self, message):
+        self.pane.emit_web("saved", message)
+
+    def save_file(self, payload):
+        if self.pane.side or not self.pane.isVisible() or self.pane.c.closed:
+            return False
+        from .delivery import Export, source
+
+        path, name = source(self.pane.c, payload)
+        output, _ = QFileDialog.getSaveFileName(self.pane, f"另存为 · {path}", name)
+        if not output or self.pane.c.closed:
+            return False
+        dest = Path(output)
+        if dest.exists() and dest.samefile(path):
+            raise ValueError("已在此位置，请选择其他文件名。")
+        pool = QThreadPool.globalInstance()
+        if pool is None:
+            raise ValueError("无法开始保存，请稍后重试。")
+        job = Export(path, dest)
+        job.result.finished.connect(self.export_finished)
+        pool.start(job)
+        return True
+
     @pyqtSlot(str, result="QString")
     def invoke(self, request):
         try:
@@ -144,11 +186,21 @@ class Bridge(QObject):
                 return self.pane.c.api.web_state(channel)
             elif channel == "drifox.skipApproval":
                 result = self.pane.toggle_skip()
+            elif channel == "drifox.activityView":
+                result = self.pane.activity_view(payload)
+            elif channel == "drifox.speech":
+                result = self.pane.speech_control(payload.get("action"))
+            elif channel == "drifox.companion":
+                result = self.pane.desktop_companion(payload)
             elif channel == "drifox.storage":
                 result = self.storage(payload)
+            elif channel == "drifox.avatarPhoto":
+                result = self.choose_photo(str(payload.get("ticket", ""))[:80])
             elif channel == "drifox.attach":
                 paths, _ = QFileDialog.getOpenFileNames(self.pane, "选择附件")
                 result = [self.pane.c.store.attach(Path(name)) for name in paths]
+            elif channel == "drifox.saveFile":
+                result = self.save_file(payload)
             elif channel == "drifox.export":
                 path, _ = QFileDialog.getSaveFileName(self.pane, "导出文件", Path(payload["name"]).name)
                 if path:
@@ -169,6 +221,10 @@ class Pane(QWidget):
         self.c = controller()
         self.compact = False
         self.view = None
+        self.companion = self.speech = None
+        self.activity_id = ""
+        self.drawer_width = 0
+        self.input_height = 0
         self.approval = None
         self.skip_panel = None
         self._loading_hint = None
@@ -207,10 +263,12 @@ class Pane(QWidget):
             self.c.reading = True
         if self.view is not None:
             self.emit_web("compact", self.compact)
+            self.emit_web("visible", True)
             self.refresh_style()
             self.sync()
             return
-        view = WebView(self)
+        # 先标注手势边界，再挂入宿主，避免头像拖动和标题拖窗互相抢事件。
+        view = WebView(title_bar=True)
         self.view = view
         self.layout_box.addWidget(view, 1)
         view.setInputMethodPersistent(True)
@@ -220,9 +278,12 @@ class Pane(QWidget):
         view.page().setWebChannel(self.channel)
         self._appearance = self.theme()
         self._show_loading_hint()
+        from .avatar import AVATARS
+
         config = json.dumps(
             dict(
                 driSide=self.side,
+                driAvatars=AVATARS,
                 driVisible=True,
                 driTheme=self._appearance,
                 driCompact=self.compact,
@@ -238,7 +299,8 @@ class Pane(QWidget):
             f"<script>Object.assign(window,{config})</script>"
             '<script src="channel.js"></script><script src="transcript.js"></script>'
             '<script src="composer.js"></script><script src="tasks.js"></script>'
-            '<script src="host.js"></script>'
+            '<script src="host.js"></script><script src="activity.js"></script>'
+            '<script src="avatar-motion.js"></script>'
             '<script src="panel-controls.js"></script><script src="panel-settings.js"></script>'
             '<script src="panel-conversation.js"></script><script src="panel.js"></script>'
             "</body></html>"
@@ -319,6 +381,8 @@ class Pane(QWidget):
 
     def hideEvent(self, a0):
         self.close_skip()
+        if self.speech:
+            self.speech.stop()
         if not self.side:
             self.c.reading = False
         self.emit_web("visible", False)
@@ -367,14 +431,15 @@ class Pane(QWidget):
             self.emit_web("aside", card)
 
     def progress(self, key, changed):
-        if self.isVisible() and self.c.current["id"] == key and key in self.c.active:
+        turn = self.c.active.get(key)
+        if self.isVisible() and turn and self.c.current["id"] == turn.job.get("targetId", key):
             from .api import live_rows
 
             rows = live_rows(self.c.current, self.c.active[key].job, self.c.pending.get(key, ()), changed)
             for row in rows:
                 if row.pop("aside", False):
                     row["who"] = "侧问 · " + row["who"]
-            self.emit_web("progress", dict(id=key, rows=rows))
+            self.emit_web("progress", dict(id=self.c.current["id"], rows=rows))
 
     def request(self, payload):
         if self.side or payload.get("button") == "navigate":
@@ -397,6 +462,62 @@ class Pane(QWidget):
                 self.view.setFocus()
             self.emit_web("action", payload)
 
+    def speech_control(self, action):
+        if self.side or not self.isVisible() or self.c.closed or self.c.fault or self.c.current is not self.c.primary:
+            return False
+        if not self.speech:
+            from .speech import Speech
+
+            self.speech = Speech(self)
+        return self.speech.control(action)
+
+    def desktop_companion(self, payload):
+        if self.side or not self.isVisible() or self.c.closed or self.c.fault:
+            return False
+        action = payload.get("action")
+        if action not in {"toggle", "drag", "avatar"}:
+            return False
+        if not self.companion:
+            if action == "avatar":
+                return False
+            from .companion import Companion
+
+            self.companion = Companion(self)
+        asset = str(payload.get("asset") or "")
+        color = str(payload.get("color") or "")
+        if action == "avatar":
+            self.companion.set_picture(asset, color)
+            self.companion.update()
+        elif action == "toggle" and self.companion.isVisible():
+            self.companion.hide()
+        else:
+            self.companion.present(action == "drag", asset, color)
+        return self.companion.isVisible()
+
+    def companion_visibility(self, visible):
+        self.emit_web("companion", visible)
+
+    def open_primary(self):
+        if self.c.closed or self.c.closing or self.c.fault:
+            return
+        from drifox_zero.sdk import TabManagerWindow
+
+        window = self.window()
+        if window is None:
+            return
+        if window.isMinimized():
+            window.showNormal()
+        if window.isHidden():
+            window.show()
+        if not self.isVisible() and (manager := TabManagerWindow.get_instance()):
+            manager.activate_registered_titlebar_tab("system-bot")
+        if self.c.current is not self.c.primary:
+            self.c.select(self.c.primary)
+        self.request({"button": "main"})
+        if QGuiApplication.platformName() != "offscreen":
+            window.raise_()
+            window.activateWindow()
+
     def toggle_skip(self):
         if self.side or not self.isVisible() or self.c.closed or self.c.fault:
             return False
@@ -417,30 +538,56 @@ class Pane(QWidget):
             self.skip_panel.deleteLater()
             self.skip_panel = None
 
+    def activity_view(self, payload):
+        if self.side or self.c.closed or self.c.fault:
+            return False
+        key = str(payload.get("id") or "")
+        if key != self.c.current["id"]:
+            return False
+        self.activity_id = str(payload.get("activityId") or "")
+        if self.speech:
+            self.speech.changed()
+        self.drawer_width = max(0, min(self.width(), int(payload.get("drawer", 0))))
+        self.input_height = max(0, min(self.height() // 2, int(payload.get("composer", 0))))
+        self.sync_approval()
+        self.position_approval()
+        return True
+
     def sync_approval(self):
         if self.side or self.view is None:
             return
         if self.c.skip_approval:
             self.close_skip()
         key = self.c.current["id"]
-        pending = [r for r in self.c.pending.get(key, ()) if "card" not in r]
+        if self.c.current is not self.c.primary:
+            self.activity_id = ""
+            self.drawer_width = self.input_height = 0
+        pending = [
+            (slot, r)
+            for slot, turn in self.c.running(key).items()
+            if not self.activity_id or turn.job.get("activityId") == self.activity_id
+            for r in self.c.pending.get(slot, ())
+            if "card" not in r
+        ]
+        if self.drawer_width and self.width() - self.drawer_width < 325:
+            pending = []
         if self.approval:
-            if pending and self.approval.request is pending[0]:
+            if pending and self.approval.request is pending[0][1]:
                 self.approval.update_count(len(pending))
                 return
             self.approval.hide()
             self.approval.deleteLater()
             self.approval = None
         if pending:
-            self.approval = Approval(self, key, pending[0], len(pending))
+            self.approval = Approval(self, *pending[0], len(pending))
             self.position_approval()
             self.approval.show()
             self.approval.raise_()
             if self.skip_panel:
                 self.skip_panel.raise_()
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
+    def resizeEvent(self, a0):
+        super().resizeEvent(a0)
         self.position_approval()
 
     def position_approval(self):
@@ -448,11 +595,13 @@ class Pane(QWidget):
             width = min(334, max(1, self.width() - 24))
             self.skip_panel.setGeometry(self.width() - width - 12, 54, width, self.skip_panel.heightForWidth(width))
         if self.approval:
-            width = min(620, self.width())
+            available = max(1, self.width() - self.drawer_width)
+            width = min(620, available)
             height = self.approval.heightForWidth(width)
             if height < 0:
                 height = self.approval.sizeHint().height()
-            self.approval.setGeometry((self.width() - width) // 2, max(0, self.height() - height), width, height)
+            gap = self.input_height if self.height() >= self.input_height + height else 0
+            self.approval.setGeometry((available - width) // 2, max(0, self.height() - gap - height), width, height)
 
 
 class Chat(Pane):
@@ -461,3 +610,58 @@ class Chat(Pane):
 
 class Sidebar(Pane):
     side = True
+
+    def __init__(self, parent=None, context=None):
+        super().__init__(parent, context)
+        self.panel = (context or {}).get("panel")
+        self.auto_rail = self.expanded = False
+        if self.panel is not None:
+            self.c.shutting_down.connect(self.restore_rail)
+
+    def showEvent(self, a0):
+        super().showEvent(a0)
+        if self.panel is not None:
+            QTimer.singleShot(0, self.prefer_rail)
+
+    def prefer_rail(self):
+        # 主对话为默认入口。成员列表可随时展开，用户手动展开后保留原布局。
+        if (
+            self.c.fault
+            or self.c.closed
+            or self.c.closing
+            or self.expanded
+            or self.compact
+            or self.panel is None
+            or not self.isVisible()
+            or self.panel.active_titlebar_list_id != "system-bot"
+            or self.c.current is not self.c.primary
+        ):
+            return
+        window = self.panel.window()
+        if not hasattr(window, "_on_sidebar_toggled") or getattr(window, "_left_card_area_active", lambda: False)():
+            return
+        self.auto_rail = True
+        self.panel.set_collapsed(True)
+        window._on_sidebar_toggled(True, animate=False, auto=True)
+
+    def set_compact(self, compact):
+        if self.auto_rail and not compact:
+            self.auto_rail = False
+            self.expanded = True
+        super().set_compact(compact)
+
+    def hideEvent(self, a0):
+        if self.panel is not None and self.auto_rail and self.panel.active_titlebar_list_id != "system-bot":
+            self.restore_rail()
+        super().hideEvent(a0)
+
+    def restore_rail(self):
+        if not self.auto_rail or self.panel is None:
+            return
+        self.auto_rail = False
+        # 只恢复本次为 Bot 自动让出的宽度，不写宿主的侧栏偏好。
+        window = self.panel.window()
+        if not hasattr(window, "_on_sidebar_toggled") or getattr(window, "_left_card_area_active", lambda: False)():
+            return
+        self.panel.set_collapsed(False)
+        window._on_sidebar_toggled(False, animate=False, auto=True)

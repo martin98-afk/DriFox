@@ -13,6 +13,10 @@ DriFox 主程序的 MCP 客户端支持 OAuth 2.1 授权码流程（含 PKCE 与
 
 「本次拒绝」结束当前启动。后台刷新会跳过刚拒绝的配置，下次主动开启时可以重新决定。远程 OAuth 登录和沙箱规则各自生效。角色的 `permission` 可对 `mcp__服务__工具` 指定独立规则，缺省时依次使用 `mcp` 和 `*`。例如 `{"*": "deny", "mcp": "ask"}` 要求 MCP 工具调用走审批。
 
+对于用 `command` 启动的 HTTP 服务，启动器从标准输出的一行中提取地址。地址可以跨越多个读取块。查找地址总共最多等待 15 秒，持续打印日志不会重置计时。地址确认后继续按块读取标准输出，标准错误直接丢弃。连接取消、握手失败和关闭都会回收本次启动的进程。
+
+取消一次工具调用后，其余排队任务可以继续。关闭连接时会取消执行中的调用，结束尚未执行的请求并停止接单。服务在握手结束前后退出，界面都不会将其标记为已连接。关闭其中一项服务不会中断其他服务。调用方放弃等待启动时，宿主会回收该次启动的连接。
+
 ## 一、能力范围
 
 | 能力 | 状态 | 说明 |
@@ -71,7 +75,7 @@ plugins/integrations/mcp_oauth/
 
 - `plugins/tool_backend/toolkit/mcp_tools.py`：新增 `_get_oauth_provider(config)`，在
   `_lifespan_http` 里判断 `auth.type == "oauth"` 时把 provider 传给
-  `streamablehttp_client(auth=...)`。非 OAuth 服务器走原 `headers` 路径，行为不变。
+  HTTP 客户端，非 OAuth 服务使用配置中的 `headers`。支持 `streamable_http_client` 的 SDK 由宿主管理客户端生命周期，旧 SDK 继续使用 `streamablehttp_client`。
 - `plugins/extension_host/managers/plugin_manager.py`：`_build_mcp_entry` 透传 `auth` 字段。
 
 ### 为什么不自己实现 OAuth

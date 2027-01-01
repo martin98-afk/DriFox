@@ -1,9 +1,9 @@
 ---
 name: ui-plugin-creator
-description: "DriFox UI 插件技能。何时使用：用户要在插件内做「看得见」的界面——替换整个 UI、全窗接管、原生控件迁移、设置表单、菜单、创建/修改/美化/调试浮动卡片（悬浮卡）、回复底部折叠面板、内容块渲染器、消息元素工厂、欢迎页插件 tab、输入区按钮、侧栏入口、右键菜单、设置卡、工作台页签。触发语：「加个悬浮卡/浮动卡」「消息里渲染 xxx」「欢迎页加个入口」「输入框加个按钮」「WebView 混合插件首开或滚动卡顿」「卡片显示不出来/不刷新」「美化这个插件的界面」。新建完整 UI 插件时骨架+manifest 交给 plugin-creator，本技能只管 UI 载体部分。不适用：非 UI 组件与插件发布 → plugin-creator；改 app/ 主程序 widget → drifox-dev。"
+description: "DriFox UI 插件技能。何时使用：用户要在插件内做「看得见」的界面——原位换肤、动态壁纸、字符波纹、替换整个 UI、全窗接管、原生控件迁移、设置表单、菜单、创建/修改/美化/调试浮动卡片（悬浮卡）、回复底部折叠面板、内容块渲染器、消息元素工厂、欢迎页插件 tab、输入区按钮、侧栏入口、右键菜单、设置卡、工作台页签。触发语：「加个悬浮卡/浮动卡」「消息里渲染 xxx」「欢迎页加个入口」「输入框加个按钮」「WebView 混合插件首开或滚动卡顿」「卡片显示不出来/不刷新」「美化这个插件的界面」。新建完整 UI 插件时骨架+manifest 交给 plugin-creator，本技能只管 UI 载体部分。不适用：非 UI 组件与插件发布 → plugin-creator；明确修改宿主源码 → drifox-dev。"
 license: GPL-3.0-or-later
 metadata:
-  short-description: "开发 DriFox 插件界面、卡片、菜单和工作台。"
+  short-description: "原窗口换肤、壁纸和气泡用 surface，重排用 desktop。也可做卡片、工作台和整窗聊天前端。"
   compatibility: "Requires DriFox UI plugin extension points (register_ui 契约); Python 3.10+"
 allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, question
 ---
@@ -12,7 +12,11 @@ allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, q
 
 > 快速、规范地把用户意图转化为可工作的 UI 插件代码。本文件是路由面，细节按需加载 `references/`。
 
-清单需要声明 `"ui.slots"`。在 `register_ui(registry)` 内获取 `slots = registry["ui.slots"]`。按 `slots("list")` 返回的参数使用 `slots("register", slot=..., entry_id=..., **options)`。插件身份由能力池提供，卸载自动回收。不要导入宿主注册表或调用其控件构造方法。
+用户要改现有界面时，可先用 drifox_ui 核对当前控件位置、状态和装饰目标。已有偏好可用 drifox_settings 查询，用户要求调整且已授权时用 manage_settings 修改并回读。
+
+原窗口局部外观、玻璃气泡、字符波纹、动态壁纸和输入框描边用 `ui.surfaces`，先读 `references/surfaces.md`。用 `plugin_workspace` 的 `ui="surface"` 创建并试运行。
+
+新增界面条目的清单需要声明 `"ui.slots"`。在 `register_ui(registry)` 内获取 `slots = registry["ui.slots"]`。按 `slots("list")` 返回的参数使用 `slots("register", slot=..., entry_id=..., **options)`。插件身份由能力池提供，卸载自动回收。不要导入宿主注册表或调用其控件构造方法。
 
 ## 0. 何时用我 / 何时交回对方
 
@@ -22,7 +26,8 @@ allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, q
 | 插件界面用 HTML/JS 写、需 SDK WebView（Servo）+ QWebChannel 桥 | **本技能定壳，桥接与前端工程转 plugin-creator** `plugin-creator/references/hybrid-web-ui.md` |
 | 完整 UI 插件的骨架、manifest、发布 | plugin-creator（本包只管 UI 载体） |
 | 纯工具 / hook / provider / 命令等非 UI 组件 | plugin-creator |
-| 改 app/ 主程序内的 widget | drifox-dev |
+| 改当前聊天窗口外观、布局或交互 | 本技能，先查 surface、desktop 或对应槽位 |
+| 明确要求修改宿主源码 | drifox-dev |
 | 写 skill 本身 | skill-creator |
 
 ## 从「插件扩展」进入制作
@@ -33,7 +38,7 @@ allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, q
 
 独立对话前端、自建输入框和消息气泡、通过能力池替换聊天界面时，用 `plugin_workspace` 的 `{"action":"guide","ui":"frontend"}` 查询协议，再用 `ui="frontend"` 创建空白草稿。仅通过会话能力访问后端。
 
-整窗换肤、替换整个 UI、全窗接管或保留原输入框重做桌面时，通过 `plugin_workspace` 查询 `{"action":"guide","components":["ui"],"ui":"desktop"}`。同样用 `ui="desktop"` 创建独立用户插件草稿，声明布局服务并自己实现原生 Qt 视图。
+重排原控件、替换整个 UI、全窗接管或保留原输入框重做桌面时，通过 `plugin_workspace` 查询 `{"action":"guide","components":["ui"],"ui":"desktop"}`。同样用 `ui="desktop"` 创建独立用户插件草稿，声明布局服务并自己实现原生 Qt 视图。
 
 没有灵感位引用时也按安装版制作。使用 plugin_workspace 的 guide 查询 ui，list 续作，create 在独立草稿目录生成 UI 入口，check 做静态检查。示例 `{"action":"create","name":"my-notes","title":"随手记","components":["ui"],"ui":"native","position":"right"}`。仅访问指定草稿与随包公开说明，禁止查当前项目、主程序源码、其他插件和安装路径，不执行开发者命令。无需用户配置 Python 或下载仓库。
 
@@ -76,9 +81,9 @@ allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, q
 | "插件要设置项/配置卡/API Key 配置" | **声明式配置** | `plugin-config.md` |
 | "改现有插件""加个按钮""调样式" | **修改现有插件** | `modifying.md` |
 
-> ⚠️ 新插件优先浮动卡片（最常见形态）；图表/统计是卡片内组件，从 `widgets-*.md` 复用。
+> 新增独立信息面板可用浮动卡片，图表和统计从 `widgets-*.md` 复用。原位改动保留用户指定的窗口和控件。
 > ⚠️ 内容渲染器只做"展示"，交互按钮用 data 属性桥接。
-> ⚠️ 消息工厂是高级用法——99% 场景用浮动卡片就够（见 §4 硬停止 6）。
+> 仅改气泡背景、边框和颜色时先用 surface。确需替换消息控件时用消息元素工厂。
 > ⚠️ 要独立顶级窗口（可脱离主窗、左侧栏条目 + 右键「弹出」）选独立弹窗（`templates-window.md`），不要用浮动卡硬充。
 
 ## 3. 渐进加载表
@@ -111,15 +116,14 @@ allowed-tools: plugin_workspace, tool_search, tool_execute, Read, Write, Edit, q
 | 7 验证 | checklist.md | 14 大类清单 |
 | 7 打包验证 | testing-vendor.md | _vendor PyInstaller |
 
-## 4. 硬停止（触达即停）
+## 4. 能力选择与硬停止条件
 
-1. 无 UI 载体（纯工具/hook/provider/命令）→ 停，转 plugin-creator
-2. 禁用依赖检查失败 → 先完成迁移再交付
-3. 缺少宿主能力 → 核实目标版本契约，禁止访问内部模块绕过
-4. 改主程序 app/ 内 widget → 停，转 drifox-dev
-5. "加个面板/卡片"载体不明 → 停，question 问清再动
-6. 消息工厂（99% 场景用浮动卡片）→ 提示确认后才能用
+1. 纯工具、钩子、模型适配或命令交给 plugin-creator 继续。混合任务先用它确定骨架，再回到本技能完成界面。
+2. 禁用依赖检查失败时先完成迁移再交付。缺少能力时核实目标版本契约，可拆分的部分先完成。禁止访问内部模块绕过限制。
+3. 用户要把原聊天窗口改为三栏，先查 `ui=desktop`。只有明确要求直接改宿主源码时才切换到 drifox-dev。
+4. 结合对话、截图和现有插件判断位置。确实无法确定要在哪展示、显示什么，且会影响实现时，再问缺失的信息。
+5. 替换消息控件要验证流式更新、历史消息、复制和回收。不要让样式层遮住点击或输入。
 
 ## 5. 验证与闭环
 
-灵感位按本次提交的 result.json 判断真实启动结果，失败只修该工作副本并重新提交。整套新聊天前端优先按独立前端指南用 ui/designs.json 与 api.design，compare 实测并看图，再 choose 择优。独立聊天前端使用 plugin_workspace 的 describe 查询契约。获准试运行后用 trial 和 ui=frontend 在临时桌面验证，查看错误、截图和尺寸，修复后再运行，以最后一次修改后的结果为准。回环通过只说明本地链路已验证。其他草稿通过 plugin_workspace 的 check 检查。明确告诉用户哪个动作可以验证本轮变化，检查通过不能代替实际操作。用户确认后才可以安装。普通制作不要运行技能自检、外部预览、源码测试或同步脚本。
+灵感位按本次提交的 result.json 判断真实启动结果，失败只修该工作副本并重新提交。整套新聊天前端优先按独立前端指南用 ui/designs.json 与 api.design，compare 实测并看图，再 choose 择优。独立聊天前端使用 plugin_workspace 的 describe 查询契约。获准试运行后用 trial 和 ui=frontend 在临时桌面验证，查看错误、截图和尺寸，修复后再运行，以最后一次修改后的结果为准。回环通过只说明本地链路已验证。原窗口装饰用 check 检查，并在获准后用 trial 和 ui=surface 核对绘制指标、截图和自然重绘。其他草稿按对应 guide 验证。明确告诉用户哪个动作可以验证本轮变化，检查通过不能代替实际操作。用户确认后才可以安装。普通制作不要运行技能自检、外部预览、源码测试或同步脚本。

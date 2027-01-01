@@ -1,6 +1,7 @@
 """旧片段重试期间，另一个写入者改变同一会话。使用两条独立 SQLite 连接。"""
 
 import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -162,3 +163,208 @@ def test_stale_exit_record_conflicts_instead_of_repeating_on_each_restart(store,
         assert len(list(directory.glob("*.conflict"))) == 1
     finally:
         reopened.close()
+
+
+@pytest.mark.parametrize("kind", ["stream", "snapshot"])
+def test_shutdown_twice_recovers_the_last_complete_pending_update(store, tmp_path, monkeypatch, kind):
+    """桌面退出先请求提交，执行进程停止时再提交一次。模拟两次之间仍有追加。"""
+    from pathlib import Path
+
+    hm = history(store, monkeypatch, tmp_path)
+    monkeypatch.setattr(type(hm), "_instance", hm)
+    monkeypatch.setattr(hm, "_retry_later", lambda: None)
+    sid = "busy"
+    question = _msg("user", "问题")
+    assert hm.save_session([question], session_id=sid)
+    directory = tmp_path / "pending-sessions"
+    first = set()
+    locker = sqlite3.connect(store._db_path)
+    try:
+        store._db._conn.execute("PRAGMA busy_timeout=1")
+        locker.execute("BEGIN IMMEDIATE")
+        for index, suffix in enumerate(["开头", "结尾"]):
+            if kind == "stream":
+                assert not hm.append_stream_part(sid, "content", suffix, "m", "")
+            else:
+                reply = _msg("assistant", "开头" if index == 0 else "开头结尾")
+                with pytest.raises(OSError):
+                    hm.update_session_by_id(sid, [question, reply])
+            assert not SessionStore.mark_clean_shutdown(write_marker=bool(index))
+            assert not (tmp_path / "clean_shutdown.flag").exists()
+            if index == 0:
+                first = set(directory.glob("*.pending"))
+                assert len(first) == 1
+    finally:
+        locker.close()
+    store.close()
+    glob = Path.glob
+
+    def oldest_first(self, pattern, *args, **kwargs):
+        files = glob(self, pattern, *args, **kwargs)
+        if self == directory and pattern == "*.pending":
+            return iter(sorted(files, key=lambda p: p not in first))
+        return files
+
+    monkeypatch.setattr(Path, "glob", oldest_first)
+    reopened = SessionStore(str(tmp_path))
+    try:
+        assert [row["content"] for row in reopened.get_full_messages(sid)] == ["问题", "开头结尾"]
+        assert not list(directory.glob("*.pending"))
+    finally:
+        reopened.close()
+
+
+def test_shutdown_backup_cannot_duplicate_a_fragment_already_retried(store, tmp_path, monkeypatch):
+    hm = history(store, monkeypatch, tmp_path)
+    monkeypatch.setattr(hm, "_retry_later", lambda: None)
+    assert hm.save_session([_msg("user", "问题")], session_id="s")
+    assert hm.append_stream_part("s", "content", "开头", "m", "")
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "append_stream_part", lambda *args: False)
+        assert not hm.append_stream_part("s", "content", "结尾", "m", "")
+        failed = hm.pending_for_exit(store)
+    # 领取待写队列后、写出备份前，另一轮提交已成功。
+    assert hm.flush_for_exit()
+    assert store.get_full_messages("s")[-1]["content"] == "开头结尾"
+    store._backup_pending(failed)
+    store.close()
+    reopened = SessionStore(str(tmp_path))
+    try:
+        assert reopened.get_full_messages("s")[-1]["content"] == "开头结尾"
+        assert not list((tmp_path / "pending-sessions").glob("*.pending"))
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("reason", [sqlite3.OperationalError, RuntimeError])
+def test_unreadable_shutdown_version_is_kept_for_review_without_blocking_others(store, tmp_path, monkeypatch, reason):
+    hm = history(store, monkeypatch, tmp_path)
+    monkeypatch.setattr(hm, "_retry_later", lambda: None)
+    for sid in ("a", "b"):
+        assert hm.save_session([_msg("user", sid)], session_id=sid)
+    version = store.session_repo.exit_version
+
+    def capture(sid):
+        if sid == "a":
+            raise reason("暂时读不到会话")
+        return version(sid)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "append_stream_part", lambda *args: False)
+        patch.setattr(store.session_repo, "exit_version", capture)
+        for sid in ("a", "b"):
+            assert not hm.append_stream_part(sid, "content", "回复", "m", "")
+        failed = hm.pending_for_exit(store)
+    store._backup_pending(failed)
+    store.close()
+    reopened = SessionStore(str(tmp_path))
+    try:
+        assert [row["content"] for row in reopened.get_full_messages("a")] == ["a"]
+        assert [row["content"] for row in reopened.get_full_messages("b")] == ["b", "回复"]
+        assert len(list((tmp_path / "pending-sessions").glob("*.conflict"))) == 1
+    finally:
+        reopened.close()
+
+
+def test_shutdown_second_backup_failure_leaves_first_readable(store, tmp_path, monkeypatch):
+    from pathlib import Path
+
+    assert store.save_session(_session("s", [_msg("user", "问题")]))
+    parts = [("content", "开头", "m", "")]
+    store._backup_pending({"s": (None, parts)})
+    directory = tmp_path / "pending-sessions"
+    before = {p: p.read_bytes() for p in directory.glob("*.pending")}
+    assert len(before) == 1
+
+    def fail_publish(self, target):
+        raise OSError("无法发布第二份备份")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", fail_publish)
+        store._backup_pending({"s": (None, parts + [("content", "结尾", "m", "")])})
+    assert {p: p.read_bytes() for p in directory.glob("*.pending")} == before
+    store._recover_pending()
+    assert [row["content"] for row in store.get_full_messages("s")] == ["问题", "开头"]
+
+
+def test_legacy_exit_backups_restore_newest_first_even_if_files_are_listed_out_of_order(store, tmp_path, monkeypatch):
+    """老版本重复退出留下多个同基线文件。目录顺序不能决定能恢复多少文字。"""
+    import os
+    from pathlib import Path
+
+    assert store.save_session(_session("s", [_msg("user", "问题")]))
+    directory = tmp_path / "pending-sessions"
+    paths = []
+    for index, content in enumerate(["开头", "开头结尾"]):
+        monkeypatch.setattr(store, "_pending_backups", {}, raising=False)
+        store._backup_pending({"s": (None, [("content", content, "m", "")])})
+        new = set(directory.glob("*.pending")) - set(paths)
+        assert len(new) == 1
+        path = new.pop()
+        os.utime(path, (100 + index, 100 + index))
+        paths.append(path)
+    original = Path.glob
+
+    def oldest_first(self, pattern, *args, **kwargs):
+        if self == directory and pattern == "*.pending":
+            return iter(paths)
+        return original(self, pattern, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "glob", oldest_first)
+        store._recover_pending()
+    assert store.get_full_messages("s")[-1]["content"] == "开头结尾"
+    assert not list(directory.glob("*.pending"))
+    assert paths[0].with_suffix(".conflict").exists()
+
+
+def test_store_retains_database_and_repositories_if_close_did_not_commit(store, monkeypatch):
+    db = store._db
+    repo = store.session_repo
+    monkeypatch.setattr(db, "_start_timer", lambda: None)
+    conn = db._conn
+    conn.execute("BEGIN")
+    assert db.execute_sql("INSERT INTO sessions (session_id, messages) VALUES ('closing', '[]')")[0]
+    with monkeypatch.context() as broken:
+        broken.setattr(db, "_commit_now", lambda: False)
+        store.close()
+        assert store.is_initialized and store.session_repo is repo and store._db is db
+        assert db._pending_commit and conn.in_transaction
+    store.close()
+    assert not store.is_initialized and not db.is_connected
+    with closing(sqlite3.connect(store._db_path)) as observer:
+        assert observer.execute("SELECT messages FROM sessions WHERE session_id='closing'").fetchone() == ("[]",)
+
+
+def test_close_waits_for_shutdown_flush_and_busy_timeout_restore(store, monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from plugins.storage_backend.utils import history_manager
+
+    entered, finish, closing_started, closed = Event(), Event(), Event(), Event()
+
+    def flush():
+        entered.set()
+        assert finish.wait(5)
+        return True
+
+    def close_store():
+        closing_started.set()
+        store.close()
+        closed.set()
+
+    monkeypatch.setattr(history_manager, "flush_history_for_exit", flush)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        shutdown = pool.submit(SessionStore.mark_clean_shutdown)
+        try:
+            assert entered.wait(5)
+            cleanup = pool.submit(close_store)
+            assert closing_started.wait(5)
+            assert not closed.wait(0.1)
+        finally:
+            finish.set()
+        assert shutdown.result(timeout=5)
+        cleanup.result(timeout=5)
+    assert closed.is_set() and not store.is_initialized
+    assert (tmp_path / "clean_shutdown.flag").is_file()

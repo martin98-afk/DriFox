@@ -337,18 +337,32 @@ class _ImageSave(threading.Event):
 _sdk_preload_started = False
 
 
-def _preload_model_sdk():
-    """仅在用户编辑首份草稿时加载模块。工作线程不持有输入框、文本或模型配置。"""
+def _preload_model_sdk(editor):
+    """只把当前选择交给执行端。独立输入框没有模型归属，沿用一次性模块预热。"""
     global _sdk_preload_started
-    if _sdk_preload_started:
+    ref = editor.__dict__.get("_draft_model_owner")
+    host = ref() if ref else None
+    if host is not None:
+        choice = (getattr(host, "_current_provider_name", ""), getattr(host, "_current_model_name", ""))
+        now = time.monotonic()
+        if editor.__dict__.get("_draft_choice") == choice and now < editor.__dict__.get("_draft_retry_at", 0):
+            return
+        editor._draft_choice = choice
+        editor._draft_retry_at = now + 30
+    elif _sdk_preload_started:
         return
-    _sdk_preload_started = True
+    else:
+        _sdk_preload_started = True
+        choice = None
 
     def load():
         try:
-            from ..dependencies import http_client
+            from ..dependencies import http_client, prepare_draft
 
-            http_client.preload_openai_resources()
+            if choice is not None:
+                prepare_draft(*choice)
+            else:
+                http_client.preload_openai_resources()
         except Exception:
             logger.debug("模型 SDK 预加载失败，首次发送时重试", exc_info=True)
 
@@ -2059,10 +2073,10 @@ class SendableTextEdit(TextEdit):
         text = self.toPlainText()
         self._draft_has_at = "@" in text
         if (
-            not _sdk_preload_started and text and not self._setting_history_text
+            text and not self._setting_history_text
             and self.hasFocus() and self.document().isModified()
         ):
-            _preload_model_sdk()
+            _preload_model_sdk(self)
         if self.__dict__.get('_media_base') is not None and self._sync_attachments_enabled:
             self._restore_media_edit()
         has_text = bool((text and not text.isspace()) or self.__dict__.get("_media_paths"))
@@ -2535,7 +2549,7 @@ class SendableTextEdit(TextEdit):
         main_widget 的 _on_send_clicked 内部会处理：
         - 命令（/xxx）→ 不打断流式直接执行
         - 非命令 + 流式中 → 按设置项路由：插话发送 / 排队发送；
-          inverse=True（Ctrl+Enter）恒为设置项的另一行为
+          inverse=True 为设置项的另一行为
         """
         if not self._media_paths and not self.toPlainText().strip():
             return
@@ -2821,7 +2835,15 @@ class SendableTextEdit(TextEdit):
                 return
 
         if enter:
-            if mods & Qt.KeyboardModifier.ShiftModifier:
+            from ..dependencies import base_settings
+
+            if base_settings().ctrl_enter_send.value:
+                if mods & Qt.KeyboardModifier.ControlModifier:
+                    self._on_enter_send(inverse=bool(mods & Qt.KeyboardModifier.ShiftModifier))
+                    event.accept()
+                else:
+                    super().keyPressEvent(event)
+            elif mods & Qt.KeyboardModifier.ShiftModifier:
                 super().keyPressEvent(event)  # 换行
             elif mods & Qt.KeyboardModifier.ControlModifier:
                 self._on_enter_send(inverse=True)

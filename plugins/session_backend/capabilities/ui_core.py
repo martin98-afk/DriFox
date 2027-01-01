@@ -665,6 +665,7 @@ def _session_control(host: Any):
         attachments=None,
         event_id: str = "",
         subagent_mail=None,
+        subagent_batch=None,
         request_id: str = "",
         direct_background: bool = False,
     ) -> bool:
@@ -729,8 +730,10 @@ def _session_control(host: Any):
                     return target.backend.deliver_internal_message(
                         str(text), event_id=str(event_id), hook_event=hook_event,
                         expected_session_id=str(expected_session_id), subagent_mail=subagent_mail,
-                        reply_options=options,
+                        reply_options=options, subagent_batch=subagent_batch,
                     )
+                if subagent_batch:
+                    return False
                 # mailbox 内部已经按 expected_session_id 判断忙态。这里沿用同一
                 # 判据，避免窗口当前引擎与后台目标会话不一致时错误启动新轮次。
                 busy_checker = getattr(target.backend, "_internal_delivery_is_busy", None)
@@ -942,7 +945,13 @@ def _model_complete(host: Any):
                 session_id = ""
         return cfg, session_id
 
-    return requests.completion_for(resolve)
+    from drifox_zero.application import owns_service
+
+    from ..dependencies import start_completion
+
+    if owns_service(start_completion):
+        return requests.completion_for(resolve)
+    return requests.completion_for(resolve, worker=start_completion)
 
 
 def publish(services):

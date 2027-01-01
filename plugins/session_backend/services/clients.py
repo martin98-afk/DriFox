@@ -183,6 +183,42 @@ def _closing_stop(backend, closing):
     return save
 
 
+def _activation_workspace(backend, record, hint, *, previous_temp=False):
+    """在执行端解析项目目录。会话工作树不修改全局项目根。"""
+    import os
+    from pathlib import Path
+
+    from ..dependencies import base_paths, base_settings, git_worktree
+
+    project = record.get("project") or "默认项目"
+    detector = git_worktree.GitWorktreeDetector
+    tree = str(record.get("worktree_path") or (record.get("metadata") or {}).get("worktree_path") or "")
+    if tree and os.path.isdir(tree) and (
+        not os.path.isfile(os.path.join(tree, ".git")) or detector.is_valid_worktree_link(tree)
+    ):
+        return tree, tree, False
+    memory = backend.memory_manager
+    candidate = str(hint or (memory.get_working_directory(project) if memory else "") or "")
+    if not candidate and not previous_temp and project == (backend.current_project or "默认项目"):
+        candidate = str(backend.tool_resources.get_workdir() or "")
+    if candidate:
+        resolved = detector.resolve_workdir_or_main(candidate)
+        if resolved and os.path.isdir(resolved):
+            root = detector.detect_git(resolved)
+            if root and detector.is_worktree(root):
+                main = detector.get_main_repo_path(root)
+                if main and os.path.isdir(main):
+                    return str(main), "", True
+            return str(resolved), "", resolved != candidate
+    # 和桌面默认项目目录规则一致：只允许预设根的直接子目录。
+    base = Path(base_paths.get_default_workspaces_dir(str(base_settings().default_workspaces_dir.value or "")))
+    directory = base / project
+    if not project or project in (".", "..") or directory.parent != base or directory.resolve().parent != base.resolve():
+        raise ValueError("无效的项目目录")
+    directory.mkdir(parents=True, exist_ok=True)
+    return str(directory), "", True
+
+
 class Client:
     """只为绑定的会话保留订阅。无活动接收者时，模型由已保存的选择解析。"""
 
@@ -192,6 +228,7 @@ class Client:
         self.listeners = {}
         self.api_turn = None
         self.open_threads = {}  # 仅保留后台会话索引，正文随 runner 释放。
+        self.history_activation_generation = 0
         self.disconnect = []
 
     @property
@@ -359,6 +396,18 @@ class Client:
 
     def command(self, name, *args, **kwargs):
         backend = self.backend
+        if name == "commit_generated_title":
+            from .session_actions import rename
+
+            sid, title = args
+            session = backend._session_by_id(sid)
+            if not session or session.user_edited_title or not backend.owns_session(sid):
+                return False
+            if not isinstance(title, str) or not title.strip() or len(title) > 50:
+                return False
+            if not session.is_temp and not backend.history_manager.rename_session(sid, title, manual=False):
+                return False
+            return rename(session, title)
         if name == "submit_api_turn":
             return self._submit_api_turn(*args, **kwargs)
         if name == "cancel_api_turn":
@@ -387,20 +436,161 @@ class Client:
             from .session_actions import persist
 
             return persist(backend, *args, **kwargs)
-        if name == "restore_history":
+        if name in ("restore_history", "activate_history"):
             (sid,) = args
             history = backend.history_manager
+            activation = name == "activate_history"
+            expected = kwargs.get("expected_session_id")
+            navigation = kwargs.get("navigation")
+            if activation:
+                generation = kwargs.get("generation")
+                if type(generation) is not int or generation <= getattr(self, "history_activation_generation", 0):
+                    return {"status": "stale", "navigation": navigation}
+                # 以连接内单调序号拒绝旧提交，即使会话 ID 又回到相同值。
+                self.history_activation_generation = generation
+                current = backend.get_current_session()
+                if (
+                    not isinstance(navigation, str) or not navigation or len(navigation) > 64
+                    or current is None or current.session_id != expected
+                    or backend._ui_session_id not in (None, "", expected)
+                ):
+                    return {
+                        "status": "stale", "navigation": navigation,
+                        "current_matches": current is not None and current.session_id == expected,
+                        "selected_matches": backend._ui_session_id in (None, "", expected),
+                    }
+                if type(kwargs.get("dirty", False)) is not bool or type(kwargs.get("pinned", False)) is not bool:
+                    raise ValueError("无效的历史保存意图")
+                previous_session = current
+                previous_project = backend.current_project or "默认项目"
+                if not backend.tool_resources:
+                    return {"status": "incompatible", "navigation": navigation}
+                previous_workdir = backend.tool_resources.get_workdir()
+                old_running = backend._is_session_pinned(expected)
+                old_worker = self.state("worker", expected) if old_running else None
+            if callable(is_archiving := getattr(history, "is_archiving", None)) and is_archiving(sid):
+                raise LookupError("会话正在归档")
             # 读盘期间最后一次写入可能刚好结束。记住读取开始时仍持有更新消息的执行器。
             live = backend.session_runner(sid) if backend.session_removal_busy(sid) else None
             ticket = kwargs.get("ticket")
-            record = (
-                history.consume_session_open(sid, ticket)
-                if ticket
-                else history.get_session_by_session_id(sid, cache_messages=False)
-            )
-            restored = backend._session_from_history_record(sid, record)
+            temporary = activation and kwargs.get("temporary_target") is True
+            if temporary:
+                retained_temp = backend.__dict__.get("_retained_temp_sessions", {}).get(sid)
+                restored = backend._session_by_id(sid) if retained_temp else None
+                record = {"project": previous_project}
+                if restored is None or not restored.is_temp:
+                    raise LookupError("找不到临时会话")
+            else:
+                record = (
+                    history.consume_session_open(sid, ticket)
+                    if ticket
+                    else history.get_session_by_session_id(sid, cache_messages=False)
+                )
+                restored = backend._session_from_history_record(sid, record)
             if restored is None or restored.session_id != sid:
                 raise LookupError("找不到历史会话")
+            if activation:
+                project = (record.get("project") or "默认项目")
+                meta = restored.metadata or {}
+                # 团队身份只取执行端历史与登记表，不接受客户端指定角色。
+                if restored.is_temp and not temporary:
+                    return {"status": "incompatible", "navigation": navigation}
+                target_team = {}
+                if record.get("team_run_id"):
+                    target_team = {"run_id": str(record["team_run_id"]), "name": str(record.get("team_name") or ""),
+                                   "agent": str(record.get("agent_name") or "")}
+                    if meta.get("team") and meta["team"] != target_team:
+                        return {"status": "legacy_team", "navigation": navigation}
+                elif meta.get("team"):
+                    # 旧记录列与 metadata 不一致，交给兼容恢复路径协调，绝不猜角色。
+                    return {"status": "legacy_team", "navigation": navigation}
+                previous_team = previous_session.metadata.get("team") or {}
+                supplied = kwargs.get("permission_snapshot")
+                # 普通会话也要恢复用户权限；旧团队记录的正文可能尚未带 team metadata。
+                team_context = bool(target_team or previous_team or (isinstance(supplied, dict) and supplied.get("agent")))
+                previous_agent = None
+                previous_permissions = None
+                active_agent = None
+                team_manager = None
+                if team_context:
+                    from ..dependencies import teams, base_settings
+
+                    team_manager = teams()
+                    if target_team:
+                        rid, role = target_team.get("run_id"), target_team.get("agent")
+                        # 未登记的历史成员仍使用原恢复入口（会建立邮箱与团队生命周期）。
+                        member = next((m for m in team_manager.get_members() if m.get("window_id") == sid), None)
+                        if not member or member.get("run_id") != rid or member.get("agent_name") != role:
+                            return {"status": "legacy_team", "navigation": navigation}
+                        if not role or not backend.get_agent(role):
+                            return {"status": "incompatible", "navigation": navigation}
+                        active_agent = role
+                    else:
+                        active_agent = base_settings().llm_primary_agent.value or "build"
+                        if not backend.get_agent(active_agent):
+                            agents = backend.get_primary_agents()
+                            if not agents:
+                                return {"status": "incompatible", "navigation": navigation}
+                            active_agent = agents[0].name
+                    controller = backend.tool_permission_controller
+                    if controller is None:
+                        return {"status": "incompatible", "navigation": navigation}
+                    previous_agent = backend._ui_agent
+                    previous_permissions = controller.snapshot()
+                    if not isinstance(supplied, dict):
+                        return {"status": "incompatible", "navigation": navigation}
+                    if not previous_team:
+                        old_member = next((m for m in team_manager.get_members() if m.get("window_id") == expected), None)
+                        if old_member and old_member.get("run_id") and old_member.get("agent_name"):
+                            from ..dependencies import tools_team_members
+
+                            previous_team = {"run_id": old_member["run_id"], "name": str(old_member.get("team_label") or ""),
+                                             "agent": old_member["agent_name"]}
+                            tools_team_members.set_session_team_meta(previous_session, **previous_team)
+                workdir_hint = kwargs.get("workdir_hint")
+                if workdir_hint is not None and not isinstance(workdir_hint, str):
+                    raise ValueError("无效的项目目录提示")
+                if temporary:
+                    import os
+
+                    target_workdir, target_worktree, persist_workdir = retained_temp[1], "", False
+                    if not os.path.isdir(target_workdir):
+                        raise LookupError("临时工作目录不可用")
+                else:
+                    target_workdir, target_worktree, persist_workdir = _activation_workspace(
+                        backend, record, workdir_hint, previous_temp=previous_session.is_temp
+                    )
+                previous_saved = False
+                if kwargs.get("dirty") and not old_running and not previous_session.is_temp:
+                    from ..core.conversation.message_content import counts_as_session_input
+                    from .session_actions import persist
+
+                    has_delivery = any(
+                        isinstance(message, dict) and message.get("_hook_injected") is True and message.get("_delivery_id")
+                        for message in previous_session.messages
+                    )
+                    if (any(map(counts_as_session_input, previous_session.messages))
+                        or has_delivery or previous_session.metadata.get("_ephemeral_session")):
+                        # 正文始终取后端权威会话。仍在运行的会话不得被旧视图覆盖。
+                        from ..dependencies import git_worktree
+
+                        previous_tree = ""
+                        if previous_workdir:
+                            detector = git_worktree.GitWorktreeDetector
+                            root = detector.detect_git(previous_workdir)
+                            if root and detector.is_worktree(root):
+                                previous_tree = root
+                        members = None
+                        if previous_team:
+                            import json
+
+                            members = json.dumps(team_manager.get_team_member_snapshot(previous_team["run_id"]), ensure_ascii=False)
+                        persist(
+                            backend, expected, project=previous_project, worktree_path=previous_tree,
+                            pinned=kwargs.get("pinned", False), team_members=members,
+                        )
+                        previous_saved = True
+                history.flush_async()
             if live is not None and backend.session_runner(sid) is live:
                 selected = live.session
             else:
@@ -414,9 +604,121 @@ class Client:
                         selected.metadata.pop(key, None)
                 for key, value in restored.metadata.items():
                     selected.metadata.setdefault(key, value)
+            if activation and target_team:
+                from ..dependencies import tools_team_members
+
+                existing_team = tools_team_members.session_team_meta(selected)
+                if backend._is_session_pinned(sid) and existing_team != target_team:
+                    return {"status": "legacy_team", "navigation": navigation}
+                tools_team_members.set_session_team_meta(selected, run_id=target_team["run_id"],
+                                                        name=target_team["name"], agent=target_team["agent"])
             current = backend.set_current_session(selected)
             if (runner := self._background_runner(sid)) and backend._is_session_pinned(sid):
                 self._sync_background(runner)
+            if activation:
+                from loguru import logger
+
+                try:
+                    # 旧后台 run 自己持有显式会话/工作目录，不随着前台 executor 切换。
+                    backend._current_project = project
+                    backend.tool_resources.set_current_project(project)
+                    backend.tool_resources.set_workdir(target_workdir)
+                    backend.set_session_context(sid)
+                    if self._background_runner(sid) is None:
+                        backend.bind_ui_session(sid, current)
+                    if team_context:
+                        controller.restore_snapshot(supplied)
+                        if target_team:
+                            if not backend.apply_agent_permissions(active_agent):
+                                raise RuntimeError("成员角色权限未就绪")
+                        else:
+                            controller.restore_user()
+                        backend.switch_agent(active_agent)
+                        if target_team:
+                            backend.ensure_team_start(sid)
+                    if persist_workdir and not target_worktree and backend.memory_manager:
+                        backend.memory_manager.set_working_directory(project, target_workdir)
+                except Exception:
+                    # 未完成提交不允许把半绑定状态冒充为已激活；尽力恢复原会话。
+                    logger.exception("交互会话绑定失败")
+                    try:
+                        backend.set_current_session(previous_session)
+                        backend._current_project = previous_project
+                        backend.tool_resources.set_current_project(previous_project)
+                        backend.tool_resources.set_workdir(previous_workdir)
+                        backend.set_session_context(expected)
+                        backend.bind_ui_session(expected, previous_session)
+                        if team_context:
+                            controller.restore_snapshot(previous_permissions)
+                            backend.switch_agent(previous_agent)
+                        return {"status": "rolled_back", "navigation": navigation}
+                    except Exception:
+                        logger.exception("交互会话回滚失败")
+                        return {"status": "partial", "navigation": navigation}
+                ids = self.state("session_ids")
+                try:
+                    history.release_messages_except(set(ids))
+                except Exception:
+                    logger.exception("历史缓存释放失败")
+                from ..dependencies import teams
+
+                team_scope_known = False
+                team_scope = None
+                try:
+                    manager = teams()
+                    team_scope = manager.get_member_run_id(sid) if manager.is_team_member(sid) else None
+                    team_scope_known = True
+                except Exception:
+                    logger.debug("团队视图投影暂不可用")
+                # 单轮展示快照，仅对应本次权威会话版本；不向前端开放任意对象。
+                simple = {
+                    key: self.state(key)
+                    for key in ("tools_ready", "memory_ready", "recorder_ready", "hooks_ready", "agent", "engine", "project", "selected")
+                }
+                simple["session_ids"] = ids
+                projection = {
+                    "simple": simple,
+                    "snapshot": backend.session_snapshot(sid),
+                    "runner": self.state("runner", sid),
+                    "pinned": backend._is_session_pinned(sid),
+                    "worker": self.state("worker", sid) if backend._is_session_pinned(sid) else None,
+                    "retry": self.state("worker", sid, details="retry") if backend._is_session_pinned(sid) else None,
+                    "recovered": self.settlement(sid).get("recovered", False),
+                    "team_scope": team_scope, "team_scope_known": team_scope_known,
+                }
+                title = ""
+                if target_team:
+                    from ..core.conversation.chat_session import is_default_title
+
+                    rid = target_team["run_id"]
+                    try:
+                        title = team_manager.get_team_title_for_run_id(rid) or ""
+                        if not title:
+                            candidate = str(current.topic_summary or current.name or "").strip()
+                            if candidate and not is_default_title(candidate):
+                                title = candidate
+                            else:
+                                ordered = sorted(history.get_team_sessions_by_run_id(rid), key=lambda r: str(r.get("saved_at") or ""))
+                                title = next((str(r["title"]).strip() for r in ordered if r.get("title")
+                                              and not is_default_title(str(r["title"]))), "")
+                            if title:
+                                team_manager.set_team_title_for_run_id(title, rid)
+                    except Exception:
+                        logger.debug("团队标题投影暂不可用")
+                    title = title or target_team.get("name") or "default"
+                return {
+                    "status": "activated", "navigation": navigation, "session_id": sid,
+                    "previous_session_id": expected, "project": project,
+                    "workdir": target_workdir, "worktree": target_worktree, "temporary": bool(temporary),
+                    "workspace_roots": [target_workdir, *(backend.memory_manager.additional_workspaces(project, target_workdir)
+                        if backend.memory_manager and not target_worktree and not temporary else [])],
+                    "team_context": {"identity": target_team, "agent": active_agent, "title": title,
+                                     "permissions": controller.snapshot()} if team_context else None,
+                    "previous_saved": previous_saved,
+                    "previous_running": bool(old_running and backend._is_session_pinned(expected)),
+                    "previous_worker_messages": old_worker.get("messages") if old_worker else None,
+                    "session_ids": ids, "display": self.display_state(sid), "projection": projection,
+                }
             return current
         if name == "edit_session":
             from .session_actions import edit
@@ -498,6 +800,41 @@ class Client:
         else:
             raise ValueError("未知会话命令")
 
+    def display_state(self, sid):
+        """仅给前台投影提供展示字段。审批、队列内容、工具结果不随每个事件复制。"""
+        backend = self.backend
+        selected = backend._ui_session_id
+        if not sid or sid != selected:
+            return {"selected": selected}
+        status = backend.session_snapshot(sid)
+        history = backend.history_manager
+        display = {
+            "selected": selected,
+            "engine": self.state("engine"),
+            "owns": backend.owns_session(sid),
+            "archiving": bool(history and history.is_archiving(sid)),
+            "run": {k: status[k] for k in ("seq", "running", "queued", "request_id") if k in status},
+        }
+        return display
+
+    def settlement(self, sid):
+        backend = self.backend
+        display = {}
+        # 只随本次结束事件提示空队列，领取、结算仍由原命令执行。
+        with backend._interject_lock:
+            display["recovered"] = any(
+                not item.get("_delivery_session_id") or item["_delivery_session_id"] == sid
+                for item in backend._recovered_interjects
+            )
+        from ..dependencies import teams
+
+        try:
+            manager = teams()
+            display["team_mail"] = bool(manager.get_running_tasks(sid) or manager.get_pending_tasks(sid))
+        except (OSError, LookupError, RuntimeError):
+            pass
+        return display
+
     def state(self, name, *args, **kwargs):
         backend = self.backend
         if name in _READS:
@@ -532,6 +869,26 @@ class Client:
                     from_api=True,
                 )
             return True, _READS["get_context_usage_snapshot"](backend, session, *rest, **kwargs)
+        if name == "team_watch_snapshot":
+            from ..dependencies import teams
+
+            watched = set(args[0])
+            manager = teams()
+            rows = []
+            for member in manager.get_members():
+                mid = member.get("window_id")
+                if not mid:
+                    continue
+                path = manager.mailbox_path(mid)
+                ids = None
+                if path not in watched:
+                    ids = [m["id"] for m in manager.get_mailbox_mails(mid) if m.get("id")]
+                try:
+                    manager.retry_assignment_notifications(mid)
+                except Exception:
+                    pass
+                rows.append((path, mid, ids))
+            return rows
         if name == "owned":
             return frozenset(backend._owned_session_ids) | backend._session_runners.keys()
         if name == "project":

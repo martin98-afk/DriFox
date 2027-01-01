@@ -15,6 +15,7 @@ from ...utils import memory_governor
 from ...utils.appearance import get_icon
 from ...utils.design_tokens import Colors, font_size_css
 from ...utils.provider_icons import get_provider_icon
+from ...session_client import display_state
 from ..composer_buttons import model_button_text
 from ..tab_manager_window import TabManagerWindow
 from .session_support import _bottom_notice, _start_usage_snapshot, _mw_attr
@@ -1201,7 +1202,10 @@ class ModelSelectionMixin(ConversationHost):
 
         now = time.monotonic()
         last = getattr(self, "_last_context_refresh_time", 0.0)
-        streaming_busy = bool(getattr(self, "_is_streaming", False)) or self._worker_actually_busy()
+        display = display_state(getattr(self, "backend", None), session_id)
+        streaming_busy = bool(getattr(self, "_is_streaming", False)) or (
+            bool((display["engine"] or {}).get("is_streaming")) if "engine" in display else self._worker_actually_busy()
+        )
         if not force and now - last < (2.0 if streaming_busy else 0.5):
             return
         self._last_context_refresh_time = now

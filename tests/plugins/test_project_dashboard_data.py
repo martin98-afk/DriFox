@@ -1,21 +1,9 @@
 # -*- coding: utf-8 -*-
 """project-dashboard 数据采集层测试（临时 git 仓库）"""
-import importlib.util
 import os
 import subprocess
-import sys
-from pathlib import Path
 
 import pytest
-
-# project-dashboard 已迁至 .drifox/plugins（引擎插件化），用唯一模块名加载，避免 ui 包冲突（T8）
-_UI_DIR = Path(__file__).resolve().parent.parent.parent / ".drifox" / "plugins" / "project-dashboard" / "ui"
-_spec = importlib.util.spec_from_file_location("pd_dashboard", _UI_DIR / "dashboard.py")
-_dashboard = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_dashboard)
-collect_data = _dashboard.collect_data
-find_git_root = _dashboard.find_git_root
-
 
 @pytest.fixture
 def git_repo(tmp_path):
@@ -36,14 +24,14 @@ def git_repo(tmp_path):
     return repo
 
 
-def test_find_git_root(git_repo):
+def test_find_git_root(git_repo, project_dashboard):
     sub = git_repo / "sub" / "dir"
     sub.mkdir(parents=True)
-    assert os.path.normpath(find_git_root(str(sub))) == os.path.normpath(str(git_repo))
+    assert os.path.normpath(project_dashboard.find_git_root(str(sub))) == os.path.normpath(str(git_repo))
 
 
-def test_collect_data_basic(git_repo):
-    data = collect_data(str(git_repo))
+def test_collect_data_basic(git_repo, project_dashboard):
+    data = project_dashboard.collect_data(str(git_repo))
     assert data["error"] is None
     assert data["total_commits"] == 2
     assert data["branch"]  # 非空（master/main）
@@ -59,6 +47,6 @@ def test_collect_data_basic(git_repo):
     assert exts[".md"] == 1
 
 
-def test_collect_data_non_git(tmp_path):
-    data = collect_data(str(tmp_path))
+def test_collect_data_non_git(tmp_path, project_dashboard):
+    data = project_dashboard.collect_data(str(tmp_path))
     assert data["error"] is not None

@@ -890,6 +890,31 @@ class SessionWriteConflict(OSError):
     """原会话已改变，重试同一快照会覆盖其他写入端。"""
 
 
+class FrontendWriteConflict(SessionWriteConflict):
+    """旧窗口的投影已过期，正在写入的回复仍属于原会话版本。"""
+
+
+def check_frontend_reply(previous: dict, current: dict) -> None:
+    """旧窗口可以补全回复，不能把流式增量或完整答案退回先前的前缀。"""
+    if current.get("role") != "assistant":
+        raise FrontendWriteConflict("拒绝用旧窗口的消息覆盖会话末尾的回复")
+    if current.get("_partial") and not previous.get("_partial"):
+        raise FrontendWriteConflict("拒绝将已完成的回复标记为未完成")
+    for field in ("content", "reasoning_content"):
+        old = previous.get(field)
+        if not old:
+            continue
+        new = current.get(field) or ""
+        if isinstance(old, list) or isinstance(new, list):
+            from ..dependencies import engine_messages
+
+            old = engine_messages.content_to_text(old)
+            new = engine_messages.content_to_text(new)
+        if isinstance(old, str) and isinstance(new, str) and old != new:
+            if old.startswith(new) or (previous.get("_partial") and not new.startswith(old)):
+                raise FrontendWriteConflict("回复已更新，请刷新会话后再保存")
+
+
 class SessionRepository:
     """会话数据仓储，处理会话的 CRUD 操作"""
 
@@ -953,12 +978,23 @@ class SessionRepository:
                 )
         elif isinstance(msg_raw, (str, bytes)):
             try:
-                messages = deserialize(msg_raw) or []
+                decoded = deserialize(msg_raw)
+                if not isinstance(decoded, list) or (full and not all(isinstance(item, dict) for item in decoded)):
+                    raise ValueError("历史会话正文不是消息列表")
+                messages = decoded
+                if full and not messages:
+                    # 旧库允许单独清空正文而保留旧计数。只有实际解码出空数组时才能校正。
+                    d["message_count"] = 0
             except Exception as e:
+                if full:
+                    raise
                 # 仍允许查看元数据；写路径严格解码，禁止用空列表覆盖损坏的历史。
                 logger.warning(f"Failed to deserialize session messages: {e}")
         elif isinstance(msg_raw, list):
             messages = msg_raw
+        elif full:
+            # 数据库 NULL 代表没有可解码的正文。显式清空的会话会写入空数组。
+            raise ValueError("历史会话正文缺失")
 
         try:
             state_raw = d.get("compaction_state")
@@ -1307,7 +1343,11 @@ class SessionRepository:
     def restore_pending(self, pending: dict) -> bool:
         sid = pending["session_id"]
         with self._cache_lock:
-            return self._save_locked(pending["record"] or {}, sid, pending=pending)
+            try:
+                return self._save_locked(pending["record"] or {}, sid, pending=pending)
+            except SessionWriteConflict:
+                # 与正文版本冲突走相同的保留流程，不让已过时的旧窗口快照每次启动都重试。
+                return False
 
     def _save_locked(self, session: Dict, session_id: str, *, pending=None) -> bool:
         with self._db.atomic_write() as conn:
@@ -1372,6 +1412,22 @@ class SessionRepository:
             else:
                 current = self._compute_digests(session_id, messages, refs)
                 packed = None
+            if session.get("_frontend_write"):
+                count = len(previous)
+                if len(current) < count:
+                    raise FrontendWriteConflict("会话已追加消息，请刷新会话后再保存")
+                if head and (partial := message_log._read_partial(conn, session_id, head)) is not None:
+                    # 仅追加待消费插话时，append_change 会把原片段移到下一版。
+                    pending_only = (
+                        len(current) > count
+                        and current[:count] == previous
+                        and all(msg.get("_interject_pending") is True for msg in messages[count:])
+                    )
+                    if not pending_only:
+                        # 已有流式片段时，不能再把预览写成一条独立消息，否则后续增量会另起一条。
+                        if len(current) <= count or messages[count].get("_partial"):
+                            raise FrontendWriteConflict("当前回复尚在生成，请刷新会话后再保存")
+                        check_frontend_reply(partial, messages[count])
             changed = not head or previous != current
             # 只推迟大批量首写的派生索引。后续追加、编辑仍随正文提交，不能漏掉后台游标之前的新对象。
             schedule_index = self._schedule_index
@@ -1459,10 +1515,20 @@ class SessionRepository:
             if pending is not None:
                 for part in pending["parts"]:
                     message_log.append_part(conn, session_id, *part)
+            # 同一事务中确认插话或元数据变更是否保留了流式片段，历史缓存据此决定能否直接复用。
+            has_parts = guarded and bool(
+                conn.execute(
+                    "SELECT 1 FROM session_stream_parts WHERE session_id=? AND revision=? LIMIT 1", (session_id, head)
+                ).fetchone()
+            )
             # 在事务结束前取版本，避免把紧随其后的外部写入当成本次提交。
             version = message_log.session_change_token(conn)
         if guarded:
             # 仅回传已经提交的版本，常规仓储调用不修改调用方的快照。
+            if has_parts:
+                session["_has_stream_parts"] = True
+            else:
+                session.pop("_has_stream_parts", None)
             for key in ("content_version", "title", "user_edited_title", "project", "pinned"):
                 session[key] = bool(session_data[key]) if key in ("pinned", "user_edited_title") else session_data[key]
         if defer_index and schedule_index is not None:
@@ -1691,10 +1757,8 @@ class SessionRepository:
         raw_blob = sess.pop("_raw_messages_blob", None)
         if not message_log.revision(raw_blob):
             msgs = sess.get("messages", [])
+            # 旧格式的全部字段来自同一份正文。迁移后按当前 ID 补读会混入新版本。
             self._schedule_legacy_image_blob_migration(session_id, msgs, raw_blob)
-            extras = self.load_extras_for_session(session_id)
-            if extras is not None:
-                merge_extras_into(msgs, extras)
         return sess
 
     def get_full_messages(self, session_id: str) -> List[Dict[str, Any]]:
@@ -1941,8 +2005,8 @@ class SessionRepository:
             logger.error(f"[SessionRepository] get_session 异常: {e}")
             return None
 
-    def get_by_ids(self, session_ids: List[str]) -> Dict[str, Dict]:
-        """按 ID 批量取回会话（session_id IN 一次查询，I6 引用会话 N+1 消除）。
+    def get_by_ids(self, session_ids: List[str], *, full: bool = False) -> Dict[str, Dict]:
+        """按 ID 分批取回会话。full=True 按每条记录的版本直接解码完整消息。
 
         每个 get() 都是 SELECT * 全 blob + 解压 + 浓缩前置读，N 个引用会话
         串行执行时发送首字延迟线性叠加（session_reference 的 N+1 场景）。
@@ -1972,7 +2036,7 @@ class SessionRepository:
                     return {}
                 for row in rows:
                     try:
-                        session = self._row_to_session(row)
+                        session = self._row_to_session(row, full=True) if full else self._row_to_session(row)
                     except Exception as e:  # noqa: BLE001 — 单行坏数据不拖垮整批
                         logger.warning(f"[SessionRepository] get_by_ids 行反序列化失败: {e}")
                         continue

@@ -5,9 +5,13 @@ import mimetypes
 import os
 import shutil
 import uuid
+from copy import deepcopy
+from threading import Lock
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+from .tool_reply import SavedReplies
 
 
 def uid():
@@ -22,7 +26,7 @@ def lines(target):
     return target["log" if "members" in target else "chat"]
 
 
-def line(who, text, **fields):
+def line(who, text, **fields) -> dict:
     return dict(id=uid(), who=who, text=text, at=now(), **fields)
 
 
@@ -134,7 +138,8 @@ def normalize(data):
     data.setdefault("avatars", [])
     data.setdefault("sidebarSections", {}).setdefault("departments", [])
     if not data["bots"]:
-        data["bots"].append(new_bot("Chief", True))
+        # 新安装也使用内置蓝翼。已有头像（包括按旧 ID 分配的默认造型）原样保留。
+        data["bots"].append(dict(new_bot("Chief", True), avatar={"shape": "pi-teacup"}))
     bots = {b["id"]: b for b in data["bots"]}
     for bot in bots.values():
         bot.setdefault("chat", [])
@@ -182,7 +187,9 @@ def normalize(data):
         if card.get("status") == "answering":
             card["status"] = "cancelled"
     for job in data["jobs"]:
-        if job.get("status") == "running":
+        if job.get("status") in ("running", "queued"):
+            if job["status"] == "queued":
+                job.update(unstarted=True, error="已退出，未自动重发")
             job.update(status="interrupted", endedAt=now())
     return data
 
@@ -208,6 +215,9 @@ class Store:
         previous = base.resolve() / "pi-bot-lite"
         self.workspace.mkdir(parents=True, exist_ok=True)
         self.stamp = self._stamp()
+        self._write_lock = Lock()
+        self._revision = self._saved_revision = 0
+        self._saved_replies = None
         pending = self.home / "backups" / "pending.json"
         if pending.exists() and self.path.exists():
             restored = normalize(json.loads(pending.read_bytes()))
@@ -238,6 +248,10 @@ class Store:
                         if src.is_file() and src.is_relative_to(previous / "attachments"):
                             file.update(self.attach(src, file.get("name")))
             self.save()
+        self._saved_replies = SavedReplies(self.data)
+
+    def snapshot(self):
+        return self._saved_replies.snapshot(self.data) if self._saved_replies else self.data
 
     def skip_approval(self):
         # 仅信任这台设备的独立选择，团队备份、通用偏好和导入数据均不能开启。
@@ -264,11 +278,27 @@ class Store:
         except FileNotFoundError:
             return None
 
+    def capture(self):
+        """主线程做值快照，后台任务不读取仍在变化的 GUI 对象。"""
+        self._revision += 1
+        return self._revision, deepcopy(self.snapshot())
+
+    def write_snapshot(self, snapshot):
+        """单写者串行原子提交；迟到快照不得覆盖较新的持久化结果。"""
+        revision, data = snapshot
+        with self._write_lock:
+            if revision <= self._saved_revision:
+                return
+            if self._stamp() != self.stamp:
+                raise OSError("团队文件已被外部修改，已暂停写入。请备份后重新打开 Bot。")
+            write_json(self.path, data)
+            self.stamp = self._stamp()
+            self._saved_revision = revision
+
     def save(self):
-        if self._stamp() != self.stamp:
-            raise OSError("团队文件已被外部修改，已暂停写入。请备份后重新打开 Bot。")
-        write_json(self.path, self.data)
-        self.stamp = self._stamp()
+        # 同步提交期间 GUI 不变，不必复制整份历史。
+        self._revision += 1
+        self.write_snapshot((self._revision, self.snapshot()))
 
     def attach(self, src, name=None):
         if not src.is_file() or not 0 < src.stat().st_size <= 32 * 1024**2:

@@ -14,9 +14,17 @@ class _OwnerCleanup(QObject):
         self._callback = callback
         owner.destroyed.connect(self.run)
 
+    def cancel(self) -> bool:
+        """撤销未触发的清理。多次通知只能由第一个调用方接管。"""
+        return self.__dict__.pop("_callback", None) is not None
+
     @pyqtSlot()
     def run(self):
-        self._callback()
+        # 循环引用回收时，包装对象的字段可能先于 Qt 的 destroyed 信号清除。
+        # 调用前移除引用，回调里再次关窗也不会重复执行。
+        callback = self.__dict__.pop("_callback", None)
+        if callback is not None:
+            callback()
 
 
 class QtDispatcher(QObject):
@@ -146,6 +154,18 @@ def watch_setting(item, callback):
             slot(item)
 
     watch_channel(callback.__self__, channel, changed)
+
+
+def unwatch_setting(owner, item):
+    """设置源更换时只移除该对象对旧项的订阅，保留其他窗口和其他设置项。"""
+    subscriptions = getattr(owner, "_drifox_setting_subscriptions", None)
+    if subscriptions is None:
+        return
+    channel = item.valueChanged
+    for entry in tuple(subscriptions.tokens):
+        if entry[0] is channel:
+            subscriptions.tokens.remove(entry)
+            channel.disconnect(entry[1])
 
 
 def watch_channel(owner, channel, callback):

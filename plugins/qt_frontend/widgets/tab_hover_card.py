@@ -39,7 +39,7 @@ from ..utils.design_tokens import Animations, Colors, current_theme, scale_font_
 from ..utils.motion import retarget
 
 # 状态文案与配色（idle 走主题 muted，不占用彩色语义）
-_STATE_TEXT = {"streaming": "生成中", "question": "待回答", "error": "出错", "idle": "空闲"}
+_STATE_TEXT = {"streaming": "生成中", "question": "待回答", "error": "出错", "unread": "未读", "idle": "空闲"}
 
 # 卡片几何（内容区；阴影由 SHADOW 四周留白自绘）
 # 宽度跟随字号缩放：用户把字号调大时（scale_font_size 增量可达 +7px），
@@ -469,6 +469,7 @@ class TabHoverCard(QWidget):
                 "streaming": Colors.TEXT_ACCENT,
                 "question": Colors.RING_WARNING,
                 "error": Colors.REALTIME_ERROR,
+                "unread": Colors.TEXT_ACCENT,
             }.get(state, self._c_muted.name())
         )
         pill_h = self._pill_h

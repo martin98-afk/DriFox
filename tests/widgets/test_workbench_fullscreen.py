@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import QPoint, Qt, pyqtSignal
 from PyQt5.QtWidgets import QWidget
 
 from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
@@ -60,7 +60,9 @@ def test_fullscreen_toggle(tm_window, add_chat, qtbot):
 
     tm_window.toggle_workbench_fullscreen()
     sizes = tm_window._splitter.sizes()
-    assert sizes[1] <= 1, f"对话区应让位，实际 {sizes}"
+    assert tm_window._chat_frame.isHidden()
+    assert tm_window._splitter.handle(1).isHidden()
+    assert sizes[1] == 0
     assert sizes[2] == sum(sizes) - sizes[0] - sizes[1], f"工作台应吃掉对话区，实际 {sizes}"
     assert abs(sizes[0] - left_before) <= 1, f"左栏宽度不得变化 {left_before}->{sizes[0]}"
     assert btn.text() == "退出全屏"
@@ -72,6 +74,74 @@ def test_fullscreen_toggle(tm_window, add_chat, qtbot):
     assert sizes[1] > 1, f"退出后对话区必须恢复宽度，实际 {sizes}"
     assert btn.text() == ""
     assert not tm_window.is_workbench_fullscreen()
+
+
+def test_narrow_fullscreen_keeps_selected_tab_and_close_visible(tm_window, add_chat, qtbot):
+    from plugins.qt_frontend.widgets.workbench_panel import TAB_MAX_WIDTH
+
+    tm = tm_window
+    chat = add_chat("A")
+    chat.setWindowTitle("排查 MCP 插件加载问题并更新说明")
+    panel = tm.workbench_panel
+    tm.set_workbench_visible(True, animate=False)
+    qtbot.waitUntil(lambda: panel.isVisible() and not tm._resize_blocking)
+    tm._on_sidebar_toggled(False, animate=False)
+    tm.set_workbench_fullscreen(True)
+    panel.open_card_tab("build", "build.py", QWidget(), activate=True)
+    tm.resize(735, 720)
+    qtbot.waitUntil(lambda: not tm._resize_blocking and panel._tab_bar_host.width() < 500)
+    exit_button = tm.titleBar._wb_full_btn
+    assert exit_button.isVisible() and not exit_button.text()
+    assert exit_button.accessibleName() == "退出全屏"
+    assert panel._more_tabs_button.isHidden()
+    build = panel._tab_buttons[panel.current_tab()]
+    assert build._label.width() >= build._label.sizeHint().width()
+
+    def check_selected():
+        button = panel._tab_buttons[panel.current_tab()]
+        viewport = panel._tab_scroll.viewport()
+        assert button._close_btn.isVisible()
+        assert viewport.rect().contains(button.rect().translated(button.mapTo(viewport, QPoint())))
+        assert button.rect().contains(button._close_btn.geometry())
+
+    check_selected()
+    for i in range(5):
+        panel.open_card_tab(f"file-{i}", f"工作台页签布局与测试记录-{i}.md", QWidget(), activate=True)
+    qtbot.waitUntil(panel._more_tabs_button.isVisible)
+    for key in ("file-4", "file-1", "build"):
+        panel.set_current_tab_by_id(key)
+        qtbot.waitUntil(lambda: not panel._tab_scroll_timer.isActive())
+        check_selected()
+        assert panel._tab_buttons[panel.current_tab()].width() == panel._tab_scroll.viewport().width()
+    assert build._label.width() >= build._label.sizeHint().width()
+    tm.resize(1080, 720)
+    qtbot.waitUntil(lambda: not tm._resize_blocking and panel._more_tabs_button.isVisible())
+    panel.set_current_tab_by_id("file-3")
+    qtbot.waitUntil(lambda: not panel._tab_scroll_timer.isActive())
+    check_selected()
+    selected = panel._tab_buttons[panel.current_tab()]
+    gap = panel._tab_bar_layout.spacing()
+    step = selected.width() + gap
+    assert (panel._tab_scroll.viewport().width() + gap) % step == 0
+    assert panel._tab_scroll.horizontalScrollBar().value() % step == 0
+    assert selected._label.text().endswith(".md") and selected._label.text() != selected.toolTip()
+    tm.resize(735, 720)
+    qtbot.waitUntil(lambda: not tm._resize_blocking and not exit_button.text())
+    check_selected()
+    qtbot.mouseClick(panel._chat_tab, Qt.LeftButton)
+    qtbot.waitUntil(chat.isVisible)
+    assert tm.is_workbench_fullscreen() and not exit_button.text()
+    tm.resize(1500, 800)
+    qtbot.waitUntil(lambda: exit_button.text() == "退出全屏" and not tm._resize_blocking)
+    assert panel._more_tabs_button.isHidden()
+    qtbot.mouseClick(build, Qt.LeftButton)
+    assert tm.is_workbench_fullscreen() and panel.isVisible()
+    tm.resize(735, 720)
+    qtbot.waitUntil(lambda: not tm._resize_blocking and not exit_button.text())
+    check_selected()
+    qtbot.mouseClick(exit_button, Qt.LeftButton)
+    assert not tm.is_workbench_fullscreen()
+    assert all(button.minimumWidth() == 0 and button.maximumWidth() == TAB_MAX_WIDTH for button in panel._tab_buttons)
 
 
 def test_fullscreen_chat_tab_tracks_view_and_returns_to_chat(tm_window, add_chat, qtbot):
@@ -111,10 +181,29 @@ def test_fullscreen_chat_tab_tracks_view_and_returns_to_chat(tm_window, add_chat
     chat._ai_state = "streaming"
     chat.ai_state_changed.emit(chat._ai_state)
     assert scroll.value() == 0
+    arrow = panel._chat_exit_button
+    assert tab.geometry().right() < arrow.x() < panel._tab_scroll.x()
     qtbot.mouseClick(tab, Qt.LeftButton)
-    assert not tm_window.is_workbench_fullscreen() and tab.isHidden()
-    assert tm_window._splitter.sizes()[1] > 1
+    qtbot.wait(40)
+    assert tm_window.is_workbench_fullscreen() and tab.isVisible()
+    assert chat.isVisible() and tm_window._workbench_frame.isHidden()
+    assert not panel._stack.isVisible()
+    assert tab._active and not any(b._active for b in panel._tab_buttons)
+    assert not panel._indicator_ctl.indicator.isVisible()
     assert panel.current_tab_id() == "card-11"
+    assert arrow.isVisible()
+    qtbot.mouseDClick(tab, Qt.LeftButton)
+    assert tm_window.is_workbench_fullscreen() and not tm_window.isMaximized()
+    qtbot.mouseClick(panel._tab_buttons[0], Qt.LeftButton)
+    qtbot.wait(40)
+    assert tm_window.is_workbench_fullscreen() and tm_window._chat_frame.isHidden()
+    assert not tab._active and panel._tab_buttons[0]._active
+    assert panel._stack.currentWidget().isVisible()
+    assert panel.current_tab_id() == "card-0"
+    qtbot.mouseClick(arrow, Qt.LeftButton)
+    assert not tm_window.is_workbench_fullscreen() and tab.isHidden() and arrow.isHidden()
+    assert tm_window._splitter.sizes()[1] > 1
+    assert panel.current_tab_id() == "card-0"
 
 
 @pytest.mark.parametrize("animate", [True, False])
@@ -143,6 +232,9 @@ def test_fullscreen_keeps_chat_closed_on_sidebar_toggle(tm_window, add_chat, qtb
         assert sizes[1] <= 1, sizes
         if collapsed:
             assert sizes[0] < left and sizes[2] > wb, sizes
+            button = tm_window.titleBar._sidebar_btn
+            tab = tm_window.workbench_panel._chat_tab
+            assert tab.mapToGlobal(tab.rect().topLeft()).x() > button.mapToGlobal(button.rect().topRight()).x()
         else:
             assert sizes[0] == left and sizes[2] == wb, sizes
 
@@ -237,3 +329,60 @@ def test_fullscreen_refills_after_window_state_resize(tm_window, add_chat, qtbot
     sizes = tm_window._splitter.sizes()
     assert sizes[1] <= 1, f"最大化后对话区应仍为 0，实际 {sizes}"
     assert sizes[2] == sum(sizes) - sizes[0] - sizes[1], f"工作台应填满右侧，实际 {sizes}"
+
+
+@pytest.mark.parametrize("show_chat", [False, True])
+def test_fullscreen_sidebar_drag_does_not_change_split_width(tm_window, add_chat, qtbot, show_chat):
+    chat = add_chat("A")
+    tm = tm_window
+    tm.set_workbench_visible(True, animate=False)
+    panel = tm.workbench_panel
+    splitter = tm._splitter
+    tm.resize(1500, 800)
+    tm._on_sidebar_toggled(False, animate=False)
+    assert splitter.sizes()[0] > 160
+    splitter.moveSplitter(splitter.width() - 425, 2)
+    original_width = splitter.sizes()[2]
+    tm.set_workbench_fullscreen(True)
+    if show_chat:
+        qtbot.mouseClick(panel._chat_tab, Qt.LeftButton)
+    index = 1 if show_chat else 2
+    assert splitter.handle(index).isVisible() and splitter.handle(3 - index).isHidden()
+    left = splitter.sizes()[0]
+    splitter.moveSplitter(left + 40, index)
+    tm._on_splitter_idle()
+    assert tm.is_workbench_fullscreen()
+    assert chat.isVisible() == show_chat
+    assert splitter.sizes()[0] == left + 40
+    assert splitter.widget(index).width() == splitter.width() - splitter.handleWidth() - left - 40
+    qtbot.mouseClick(panel._chat_exit_button, Qt.LeftButton)
+    assert splitter.sizes()[2] == original_width
+    assert splitter.sizes()[0] == left + 40
+    assert chat.isVisible() and panel.isVisible()
+
+
+def test_fullscreen_chat_background_tabs_and_hide(tm_window, add_chat, qtbot):
+    chat = add_chat("A")
+    tm = tm_window
+    panel = tm.workbench_panel
+    tm.set_workbench_fullscreen(True)
+    panel.open_card_tab("one", "第一页", QWidget())
+    panel.open_card_tab("two", "第二页", QWidget())
+    qtbot.mouseClick(panel._chat_tab, Qt.LeftButton)
+    panel.close_card_tab("two", user=True)
+    tm.resize(1080, 740)
+    tm._on_sidebar_toggled(True, animate=False)
+    qtbot.waitUntil(lambda: not tm._resize_blocking)
+    assert chat.isVisible() and panel._chat_tab._active and tm.is_workbench_fullscreen()
+    assert panel._chat_exit_button.isVisible() and panel.is_panel_visible()
+    assert panel._indicator_ctl.indicator.isHidden()
+    qtbot.mouseClick(panel._new_tab_button, Qt.LeftButton)
+    assert tm.is_workbench_fullscreen() and panel.current_tab_id() == panel.start_tab_id()
+    assert panel._stack.isVisible() and not chat.isVisible()
+    qtbot.mouseClick(panel._chat_tab, Qt.LeftButton)
+    tm.set_workbench_visible(False, animate=True)
+    assert chat.isVisible() and not tm.is_workbench_fullscreen()
+    assert panel._tab_bar_host.parentWidget() is panel
+    assert not panel._tab_bar_host.isVisible()
+    tm.set_workbench_visible(True, animate=False)
+    assert panel._tab_bar_host.isVisible() and panel._chat_exit_button.isHidden()

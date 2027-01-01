@@ -43,6 +43,8 @@ def verify(
     scenario=None,
     scenario_timeout: int = 65,
     scenario_servo: bool = False,
+    scenario_canvas: str = "default",
+    scenario_restart: bool = False,
     application_root: Path | None = None,
 ):
     if zero_preview and (not scenario or zero_desktop):
@@ -152,11 +154,20 @@ def verify(
             "PYTHONUNBUFFERED": "1",
             "PYTHONUTF8": "1",
         }
-        if (history or mailbox or scenario_servo) and sys.platform == "win32" and not (root / "native/bin").exists():
+        if (
+            (history or mailbox or scenario_servo)
+            and sys.platform == "win32"
+            and not (root / "native/bin").exists()
+            and not (root / "native/servo-host/target/release/drifox-servo-host.exe").is_file()
+        ):
             # 未开开发者模式时不能创建目录符号链接。沿用本仓库的 Servo，数据仍写测试目录。
             servo = project / "native/bin/drifox-servo-host.exe"
             if servo.is_file():
                 env["DRIFOX_SERVO_HOST"] = str(servo)
+        if scenario_canvas == "portable":
+            env.update(DRIFOX_SERVO_SHARED_CANVAS="1", DRIFOX_CANVAS_GL_READ="1")
+        elif scenario_canvas == "off":
+            env["DRIFOX_SERVO_SHARED_CANVAS"] = "0"
         command = [sys.executable, "main.py"]
         if zero_preview:
             command.append("--zero-preview")
@@ -175,7 +186,7 @@ def verify(
             timeout=scenario_timeout + 20 if scenario is not None else (180 if stress else 85),
         )
         result = root / "result.json"
-        if (handoff or mailbox or team_mail) and result.exists() and not run.returncode:
+        if (handoff or mailbox or team_mail or scenario_restart) and result.exists() and not run.returncode:
             if handoff:
                 from tools.verify_zero_stream import resume_in_js
 

@@ -233,6 +233,11 @@ def test_model_profiles_card_writes_through_two_argument_capability(qapp, monkey
 
     card = model_profiles_card.ModelProfilesCard()
 
+    values.update(subagent_model="Demo:fast", model_top="Demo:fast")
+    card.sync_assistant_changes({"plugin_name": "system-subagent", "source": "assistant"})
+    assert not writes and card._unified.currentData() == "Demo:fast"
+    assert card.reveal_setting("model_top").currentData() == "Demo:fast"
+
     # 新建：编辑行出现 → 填 ID/名称 → 保存，列表与配置同步
     card._start_add()
     assert card._editor is not None
@@ -274,6 +279,19 @@ def test_model_profiles_card_writes_through_two_argument_capability(qapp, monkey
         card._remove_profile(profile_id)
     card._remove_profile(profiles[-1]["id"])
     assert len(json.loads(values["model_profiles"])) == 1
+
+    # 对话新增档案和修改开关时，设置卡应更新并保留用户手上的新建草稿。
+    card._start_add()
+    card._editor._id_edit.setText("draft")
+    latest = json.loads(values["model_profiles"])
+    latest.append(dict(id="audit", label="审查", description="审查代码", model="Demo:fast"))
+    values.update(tiered_models=True, model_profiles=json.dumps(latest))
+    before = len(writes)
+    card.sync_assistant_changes({"plugin_name": "system-subagent", "source": "assistant"})
+    assert len(writes) == before and card._enabled.isChecked()
+    assert card._editor._id_edit.text() == "draft"
+    assert card.reveal_setting("model_audit").currentData() == "Demo:fast"
+    assert [p["id"] for p in card._profiles] == [p["id"] for p in latest]
 
 
 def test_list_model_profiles_hides_models_and_respects_toggle():

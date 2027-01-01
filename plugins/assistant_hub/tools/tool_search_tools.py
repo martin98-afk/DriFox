@@ -273,10 +273,11 @@ def _search_sources(ctx, schemas, denied, in_team, discover):
                 if not name or row.get("connected") or not (row.get("onDemand") or row.get("enabled")):
                     continue
                 route = 'mcp_manage(action="list") 检查 {} 连接'
-                if row.get("can_recover") or (
-                    row.get("onDemand") and not row.get("busy") and row.get("state") not in ("failed", "auth_expired")
-                ):
-                    route = 'mcp_manage(action="enable", name={}) 后重新搜索，用完 disable'
+                if not row.get("busy") and row.get("state") != "connecting":
+                    if row.get("can_recover"):
+                        route = 'mcp_manage(action="enable", name={}) 请求恢复一次，等待授权或结果'
+                    elif row.get("onDemand") and row.get("state") not in ("failed", "auth_expired"):
+                        route = 'mcp_manage(action="enable", name={}) 后重新搜索，用完 disable'
                 metadata = tuple(
                     f"{tool} {desc[:120]}"
                     for tool, desc in row.get("search_terms", ())
@@ -442,11 +443,13 @@ def _offline_hint(services: dict, terms: list, denied: frozenset) -> str:
                 for tool, desc in row.get("search_terms", ())
             ):
                 continue
-        if row.get("can_recover"):
+        if row.get("busy") or row.get("state") == "connecting":
+            offline.append(name)
+        elif row.get("can_recover"):
             recovery.append(name)
         elif row.get("state") in ("failed", "auth_expired"):
             failed.append(name)
-        elif row.get("onDemand") and not row.get("busy"):
+        elif row.get("onDemand"):
             lazy.append(name)
         else:
             offline.append(name)
@@ -515,7 +518,79 @@ def _mcp_server_of(name: str) -> str:
     return name.split("__", 2)[1] if name.startswith("mcp__") else "mcp"
 
 
-def _list_impl(services: dict, denied: frozenset = frozenset(), group="", page=1, in_team=False, allow=None) -> str:
+def _entry_hints(entries, denied):
+    """只从本次已过滤的目录生成入口提示。不要读取技能正文、配置或发起连接。"""
+    names = {entry.name for entry in entries}
+    hints = []
+    if "drifox_ui" in names:
+        hints.append("当前页面、控件和位置用 drifox_ui")
+    if "drifox_settings" in names:
+        hint = "软件设置和插件配置用 drifox_settings 查询，供应商和模型选择看 scope=models"
+        if "manage_settings" in names and "manage_capabilities" not in denied:
+            hint += "，用 manage_settings 按当前值修改"
+        hints.append(hint)
+    if "plugin_workspace" in names:
+        hints.append("插件与 UI 用 plugin_workspace，原窗口换肤用 surface，卡片用 native，独立前端用 frontend")
+    if "plugin_inspect" in names:
+        hints.append("插件运行状态和依赖用 plugin_inspect")
+    if "manage_skill" in names:
+        hints.append("查技能和自建指引用 manage_skill")
+    if "skill" in names:
+        hints.append("加载技能用 skill")
+    if "manage_capabilities" in names:
+        kinds = "常用技能、" if "skill" in names else ""
+        hints.append(f"{kinds}常驻工具和钩子用 manage_capabilities")
+    if "mcp_manage" in names and "mcp" not in denied:
+        hints.append("MCP 状态及临时连接用 mcp_manage")
+    if not hints:
+        return ""
+    return "\n当前会话入口（按需查询参数，执行仍按权限检查）\n" + "\n".join(f"- {hint}" for hint in hints)
+
+
+def _namespaces(entries, schemas, namespace, page, queries):
+    """以注册来源分组。只读可见摘要，保持调用全名、授权和加载时机不变。"""
+    buckets = {}
+    terms = [term.casefold() for term in queries]
+
+    def collect(source, group, name, label, desc):
+        if namespace != "*" and source != namespace:
+            return
+        text = f"{source} {group} {name} {label} {desc}".casefold()
+        if terms and not any(term in text for term in terms):
+            return
+        buckets.setdefault(source, []).append((name, group, label, desc))
+
+    for entry in entries:
+        source = getattr(entry, "source", "") or ""
+        collect(source if source.startswith("plugin:") else "builtin", entry.group or "未分组",
+                entry.name, entry.cn_name, entry.description)
+    for schema in schemas:
+        name = _fname(schema)
+        collect("mcp:" + _mcp_server_of(name), "MCP", name, "", schema["function"].get("description", ""))
+    start = (page - 1) * _LIST_GROUP_THRESHOLD
+    end = start + _LIST_GROUP_THRESHOLD
+    if namespace == "*":
+        lines = [f"共 {len(buckets)} 个工具来源。用 mode=list、namespace=来源标识 查看成员。"]
+        for source in sorted(buckets)[start:end]:
+            members = buckets[source]
+            labels = sorted({group for _, group, _, _ in members})
+            summary = "、".join(labels[:4])
+            examples = [label or name.split("__", 2)[-1] for name, _, label, _ in sorted(members)[:3]]
+            lines.append(f"- {source}（{len(members)} 个）{summary[:60]} · {'、'.join(examples)[:76]}")
+        total = len(buckets)
+    else:
+        members = sorted(buckets.get(namespace, []))
+        total = len(members)
+        lines = [f"共 {total} 个工具。用 tool_names 查完整定义，调用时保留工具全名。"]
+        for name, group, label, desc in members[start:end]:
+            lines.append(f"- {name}（{group} · {label or name}）：{_brief_desc(desc)}")
+    if end < total:
+        lines.append(f"下一页 page={page + 1}")
+    return "\n".join(lines)
+
+
+def _list_impl(services: dict, denied: frozenset = frozenset(), group="", page=1, in_team=False, allow=None,
+               *, namespace="", queries=()) -> str:
     """mode=list：列出全部可用工具名录（分组 + 名称 + 一句话描述，不含参数）。"""
     api = _tool_api("read")
     rows = _discovery_reader(api)() if api else ()
@@ -528,10 +603,15 @@ def _list_impl(services: dict, denied: frozenset = frozenset(), group="", page=1
     if group:
         entries = [r for r in entries if (r.group or "未分组") == group]
         mcp_schemas = [s for s in mcp_schemas if f"MCP·{_mcp_server_of(_fname(s))}" == group]
+    if namespace:
+        return _namespaces(entries, mcp_schemas, namespace, page, queries)
     total = len(entries) + len(mcp_schemas)
     start = (page - 1) * _LIST_GROUP_THRESHOLD
     end = start + _LIST_GROUP_THRESHOLD
     header = f"共 {total} 个可用工具（名录；完整定义用 tool_search 的 tool_names 获取）："
+
+    if not group and page == 1:
+        header += _entry_hints(entries, denied)
 
     # 超量降级：只列分组名 + 计数，成员靠按分组名搜索找回
     if total > _LIST_GROUP_THRESHOLD and not group:
@@ -541,7 +621,7 @@ def _list_impl(services: dict, denied: frozenset = frozenset(), group="", page=1
         for s in mcp_schemas:
             key = f"MCP·{_mcp_server_of(_fname(s))}"
             counts[key] = counts.get(key, 0) + 1
-        lines = [header, "分组概览。用 mode=list、group=分组名 查看成员。"]
+        lines = [header, "分组概览。用 mode=list、group=分组名 查看成员。按插件或 MCP 来源浏览用 namespace=*。"]
         lines += [f"- {g}（{n} 个）" for g, n in sorted(counts.items())[start:end]]
         if end < len(counts):
             lines.append(f"下一页 page={page + 1}")
@@ -654,15 +734,24 @@ def _search_impl(tool_ctx=None, **kw):
         return ToolResult(False, error="工具查询不支持 checks 或 experience_id，请只传查询条件。")
     tool_names = _as_str_list(kw.get("tool_names"))
     path = kw.get("schema_path") or ""
-    if isinstance(path, str) and not path.strip():
+    # 单查时有的模型把工具名也填进路径，等价于请求该定义的根节点。
+    if isinstance(path, str) and (not path.strip() or tool_names == [path]):
         path = ""
     if discover and (tool_names or path):
         return ToolResult(False, error="discover 用 queries 描述任务，精确查询请使用 search。")
+    namespace = str(kw.get("namespace") or "").strip()
+    if namespace and mode != "list":
+        return ToolResult(False, error="namespace 仅用于 mode=list，可搭配 queries 筛选成员。")
     if mode == "list":
         group = str(kw.get("group") or "")
+        if group.casefold() in ("all", "*", "全部"):
+            group = ""
+        filters = _as_str_list(kw.get("queries")) if namespace else []
+        if len(filters) > 8 or any(len(term) > 512 for term in filters) or len(namespace) > 200:
+            return ToolResult(False, error="请缩短来源标识或关键词，最多 8 条。")
         services = (tool_ctx or {}).get("services") or {}
-        listing = _list_impl(services, denied, group, page, in_team, allow)
-        hint = "" if group or page > 1 else _offline_hint(services, [], denied)
+        listing = _list_impl(services, denied, group, page, in_team, allow, namespace=namespace, queries=filters)
+        hint = "" if namespace or group or page > 1 else _offline_hint(services, [], denied)
         return ToolResult(True, content=listing + ("\n\n" + hint if hint else ""))
     queries = _as_str_list(kw.get("queries"))
     if len(queries) > 8 or any(len(q) > 512 for q in queries):
@@ -869,7 +958,7 @@ _SCHEMA = {
         "name": _SELF_NAME,
         "description": (
             "缺定义时按用途查 queries 或批量查 tool_names。按需工具拿到参数后用 tool_execute。"
-            "DriFox 用法查 drifox-help。"
+            "问当前能做什么用 mode=list，具体任务用 discover。工具未预载先查再判断。DriFox 用法查 drifox-help。"
         ),
         "parameters": {
             "type": "object",
@@ -877,7 +966,7 @@ _SCHEMA = {
                 "mode": {
                     "type": "string",
                     "enum": ["search", "discover", "list"],
-                    "description": "默认 search，discover 按步骤检索，list 列目录",
+                    "description": "默认 search，discover 按任务找工具、技能、MCP 和子代理，list 看当前入口和分组",
                 },
                 "queries": {
                     "type": "array",
@@ -889,7 +978,8 @@ _SCHEMA = {
                     "items": {"type": "string"},
                     "description": "精确名、别名或 MCP 全名",
                 },
-                "group": {"type": "string", "description": "list 只看指定分组"},
+                "group": {"type": "string", "description": "list 按功能分组"},
+                "namespace": {"type": "string", "description": "list 按来源浏览，* 列组，plugin:插件名 或 mcp:服务名 列成员，可搭配 queries"},
                 "schema_path": {"type": "string", "description": "单查定义时按返回路径展开"},
                 "page": {"type": "integer", "minimum": 1, "description": "关键词、目录或参数页码"},
                 "top_k": {"type": "integer", "description": "每页候选数，默认 5，discover 至多 8"},

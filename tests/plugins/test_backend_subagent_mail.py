@@ -383,3 +383,78 @@ def test_only_successful_tool_call_receipt_can_retry_persistence():
     assert not b.persist_mail_receipt("s1", "nonexistent")
     assert b.persist_mail_receipt("s1", "read")
     b._persist_internal_delivery.assert_called_once_with(session)
+
+
+def _deliver_batch(backend, keys):
+    def entry(key):
+        text = f"问题 {key}"
+        return dict(text=text, event_id=key, hook_event="SubAgentMessage",
+                    subagent_mail=dict(kind="question", body=text, event_id=key))
+
+    return backend.deliver_internal_message(
+        **entry(keys[0]), expected_session_id="s1", reply_options={},
+        subagent_batch=[entry(key) for key in keys[1:]],
+    )
+
+
+def test_idle_burst_opens_one_reply_and_retries_only_unread_mail():
+    from copy import deepcopy
+    from unittest.mock import Mock
+
+    from plugins.session_backend.core.conversation.message_content import group_messages_for_display
+
+    b, session, queue = _mk_backend(False)
+    snapshots = []
+    b._persist_internal_delivery = lambda s: snapshots.append(deepcopy(s.messages)) or True
+    b.send_to_session = Mock(side_effect=[None, "r1", "r2"])
+    keys = [f"q{i}" for i in range(10)]
+    assert not _deliver_batch(b, keys)
+    assert all(m["_subagent_mail"]["pending"] for m in session.messages)
+    assert not b._service.publish.called
+    snapshots.clear()
+    assert _deliver_batch(b, keys)
+    assert len(snapshots) == 2
+    assert all(m["_subagent_mail"]["pending"] for m in snapshots[0])
+    assert not any(m["_subagent_mail"].get("pending") for m in snapshots[1])
+    assert b.send_to_session.call_count == 2 and b.send_to_session.call_args.kwargs["_delivery_id"] == keys[0]
+    assert b._service.publish.call_count == 10 and queue.empty()
+    batches = group_messages_for_display([*session.messages, {"role": "assistant", "content": "答复"}])
+    assert len(batches) == 1
+    assert [m["_quote_delivery_id"] for m in batches[0][:-1]] == keys
+    assert _deliver_batch(b, [*keys, "new"])
+    assert b.send_to_session.call_args.kwargs["_delivery_id"] == "new"
+    assert session.messages[-1]["_subagent_mail"]["starts_reply"]
+    assert len(session.messages) == 11
+
+
+def test_busy_burst_prewrites_once_and_leaves_stopped_mail_queued():
+    from unittest.mock import Mock
+
+    b, session, queue = _mk_backend(True)
+    b._persist_internal_delivery = Mock(return_value=True)
+    b.send_to_session = Mock(return_value="started")
+    keys = ["first", "stopped", "last"]
+    assert _deliver_batch(b, keys) and _deliver_batch(b, keys)
+    b._persist_internal_delivery.assert_called_once()
+    b.send_to_session.assert_not_called()
+    assert [m["_delivery_id"] for m in queue.queue] == keys
+    queue.queue[1]["_defer_until_send"] = True
+    b._internal_delivery_is_busy = lambda sid: False
+    assert _deliver_batch(b, keys)
+    assert queue.qsize() == queue.unfinished_tasks == 1
+    assert queue.queue[0]["_delivery_id"] == "stopped"
+    assert session.messages[0]["_subagent_mail"]["pending"]
+    assert [m["_delivery_id"] for m in session.messages[1:]] == ["first", "last"]
+    b.send_to_session.assert_called_once()
+
+
+def test_burst_invalid_or_failed_prewrite_never_starts_parent():
+    from unittest.mock import Mock
+
+    b, session, _ = _mk_backend(False)
+    b.send_to_session = Mock(return_value="unexpected")
+    assert not _deliver_batch(b, ["q", "q"])
+    b._persist_internal_delivery = lambda s: False
+    assert not _deliver_batch(b, ["q", "r"])
+    assert not session.messages
+    b.send_to_session.assert_not_called()

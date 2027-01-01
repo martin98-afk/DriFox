@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 from drifox_zero.live import LiveObject
+from drifox_zero.turns import Version
 
 
 @dataclass
@@ -141,7 +142,7 @@ class SessionRuntime:
         self.idle_since: Optional[float] = now
         # 引擎绑定（P2：ChatEngine / RuntimeSession 等）；P1 阶段可为 None
         self.runner: object | None = None
-        self.version = None
+        self.version: Version | None = None
 
     @property
     def pinned(self) -> bool:

@@ -154,6 +154,107 @@ def notification_sessions(ui_app, qtbot, monkeypatch):
             mw._display_current_session()
 
 
+def test_continuous_interactions_keep_the_active_card(notification_sessions, qtbot, monkeypatch, ui_capture):
+    """点击上一张卡时引擎立刻要求第二次确认，之后再询问，期间输入框不能盖住新卡。"""
+    mw, session, _, engines = notification_sessions
+    sid = session.session_id
+    monkeypatch.setattr(mw, "_notify_if_inactive", lambda *args, **kwargs: None)
+    mw._display_current_session()
+    qtbot.waitUntil(lambda: mw.backend.selected_session_id == sid)
+    mw._session_switched = False
+    assert mw.backend.send_message_to_engine("连续交互")
+    engine = engines[sid]
+    decisions = []
+
+    def advance(call_id, decision, *_args):
+        decisions.append((call_id, decision))
+        if len(decisions) == 1:
+            engine.emit("permission_approval_requested", "read", "read", {"path": "second.txt"})
+        else:
+            engine.emit("question_asked", "question", [{"question": "继续吗？", "options": ["是", "否"]}], {})
+        return True
+
+    monkeypatch.setattr(engine, "decide_tool_permission", advance, raising=False)
+    engine.emit("permission_approval_requested", "read", "read", {"path": "first.txt"})
+    for path in ("first.txt", "second.txt"):
+        qtbot.waitUntil(lambda: (mw._pending_permission_tool or {}).get("arguments") == {"path": path})
+        card = mw._permission_floating_widget
+        qtbot.waitUntil(lambda: card.isVisible() and card.height() > 0)
+        assert not mw._bottom_input_container.isVisible()
+        assert mw.backend.session_snapshot(sid)["pending"]["arguments"] == {"path": path}
+        if path == "second.txt":
+            ui_capture(mw, "next-approval")
+        card._deny_btn.click()
+    qtbot.waitUntil(lambda: mw._question_tool_call_id == "question")
+    qtbot.waitUntil(lambda: mw._question_floating_widget.isVisible() and mw._question_floating_widget.height() > 0)
+    ui_capture(mw, "next-question")
+    assert decisions == [("read", "deny"), ("read", "deny")]
+    assert not mw._bottom_input_container.isVisible()
+    assert mw.backend.session_snapshot(sid)["pending"]["call_id"] == "question"
+    from PyQt5.QtCore import Qt
+
+    question = mw._question_floating_widget
+    qtbot.mouseClick(question._option_widgets[0], Qt.MouseButton.LeftButton)
+    question._next_btn.click()
+    qtbot.waitUntil(lambda: mw._bottom_input_container.isVisible())
+    assert mw.backend.session_snapshot(sid)["pending"] is None
+    engine.emit("stream_finished", "完成")
+    qtbot.waitUntil(lambda: not mw.backend.session_snapshot(sid)["running"])
+
+
+@pytest.mark.parametrize("kind", ["permission", "question"])
+@pytest.mark.parametrize("outcome", ["finished", "error", "external"])
+def test_card_close_tracks_engine_state(notification_sessions, qtbot, monkeypatch, kind, outcome):
+    """同步结束不应恢复生成中，其他客户端回答后也不能留在等待状态。"""
+    from PyQt5.QtCore import Qt
+
+    mw, session, _, engines = notification_sessions
+    sid = session.session_id
+    monkeypatch.setattr(mw, "_notify_if_inactive", lambda *args, **kwargs: None)
+    mw._display_current_session()
+    qtbot.waitUntil(lambda: mw.backend.selected_session_id == sid)
+    mw._session_switched = False
+    assert mw.backend.send_message_to_engine("最后一次交互")
+    engine = engines[sid]
+
+    def finish(*args):
+        if outcome == "finished":
+            messages = [{"role": "user", "content": "最后一次交互"}, {"role": "assistant", "content": "完成"}]
+            engine.emit("messages_updated", messages)
+            engine.emit("stream_finished", "完成")
+        elif outcome == "error":
+            engine.emit("error", "测试失败")
+        return True
+
+    if kind == "permission":
+        monkeypatch.setattr(engine, "decide_tool_permission", finish, raising=False)
+        engine.emit("permission_approval_requested", "read", "read", {"path": "last.txt"})
+        qtbot.waitUntil(lambda: mw._pending_permission_id == "read")
+        if outcome == "external":
+            assert mw.backend.decide_tool_permission("read", "deny", session_id=sid)
+        else:
+            mw._permission_floating_widget._deny_btn.click()
+    else:
+        monkeypatch.setattr(engine, "provide_question_answer", finish)
+        engine.emit("question_asked", "ask", [{"question": "完成吗？", "options": ["是", "否"]}], {})
+        qtbot.waitUntil(lambda: mw._question_tool_call_id == "ask")
+        question = mw._question_floating_widget
+        qtbot.waitUntil(lambda: question.isVisible() and question.height() > 0)
+        if outcome == "external":
+            assert mw.backend.provide_question_answer("是", session_id=sid, call_id="ask")
+        else:
+            qtbot.mouseClick(question._option_widgets[0], Qt.MouseButton.LeftButton)
+            question._next_btn.click()
+    qtbot.waitUntil(lambda: mw._bottom_input_container.isVisible())
+    qtbot.wait(120)
+    snapshot = mw.backend.session_snapshot(sid)
+    assert snapshot["pending"] is None
+    assert snapshot["running"] is (outcome == "external")
+    assert mw._ai_state == {"finished": "idle", "error": "error", "external": "streaming"}[outcome]
+    if outcome == "external":
+        engine.emit("stream_finished", "完成")
+
+
 def test_notification_counts(notification_sessions, qtbot, monkeypatch):
     from plugins.session_events import events as ev
     from plugins.session_backend.core.conversation.service import ConversationService

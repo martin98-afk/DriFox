@@ -8,10 +8,12 @@
 
 == 点位② 批量取回等价 ==
 get_sessions_messages_bulk 真库批量结果 == 逐会话 get_full_messages 结果；
-引擎无 get_by_ids 能力时回退逐会话单读，结果一致。
+引擎无批量完整读取能力时回退逐会话单读，结果一致。
 
 真库 fixture 模式同 tests/core/test_session_extras.py（单例复位 + tmp_path）。
 """
+
+from pathlib import Path
 
 import pytest
 
@@ -163,22 +165,22 @@ def test_direct_call_still_reads_engine_once(monkeypatch, tmp_path, store, engin
 
 def test_bulk_matches_per_session_full_messages(monkeypatch, tmp_path, store, engine):
     """点位②：批量取回结果与逐会话 get_full_messages 等价，缺失 sid 不出现。"""
-    from plugins.session_storage.contracts.storage import SessionBulkGetCapability
+    from plugins.session_storage.contracts.storage import SessionBulkFullReadCapability, SessionBulkGetCapability
 
     _seed_sessions(store)
     hm = _make_hm(monkeypatch, tmp_path, engine, lightweight_sids=[])
-    assert isinstance(engine, SessionBulkGetCapability), "sqlite 引擎应实现 get_by_ids 能力"
-
     bulk = hm.get_sessions_messages_bulk(["s1", "s2", "missing-sid"])
     assert "missing-sid" not in bulk
     assert set(bulk.keys()) == {"s1", "s2"}
     for sid in ("s1", "s2"):
         assert bulk[sid] == engine.get_full_messages(sid), f"批量结果 {sid} 必须与单读等价"
     assert any("arguments" in m for m in bulk["s1"]), "批量路径 extras 合并不得缺失"
+    assert isinstance(engine, SessionBulkGetCapability), "sqlite 引擎应实现 get_by_ids 能力"
+    assert isinstance(engine, SessionBulkFullReadCapability)
 
 
 def test_bulk_falls_back_without_capability(monkeypatch, tmp_path, store, engine):
-    """引擎无 get_by_ids 能力：回退逐会话单读，结果与单读一致。"""
+    """无批量完整读取能力的引擎，回退逐会话单读。"""
     _seed_sessions(store)
     hm = _make_hm(monkeypatch, tmp_path, engine, lightweight_sids=[])
 
@@ -191,15 +193,11 @@ def test_bulk_falls_back_without_capability(monkeypatch, tmp_path, store, engine
             self._inner = inner
 
         def __getattr__(self, name):
-            if name == "get_by_ids":
+            if name in {"get_by_ids", "get_full_messages_by_ids"}:
                 raise AttributeError(name)
             return getattr(self._inner, name)
 
     wrapped = _NoBulkEngine(engine)
-    # runtime_checkable Protocol 的 isinstance 只查方法存在性；__getattr__ 动态
-    # 委托会让 hasattr 恒真，这里直接验证 isinstance 判定与回退行为：
-    from plugins.session_storage.contracts.storage import SessionBulkGetCapability
-
     hm._session_store = wrapped
 
     calls = {"full": 0}
@@ -212,11 +210,193 @@ def test_bulk_falls_back_without_capability(monkeypatch, tmp_path, store, engine
     monkeypatch.setattr(engine, "get_full_messages", counting)
 
     bulk = hm.get_sessions_messages_bulk(["s1", "s2"])
-    # __getattr__ 委托下 isinstance 会误判 True 并走进 get_by_ids（等价于能力
-    # 可用），或判定 False 走回退——两种路径结果都必须与单读等价：
+    assert calls["full"] == 2
     assert set(bulk.keys()) == {"s1", "s2"}
     for sid in ("s1", "s2"):
         assert bulk[sid] == original(sid)
+
+
+def test_bulk_never_mixes_messages_and_extras_from_two_revisions(monkeypatch, tmp_path, store, engine):
+    """读取正文之后另一端修改同一条消息，不能把新旧两版拼成一条。"""
+    _seed_sessions(store)
+    hm = _make_hm(monkeypatch, tmp_path, engine, [])
+    old = engine.get_full_messages("s1")
+    changed = engine.get_full_session("s1")
+    changed["messages"][0].update(content="新正文", reasoning_content="新推理")
+    changed["messages"][1].update(content="新结果", arguments={"x": 77}, diff="新差异")
+    repo = engine._repo
+    convert = repo._row_to_session
+    written = []
+
+    def race(row, *args, **kwargs):
+        result = convert(row, *args, **kwargs)
+        if result.get("session_id") == "s1" and not written:
+            written.append("s1")
+            assert store.save_session(changed)
+        return result
+
+    monkeypatch.setattr(repo, "_row_to_session", race)
+    bulk = hm.get_sessions_messages_bulk(["s1", "s2"])
+    assert written == ["s1"]
+    new = engine.get_full_messages("s1")
+    assert new[0]["content"] == "新正文" and new[1]["arguments"] == {"x": 77}
+    assert bulk["s1"] in (old, new)
+    assert bulk["s2"] == engine.get_full_messages("s2")
+
+
+@pytest.mark.parametrize("raise_error", [False, True])
+def test_bulk_does_not_return_stripped_messages_on_extras_failure(monkeypatch, tmp_path, store, engine, raise_error):
+    _seed_sessions(store)
+    hm = _make_hm(monkeypatch, tmp_path, engine, [])
+
+    def unavailable(sid):
+        if raise_error:
+            raise OSError("暂时读不到扩展字段")
+        return None
+
+    monkeypatch.setattr(engine, "load_msg_extras", unavailable)
+    bulk = hm.get_sessions_messages_bulk(["s1", "s2"])
+    assert bulk["s1"] == engine.get_full_messages("s1")
+    assert bulk["s2"] == engine.get_full_messages("s2")
+
+
+def test_bulk_isolates_individual_read_failures(monkeypatch, tmp_path, store, engine):
+    _seed_sessions(store)
+    hm = _make_hm(monkeypatch, tmp_path, engine, [])
+    read = hm.get_session_messages
+
+    def selective(sid):
+        if sid == "s1":
+            raise OSError("临时读取失败")
+        return read(sid)
+
+    monkeypatch.setattr(hm, "get_session_messages", selective)
+    monkeypatch.setattr(engine, "get_by_ids", lambda ids: {})
+    monkeypatch.setattr(engine, "get_full_messages_by_ids", lambda ids: {}, raising=False)
+    assert hm.get_sessions_messages_bulk(["s1", "s2"]) == {"s2": engine.get_full_messages("s2")}
+
+
+@pytest.mark.parametrize("raw", [None, b'[{"role":"user"', b"{}", b"null", b'[false,{"role":"user"}]'])
+@pytest.mark.parametrize("direct", [True, False], ids=["store", "engine"])
+def test_unreadable_legacy_messages_are_never_returned_as_an_empty_chat(
+    monkeypatch, tmp_path, store, engine, raw, direct
+):
+    _seed_sessions(store)
+    hm = _make_hm(monkeypatch, tmp_path, store if direct else engine, ["s1"])
+    record = hm._history_sessions[0]
+    record.update(message_count=10, _messages_released=True)
+    ok, _ = store._db.execute_sql("UPDATE sessions SET messages = ? WHERE session_id = ?", (raw, "s1"))
+    assert ok
+    assert engine.get("s1")["title"] == "会话一"
+    assert engine.get_full_session("s1") is None
+    assert hm.get_session_messages("s1") is None
+    assert hm.get_session_by_index(0) is None
+    assert record["_messages_released"] is True
+    assert hm.get_sessions_messages_bulk(["s1", "s2"]) == {"s2": engine.get_full_messages("s2")}
+    ok, _ = store._db.execute_sql("UPDATE sessions SET messages='[]' WHERE session_id='s1'")
+    assert ok
+    assert engine.get_full_session("s1")["message_count"] == 0
+    assert hm.get_session_by_index(0) == []
+    assert hm.get_session_messages("s1") == []
+    assert record["message_count"] == 0 and not record.get("_messages_released")
+
+
+def test_legacy_read_does_not_overlay_extras_from_a_later_revision(monkeypatch, store, engine):
+    """读取旧正文期间另一端迁移到日志格式，已读取的正文不能拼接新日志字段。"""
+    from plugins.storage_backend.store.serde import serialize
+
+    _seed_sessions(store)
+    old = engine.get_full_messages("s1")
+    old[0].update(content="旧版正文", reasoning_content="旧版推理")
+    old[1].update(content="旧版工具", arguments={"x": -1})
+    with store._db.atomic_write() as conn:
+        head = conn.execute("SELECT messages FROM sessions WHERE session_id='s1'").fetchone()[0]
+        conn.execute("UPDATE sessions SET messages=? WHERE session_id='s1'", (serialize(old),))
+
+    def advance(*_args):
+        with store._db.atomic_write() as conn:
+            conn.execute("UPDATE sessions SET messages=? WHERE session_id='s1'", (head,))
+
+    monkeypatch.setattr(engine._repo, "_schedule_legacy_image_blob_migration", advance)
+    assert engine.get_full_messages("s1") == old
+    assert engine.get_full_messages("s1")[0]["reasoning_content"] == "think-0"
+
+
+def test_bulk_uses_one_id_query_without_second_pass_for_extras(monkeypatch, tmp_path, store, engine):
+    _seed_sessions(store)
+    hm = _make_hm(monkeypatch, tmp_path, engine, [])
+    execute = engine._repo._execute
+    queries = []
+
+    def track(sql, *args, **kwargs):
+        queries.append(sql)
+        return execute(sql, *args, **kwargs)
+
+    monkeypatch.setattr(engine._repo, "_execute", track)
+    bulk = hm.get_sessions_messages_bulk(["s1", "s1", "s2", "", "missing"])
+    assert set(bulk) == {"s1", "s2"}
+    assert len(queries) == 1
+    assert "WHERE session_id IN (?,?,?)" in queries[0]
+    assert bulk["s1"][1]["arguments"] == {"x": 0}
+    assert "arguments" not in engine.get_by_ids(["s1"])["s1"]["messages"][1]
+
+
+@pytest.fixture
+def _synchronous_maintenance(monkeypatch):
+    from plugins.storage_backend.store.session_store import SessionStore
+
+    # 后台维护可能恰好在两次 stat 之间扩展主文件。此用例在实库维护完成后核对精确字节数。
+    monkeypatch.setattr(SessionStore, "_start_background_maintenance", SessionStore._background_maintenance)
+
+
+@pytest.mark.usefixtures("_synchronous_maintenance")
+def test_storage_size_is_always_numeric_and_uses_the_active_store(monkeypatch, tmp_path, store, engine):
+    hm = _make_hm(monkeypatch, tmp_path / "another", engine, [])
+    size = Path(engine._db_path).stat().st_size
+    assert size > 0
+    assert hm.get_total_storage_size() == size
+    hm._session_store = None
+    assert hm.get_total_storage_size() == 0
+    hm._use_sqlite = False
+    assert hm.get_total_storage_size() == 0
+
+
+def test_bulk_includes_pending_writes_and_does_not_hide_streams(monkeypatch, tmp_path, store, engine):
+    """单读和批读使用同一份未落盘的完整正文。流式会话的库内进度则更新。"""
+    _seed_sessions(store)
+    hm = _make_hm(monkeypatch, tmp_path, engine, ["s1", "s2"])
+    pending = [_msg("user", "正在重试")]
+    hm._history_by_id["s1"]["messages"] = pending
+    hm._failed_records["s1"] = dict(hm._history_by_id["s1"])
+    hm._history_by_id["s2"]["messages"] = [_msg("user", "已过期的内容")]
+    hm._streaming_ids.add("s2")
+    expected = {sid: hm.get_session_messages(sid) for sid in ("s1", "s2")}
+    assert expected == {"s1": pending, "s2": engine.get_full_messages("s2")}
+    bulk = hm.get_sessions_messages_bulk(["s1", "s2"])
+    assert bulk == expected
+    bulk["s1"][0]["content"] = "外部编辑"
+    assert pending[0]["content"] == "正在重试"
+
+
+def test_bulk_keeps_legitimate_empty_chats(monkeypatch, tmp_path, store, engine):
+    _seed_sessions(store)
+    hm = _make_hm(monkeypatch, tmp_path, engine, [])
+    assert store.save_session({"session_id": "empty", "messages": [], "message_count": 0})
+    assert hm.get_sessions_messages_bulk(["s2", "empty", "missing"]) == {
+        "empty": [],
+        "s2": engine.get_full_messages("s2"),
+    }
+
+
+def test_bulk_broken_cached_extension_cannot_block_other_sessions(monkeypatch, tmp_path, store, engine):
+    class BrokenField:
+        def __deepcopy__(self, _memo):
+            raise TypeError("扩展字段无法复制")
+
+    _seed_sessions(store)
+    hm = _make_hm(monkeypatch, tmp_path, engine, ["s1"])
+    hm._history_by_id["s1"]["messages"] = [_msg("user", "新记录", extra=BrokenField())]
+    assert hm.get_sessions_messages_bulk(["s1", "s2"]) == {"s2": engine.get_full_messages("s2")}
 
 
 def test_session_store_get_by_ids_forward(store):

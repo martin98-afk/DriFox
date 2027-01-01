@@ -39,13 +39,16 @@ def test_publish_chunks():
 
 
 def test_strip_lookup():
-    panel = SimpleNamespace()
+    # 首个后台任务入栏时，真实面板会自动选择第一行，活动条随即取消选中。
+    panel = SimpleNamespace(active_index=0)
+    panel.set_active_index = lambda index: setattr(panel, "active_index", index)
     strip = ActivityStrip(panel)
     ids = [str(i) for i in range(1000)]
     panel.add_tab = lambda **kw: int(kw["session_id"])
     strip._render = lambda *args: None
     for sid in ids:
         strip.apply(sid, SimpleNamespace(title=sid))
+    assert panel.active_index == -1
 
     def lookup():
         assert [strip.index_of(sid) for sid in ids] == list(range(len(ids)))

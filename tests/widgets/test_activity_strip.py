@@ -244,7 +244,7 @@ def test_set_active_session_selects_matching_tab():
     strip.set_active_session("s2")
     assert panel.active_index == 1
     strip.set_active_session("unknown")
-    assert panel.active_index == 1  # 不在条上：不动选中态
+    assert panel.active_index == -1  # 不在条上：清除旧高亮
 
 
 def test_sync_reconciles_full_state():

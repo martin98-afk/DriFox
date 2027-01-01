@@ -7,6 +7,8 @@ const DriBotControls = (() => {
   // dom.mjs
   var lineIcon = (paths) => ({ tag: "svg", props: { width: 20, height: 20, viewBox: "0 0 20 20", fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true }, children: paths.map((d) => ({ tag: "path", props: { d } })) });
   var menuIcons = {
+    TalkIcon: lineIcon(["M4.6 2.5c-1.6.1-2.7 2-2 4.3 1.4 4.7 5.9 9.2 10.6 10.6 2.3.7 4.2-.4 4.3-2l.1-1.5c.1-.6-.3-1-.8-1.3l-3.1-1.4c-.5-.2-1-.1-1.4.3l-1.3 1.3a14.7 14.7 0 0 1-3.8-3.8l1.3-1.3c.4-.4.5-.9.3-1.4L7.4 3.2c-.3-.5-.7-.9-1.3-.8z"]),
+    ActivityListIcon: lineIcon(["M9 5h9M9 15h9", "M6 5a2.25 2.25 0 1 1-4.5 0A2.25 2.25 0 0 1 6 5Z", "M6 15a2.25 2.25 0 1 1-4.5 0A2.25 2.25 0 0 1 6 15Z"]),
     QuoteIcon: lineIcon(["M4 10h4v6H2v-5c0-4 2-6 6-7v3c-2 .5-3.3 1.5-4 3Z", "M14 10h4v6h-6v-5c0-4 2-6 6-7v3c-2 .5-3.3 1.5-4 3Z"]),
     SkillIcon: lineIcon(["M11.5 2 4 11h5l-.5 7L16 9h-5z"]),
     TranscriptIcon: lineIcon(["M4 3h12v14H4Z", "M7 7h6M7 10h6M7 13h4"]),
@@ -964,7 +966,13 @@ const DriBotControls = (() => {
     const complete = line.toolEvents.every(e => done.has(e.status));
     const status = pending ? (last.status === "waiting" ? "待确认" : "进行中") : stopped ? "已停止" : failures ? failures + " 次失败" : complete ? "已完成" : "工具记录";
     tools2.dataset.outcome = pending ? "running" : failures ? "failed" : complete ? "completed" : "";
-    tools2.append(el("summary", (count > 1 ? count + " 次调用 · " : "") + title + " · " + (line.toolStop || status)));
+    const action = count === 1 ? title : line.toolEvents.every(e => e.name === last.name)
+      ? title + " " + count + " 次" : count + " 次工具调用";
+    // 调用次数和请求轮数可能不同。折叠时优先告知是否失败或停止，展开仍可逐项核对。
+    const limit = /^已完成 \d+ 轮工具请求$/.test(line.toolStop || "");
+    const heading = el("summary", action + " · " + (limit ? status : line.toolStop || status));
+    if (limit) heading.title = line.toolStop;
+    tools2.append(heading);
     const list = el("div", "", "pi-tool-list");
     for (const [index, event] of line.toolEvents.entries()) {
       const info = describeTool(event), entry = el("details", "", "pi-tool-step"), summary = el("summary"), body = el("div", "", "pi-tool-body");
@@ -1019,7 +1027,7 @@ const DriBotControls = (() => {
   var active = /* @__PURE__ */ new Set(["queued", "launching", "running", "waiting", "waiting_teammates"]);
   var isWorkingStatus = (status) => active.has(status);
   function workingJobs(state, selection) {
-    return state.jobs.filter((job) => isWorkingStatus(job.status) && (selection?.kind === "room" ? job.roomId === selection.id : selection?.kind === "bot" && job.botId === selection.id && !job.roomId));
+    return state.jobs.filter((job) => isWorkingStatus(job.status) && (!selection?.activityId || (job.activityId || job.id) === selection.activityId) && (selection?.kind === "room" ? job.roomId === selection.id : selection?.kind === "bot" && job.botId === selection.id && !job.roomId));
   }
   var tools = { read: "正在读取文件", read_file: "正在读取文件", write: "正在写入文件", write_file: "正在写入文件", edit: "正在修改文件", apply_patch: "正在修改文件", bash: "正在执行命令", shell: "正在执行命令", exec_command: "正在执行命令", web_search: "正在搜索资料", websearch: "正在搜索资料", webfetch: "正在读取网页", list: "正在列出文件", scan_repo: "正在扫描仓库", grep: "正在搜索内容", message_bot: "正在联系队友" };
   function workingLabel(job) {
@@ -1039,20 +1047,21 @@ const DriBotControls = (() => {
     let key = "";
     return { update(state, selection, { pending = false, liveProgress = () => "" } = {}) {
       const room = selection?.kind === "room" ? state.rooms.find((r) => r.id === selection.id) : null;
-      if (state.waiting?.includes(selection?.id)) {
+      if (state.waiting?.includes(selection?.id) && selection?.id !== state.primaryId) {
         node.remove();
         return;
       }
       const log = room?.log || state.bots.find(b => b.id === selection?.id)?.chat || [];
       const jobs = workingJobs(state, selection).flatMap(job => {
+        if (job.needsInput && job.activityId) return [];
         if (!job.persisted || !job.userId) return [job];
         const start = log.findLastIndex(row => row.id === job.userId);
         if (start < 0) return [job];
-        const live = log.slice(start + 1).filter(row => row.progress && row.botId && !row.assignments);
+        const live = log.slice(start + 1).filter(row => (!job.activityId || row.runId === job.id) && row.progress && row.botId && !row.assignments);
         return live.length ? live.map(row => {
           const tool = row.toolEvents?.at(-1);
-          return {...job, botId:row.botId, progress:row.text || "…", currentTool:tool?.name,
-            currentToolStatus:tool?.status, activityPhase:row.kind === "plan" ? "planning" :
+          return {...job, botId:row.botId, progress:row.text, currentTool:tool?.name,
+            currentToolStatus:tool?.status, activityPhase:row.kind === "plan" && !job.activityId ? "planning" :
               row.kind === "summary" ? "summarizing" : ""};
         }) : [job];
       });
@@ -2016,18 +2025,7 @@ const DriBotControls = (() => {
     ["pi-headphones", "绒紫"],
     ["pi-backpack", "双子"]
   ];
-  const BOT_SHAPE = Object.freeze({
-    label: "Bot",
-    size: 100,
-    path: "M46 20v-5a6 6 0 1 1 8 0v5h12q22 0 22 22v4h3q5 0 5 5v9q0 5-5 5h-3q-1 23-24 23H36Q13 88 12 65H9q-5 0-5-5v-9q0-5 5-5h3v-4q0-22 22-22z",
-    layers: [
-      '<path d="M34 32h32q12 0 12 12v14q0 12-12 12H34Q22 70 22 58V44q0-12 12-12Z" fill="#ecf3ff" fill-opacity="1"/>',
-      '<path d="M39 76h22v3H39zM42 78h3v7h-3zM55 78h3v7h-3z" fill="#ecf3ff" fill-opacity="1"/>',
-      '<path d="M85 34q3 5 3 14v17q-1 23-24 23H36q-13 0-19-10 8 5 21 5h25q20 0 20-20V45z" fill="#000" fill-opacity=".14"/>',
-      '<path d="M26 28q4-4 13-4h22q5 0 8 2H39q-10 0-13 9l-5 11v-7q0-7 5-11Z" fill="#fff" fill-opacity=".16"/>'
-    ].join(""),
-    eyes: [[38, 51, 9, 17, 0], [62, 51, 9, 17, 0]]
-  });
+  const BOT_SHAPE = Object.freeze(window.driAvatars.robot);
   /** @type {Record<string, {label: string, size: number, raster?: string}>} */
   const SHAPES = { "pi-bot": BOT_SHAPE };
   artwork.forEach(([id, name], index) => {
@@ -2161,16 +2159,24 @@ const DriBotControls = (() => {
       bitmap.close?.();
     }
   }
-  async function framedAvatarImage(avatar2) {
-    const bitmap = await createImageBitmap(await (await fetch(avatar2.image)).blob());
-    try {
-      const rect = frameRect(bitmap.width, bitmap.height, avatar2), canvas = document.createElement("canvas");
-      canvas.width = canvas.height = 160;
-      canvas.getContext("2d").drawImage(bitmap, rect.x, rect.y, rect.side, rect.side, 0, 0, 160, 160);
-      return canvas.toDataURL("image/webp", 0.85);
-    } finally {
-      bitmap.close?.();
-    }
+  // 内嵌 Servo 的文件选择由宿主处理，选中的原始路径不会传给网页。
+  let photoSerial = 0;
+  function chooseBotPhoto() {
+    const bridge = window.pluginBridge, ticket = String(++photoSerial);
+    return new Promise((resolve, reject) => {
+      const finish = result => {
+        if (result?.ticket !== ticket) return;
+        clearTimeout(timer);
+        bridge.off("avatarPhoto", finish);
+        if (result.error) reject(new Error(result.error));
+        else resolve(result.image ? result : null);
+      };
+      const timer = setTimeout(() => finish({ticket, error:"选择图片超时，请重试。"}), 125000);
+      bridge.on("avatarPhoto", finish);
+      bridge.invoke("drifox.avatarPhoto", {ticket}).then(started => {
+        if (!started) finish({ticket});
+      }, err => finish({ticket, error:err.message}));
+    });
   }
 
   // avatar-editor.mjs
@@ -2198,44 +2204,6 @@ const DriBotControls = (() => {
       if (png.length < 36e3) return png;
     }
     throw new Error("这张图片太大，换一张试试");
-  }
-  async function libraryImage(image) {
-    const bitmap = await createImageBitmap(await (await fetch(image)).blob());
-    try {
-      const render = (size, quality) => {
-        const canvas = document.createElement("canvas");
-        canvas.width = canvas.height = size;
-        canvas.getContext("2d").drawImage(bitmap, 0, 0, size, size);
-        return canvas.toDataURL("image/webp", quality);
-      };
-      let full = "";
-      for (const size of [160, 128, 96]) {
-        for (const quality of [0.75, 0.6, 0.48]) {
-          const value = render(size, quality);
-          if (value.startsWith("data:image/webp") && value.length <= 36e3) {
-            full = value;
-            break;
-          }
-        }
-        if (full) break;
-      }
-      if (!full) throw new Error("这张图片无法压缩到共享头像库的大小，请换一张图片。");
-      let thumbnail = "";
-      for (const size of [64, 48, 32]) {
-        for (const quality of [0.65, 0.5, 0.38]) {
-          const value = render(size, quality);
-          if (value.startsWith("data:image/webp") && value.length <= 3e3) {
-            thumbnail = value;
-            break;
-          }
-        }
-        if (thumbnail) break;
-      }
-      if (!thumbnail) throw new Error("无法生成头像预览，请换一张图片。");
-      return { image: full, thumbnail };
-    } finally {
-      bitmap.close?.();
-    }
   }
   function shapeRing(shape, size) {
     const def = shapeOf(shape), unit = def.size / size, id = "pi-ring-" + nextMarkSerial();
@@ -2317,6 +2285,7 @@ const DriBotControls = (() => {
     let tab = bot.avatar?.libraryId ? "library" : lookOf(bot).image ? "upload" : "bot", over = false, page = 0, libraryPage = 0, libraryData = null, libraryLoading = false, uploaded = null;
     let disposed = false, uploadEpoch = 0;
     const pageSize = 36;
+    page = Math.floor(Math.max(0, PICKER_SHAPES.indexOf(lookOf(bot).shape)) / pageSize);
     const shapeButtons = /* @__PURE__ */ new Map(), colorButtons = /* @__PURE__ */ new Map();
     function choose2(patch) {
       if (disposed) return;
@@ -2364,6 +2333,7 @@ const DriBotControls = (() => {
     reset.onclick = () => {
       choose2({ avatar: null, color: null });
       tab = "bot";
+      page = 0;
       draw();
     };
     top.append(tabs, reset);
@@ -2375,16 +2345,6 @@ const DriBotControls = (() => {
       if (artworkNote) artworkNote.hidden = !fixed;
     }
     box2.append(top, body);
-    const file = document.createElement("input");
-    file.type = "file";
-    file.accept = "image/png,image/jpeg,image/webp,image/gif";
-    file.hidden = true;
-    file.onchange = () => {
-      const chosen = file.files?.[0];
-      file.value = "";
-      if (chosen) upload(chosen);
-    };
-    box2.append(file);
     function fail2(error) {
       onError(error?.message || String(error));
     }
@@ -2393,9 +2353,11 @@ const DriBotControls = (() => {
       const epoch = ++uploadEpoch;
       box2.setAttribute("aria-busy", "true");
       try {
-        const image = await wholeAvatarImage(chosen);
+        const native = chosen === "choose" ? await chooseBotPhoto() : null;
+        if (chosen === "choose" && !native) return;
+        const image = native ? native.image : await wholeAvatarImage(chosen);
         if (disposed || epoch !== uploadEpoch) return;
-        uploaded = { image, name: String(chosen.name || "").replace(/\.[^.]+$/, "").slice(0, 80) };
+        uploaded = native || { image, name: String(chosen.name || "").replace(/\.[^.]+$/, "").slice(0, 80) };
         choose2({ avatar: { image, crop: "circle", zoom: 1, focusX: 0.5, focusY: 0.5 } });
         tab = "upload";
         draw();
@@ -2561,7 +2523,7 @@ const DriBotControls = (() => {
         const zone = el("button", "", "bt-dropzone pi-avatar-dropzone");
         zone.type = "button";
         zone.setAttribute("aria-label", hasPhoto ? "替换头像图片" : "上传头像图片");
-        zone.onclick = () => file.click();
+        zone.onclick = () => upload("choose");
         zone.toggleAttribute("data-over", over);
         zone.ondragover = (event) => {
           event.preventDefault();
@@ -2624,7 +2586,7 @@ const DriBotControls = (() => {
           save.onclick = async () => {
             save.disabled = true;
             try {
-              const data = await libraryImage(await framedAvatarImage(bot.avatar)), result = await onLibrary({ action: "add", name: name.value.trim(), ...data });
+              const result = await onLibrary({ action: "add", name: name.value.trim(), avatar:bot.avatar });
               uploaded = null;
               libraryData = null;
               tab = "library";
@@ -2737,7 +2699,7 @@ const DriBotControls = (() => {
     trigger.setAttribute("aria-expanded", "false");
     trigger.style.width = size + "px";
     trigger.style.height = size + "px";
-    trigger.append(mark(lookOf(bot), size, live));
+    trigger.append(mark(lookOf(bot), size, live, {id:bot.id || "draft", gaze:live, pokeable:live}));
     const pencil = el("span", "", "bt-avatar-pencil");
     pencil.setAttribute("aria-hidden", "true");
     pencil.append(icon("PencilIcon"));

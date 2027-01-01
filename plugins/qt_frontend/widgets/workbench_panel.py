@@ -44,7 +44,7 @@ from PyQt5.QtCore import (
     QVariantAnimation,
     pyqtSignal,
 )
-from PyQt5.QtGui import QCursor, QFontMetrics, QIcon
+from PyQt5.QtGui import QCursor, QFont, QFontMetrics, QIcon
 from PyQt5.QtWidgets import (
     QApplication,
     QFrame,
@@ -308,7 +308,7 @@ class _WorkbenchTabMenu(QMenu):
         width = min(max_width, self._MAX_WIDTH if searchable else max(width, self._MIN_WIDTH))
         rows.setFixedSize(width, min(available, full_height))
         self._panel.setFixedSize(width, rows.height() + (header if searchable else 0))
-        rows.setCurrentRow(current_index)
+        rows.setCurrentRow(max(0, current_index))
         self.setMaximumSize(bounds.size())
 
     def _sync_rows(self, tabs: list[tuple[str, str]], height: int) -> None:
@@ -497,13 +497,13 @@ class WorkbenchPanel(QWidget):
         # 在滚动容器内横向滚动，完整页签集合同时通过右侧「更多」菜单提供。
         self._tab_bar_host = QWidget(self)
         self._tab_bar_host.setObjectName("workbenchTabBarHost")
-        self._tab_bar_host.setStyleSheet("background: transparent;")
         tab_bar = QHBoxLayout(self._tab_bar_host)
         # 顶 5：28px 页签落在 38px 标题行内，与右上悬浮按钮（y=5..33）同排同中线
         tab_bar.setContentsMargins(10, 5, 8, 0)
         tab_bar.setSpacing(4)
 
         self._install_chat_tab()
+        self._install_chat_exit()
 
         self._tab_scroll = _TabScrollArea(self._tab_bar_host)
         self._tab_scroll.setObjectName("workbenchTabScroll")
@@ -547,6 +547,8 @@ class WorkbenchPanel(QWidget):
         )
         self._tab_drop_indicator.hide()
         self._tab_scroll.setWidget(self._tab_host)
+        self._tab_scroll.viewport().setAutoFillBackground(False)
+        self._tab_host.setAutoFillBackground(False)
         self._tab_scroll.setFixedHeight(CustomTabButton.MAC_HEIGHT)
         self._tab_scroll.horizontalScrollBar().valueChanged.connect(self._schedule_tab_hover_sync)
         tab_bar.addWidget(self._tab_scroll)
@@ -582,12 +584,7 @@ class WorkbenchPanel(QWidget):
         self._indicator_ctl = TabIndicatorController(
             self._tab_host,
             self,
-            lambda: (
-                self._tab_buttons[self._logical_index].geometry()
-                if 0 <= self._logical_index < len(self._tab_buttons)
-                and not (self._tab_drag and self._tab_drag.get("active"))
-                else None
-            ),
+            self._active_tab_geometry,
         )
         self._indicator_ctl.indicator.set_accent_tint(True)
         self._indicator_ctl.indicator.set_radius(8)
@@ -662,7 +659,7 @@ class WorkbenchPanel(QWidget):
         self.set_current_tab(idx)
 
     def is_panel_visible(self) -> bool:
-        return self.isVisible()
+        return self.isVisible() or (self._chat_active and self._tab_bar_host.isVisible())
 
     # ── 页签模型（开始页 / 插件页 / 卡片页共用同一 _tab_order）──
 
@@ -721,7 +718,7 @@ class WorkbenchPanel(QWidget):
                 else:
                     self._tab_openers[child] = opener
         if not self._tab_order:
-            self.open_start_tab(activate=user or not self._batching_tabs)
+            self.open_start_tab(activate=not self._chat_active and (user or not self._batching_tabs))
             if user:
                 self.tabs_exhausted.emit()
             return
@@ -742,7 +739,7 @@ class WorkbenchPanel(QWidget):
         self._rebuild_tab_bar()
         if self._batching_tabs and not user:
             return
-        self.set_current_tab(target, user=user and was_current)
+        self.set_current_tab(target, user=user and was_current and not self._chat_active)
         if user and not any(tid not in self._start_tabs for tid in self._tab_order):
             self.tabs_exhausted.emit()
 
@@ -1423,7 +1420,7 @@ class WorkbenchPanel(QWidget):
         self._tab_icons = spec_icons
         cur = self._logical_index
         for i, btn in enumerate(self._tab_buttons):
-            btn.set_active(i == cur)
+            btn.set_active(not self._chat_active and i == cur)
         # 增删 tab 后布局会平移旧 tab：光标静止时 Qt 不补发 enter/leave，需重算。
         self._schedule_tab_hover_sync()
         self._tab_scroll_timer.start(0)
@@ -1499,7 +1496,7 @@ class WorkbenchPanel(QWidget):
         tab 在**光标静止**时平移（FlowLayout 右对齐），而 Qt 既不为「被移到
         光标下」的 widget 补发 enterEvent、也不为「被移走」的 widget 补发
         leaveEvent → hover 高亮残留（与标题栏居中 tab 同源，修复方式同款）。"""
-        if not self._tab_buttons or not self.isVisible():
+        if not self._tab_buttons or not self._tab_bar_host.isVisible():
             return
         # 横向滚动后，裁剪区外的页签几何仍可能覆盖「更多」和窗口按钮。
         viewport = self._tab_scroll.viewport()
@@ -1526,9 +1523,7 @@ class WorkbenchPanel(QWidget):
         # LayoutRequest，controller 的事件链接不到；showEvent 会调度到这里，
         # 延迟一拍后按钮几何已收敛，能正确落位。与 controller 内建事件链
         # （覆盖后续动态布局）双保险，幂等。
-        idx = self._logical_index
-        if 0 <= idx < len(self._tab_buttons):
-            self._indicator_ctl.move_to(self._tab_buttons[idx].geometry(), animate=False)
+        self._indicator_ctl.snap_to_active()
 
     def leaveEvent(self, event) -> None:
         # 鼠标离开面板时兜底清空（动画/其它窗口抢焦点时子 widget 的
@@ -1564,6 +1559,8 @@ class WorkbenchPanel(QWidget):
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802
         """页签按钮事件：左键按下拖动超阈值开始跟手，松手后按落位动画收拢"""
+        if obj is self._tab_bar_host and event.type() == QEvent.Resize and self._chat_active:
+            self._sync_tab_scroll()
         if not isinstance(obj, CustomTabButton):
             return super().eventFilter(obj, event)
         etype = event.type()
@@ -1959,8 +1956,17 @@ class WorkbenchPanel(QWidget):
             for index, tab_id in enumerate(self._tab_ids)
         ]
         self._more_tabs_menu.set_tabs(
-            tabs, self.current_tab(), lambda tab_id: self.set_current_tab_by_id(tab_id, user=True)
+            tabs,
+            -1 if self._chat_active else self.current_tab(),
+            lambda tab_id: self.set_current_tab_by_id(tab_id, user=True),
         )
+
+    def _active_tab_geometry(self) -> Optional[QRect]:
+        if self._chat_active or (self._tab_drag and self._tab_drag.get("active")):
+            return None
+        if 0 <= self._logical_index < len(self._tab_buttons):
+            return self._tab_buttons[self._logical_index].geometry()
+        return None
 
     def _install_chat_tab(self) -> None:
         # 固定在滚动区外，不参与排序、关闭和页签记忆。
@@ -1970,17 +1976,71 @@ class WorkbenchPanel(QWidget):
             "return-to-chat", "", self._tab_bar_host,
             icon_provider=self._chat_icon, max_width=TAB_MAX_WIDTH,
         )
+        self._chat_tab.layout().setContentsMargins(8, 0, 7, 0)
         self._chat_tab.hide()
         self._tab_bar_host.layout().insertWidget(0, self._chat_tab)
 
+    def _install_chat_exit(self) -> None:
+        self._chat_active = False
+        self._tab_bar_host.installEventFilter(self)
+        button = self._chat_exit_button = QToolButton(self._tab_bar_host)
+        button.setObjectName("exitWorkbenchFullscreen")
+        button.setAutoRaise(True)
+        button.setFocusPolicy(Qt.TabFocus)
+        button.setFixedSize(24, CustomTabButton.MAC_HEIGHT)
+        button.setCursor(Qt.PointingHandCursor)
+        button.setIconSize(QSize(14, 14))
+        button.setToolTip("退出全屏，恢复左右分栏")
+        button.setAccessibleName("退出全屏，恢复左右分栏")
+        button.clicked.connect(self._exit_chat_fullscreen)
+        button.setVisible(not self._chat_tab.isHidden())
+        self._tab_bar_host.layout().insertWidget(1, button)
+
+    def _exit_chat_fullscreen(self) -> None:
+        self._host_window().set_workbench_fullscreen(False)
+
+    def mount_tab_bar(self, chat_frame: Optional[QWidget]) -> None:
+        """只移动页签行。对话、输入框和原生网页始终留在各自窗格。"""
+        self._chat_active = chat_frame is not None
+        parent = chat_frame if chat_frame is not None else self
+        # 对话外框自带顶部留白，页签换宿主时保持与窗口按钮齐平。
+        bar = self._tab_bar_host.layout()
+        margins = bar.contentsMargins()
+        margins.setTop(max(0, 5 - parent.contentsRect().top()))
+        bar.setContentsMargins(margins)
+        if self._tab_bar_host.parentWidget() is not parent:
+            parent.layout().insertWidget(0, self._tab_bar_host)
+            self._tab_bar_host.show()
+        self._chat_tab.set_active(self._chat_active)
+        if self._chat_active:
+            self._indicator_ctl.reset()
+        for i, button in enumerate(self._tab_buttons):
+            button.set_active(not self._chat_active and i == self._logical_index)
+        self._sync_tab_scroll()
+
     def refresh_live(self, *, undo) -> None:
-        if not hasattr(self, "_chat_tab"):
+        needs_wiring = not hasattr(self, "_chat_tab")
+        if needs_wiring:
             self._install_chat_tab()
             undo.callback(self._remove_chat_tab)
+        if not hasattr(self, "_chat_exit_button"):
+            self._install_chat_exit()
+            undo.callback(self._remove_chat_exit)
+            undo.callback(setattr, self._indicator_ctl, "_active_geometry", self._indicator_ctl._active_geometry)
+            self._indicator_ctl._active_geometry = self._active_tab_geometry
+            self._sync_tab_scroll()
+        if needs_wiring:
             host = self.window()
             if getattr(host, "workbench_panel", None) is self:
                 host._wire_workbench_chat_tab(undo)
         self.refresh_style()
+
+    def _remove_chat_exit(self) -> None:
+        self._tab_bar_host.removeEventFilter(self)
+        self._chat_exit_button.hide()
+        self._tab_bar_host.layout().removeWidget(self._chat_exit_button)
+        self._chat_exit_button.deleteLater()
+        del self._chat_exit_button, self._chat_active
 
     def _remove_chat_tab(self) -> None:
         tab = self._chat_tab
@@ -2017,24 +2077,85 @@ class WorkbenchPanel(QWidget):
                 tab._refresh_icon()
             tab.set_text(title)
             status = self._chat_presentation()[0]
-            tab.setToolTip(f"{title} · {status}\n点击退出全屏，返回对话")
-            tab.setAccessibleName(f"返回对话：{title}，{status}")
+            tab.setToolTip(f"{title} · {status}\n在全屏中查看对话")
+            tab.setAccessibleName(f"查看对话：{title}，{status}")
         if title_changed:
+            if title is None:
+                for button in self._tab_buttons:
+                    button.setMinimumWidth(0)
+                    button.setMaximumWidth(TAB_MAX_WIDTH)
             tab.setVisible(title is not None)
+            self._chat_exit_button.setVisible(title is not None)
             self._sync_tab_scroll()
 
-    def set_header_right_inset(self, px: int) -> None:
-        """tab 栏右侧留白：与右上窗口按钮同排时避开悬浮在其上方的按钮组。"""
+    def set_header_insets(self, left: int, right: int) -> None:
+        """页签与窗口按钮同排，撑满时也要避开左侧浮在内容区上的开关。"""
         bar = self._tab_bar_host.layout()
         if bar is None:
             return
-        px = max(0, int(px))
         margins = bar.contentsMargins()
-        if margins.right() == px:
+        if margins.left() == left and margins.right() == right:
             return
-        margins.setRight(px)
+        margins.setLeft(left)
+        margins.setRight(right)
         bar.setContentsMargins(margins)
         self._sync_tab_scroll()
+
+    def _fit_fullscreen_tabs(self, available: int, more_width: int) -> tuple[int, bool]:
+        """按净宽分配固定对话入口和滚动页签，返回视口宽度与溢出状态。"""
+        # 对话切换选中态时不挪动右箭头。
+        tab = self._chat_tab
+        label = tab._label
+        font = label.font()
+        font.setWeight(QFont.Bold)
+        padding = tab.sizeHint().width() - label.sizeHint().width()
+        natural = padding + QFontMetrics(font).horizontalAdvance(self._chat_title or "") + 2
+        chat_width = min(natural, TAB_MAX_WIDTH)
+        count = len(self._tab_buttons)
+        if not count:
+            tab.setFixedWidth(min(chat_width, max(padding, available)))
+            return 0, False
+
+        # 一页至少留出短文件名和关闭钮。短标题只按实际宽度算，单页无需「更多」。
+        gap = self._tab_bar_layout.spacing()
+        readable = 112
+        widths = [b.sizeHint().width() for b in self._tab_buttons]
+        needed = gap * (count - 1) + sum(min(w, readable) for w in widths)
+        chat_min = min(chat_width, padding + 32)
+        overflow = count > 1 and needed + chat_min > available
+        budget = available - (more_width if overflow else 0)
+        # 对话标题可略缩以多放一个完整标签，宽屏时仍为它保留合理的阅读宽度。
+        reserve = min(chat_width, max(chat_min, budget // 5))
+        slots = max(1, (budget - reserve + gap) // (readable + gap))
+        target = slots * (readable + gap) - gap if overflow else needed
+        share = budget // 2 if count == 1 else budget * 2 // 5
+        chat_width = min(chat_width, share, budget - target)
+        if chat_width < chat_min:
+            chat_width = padding  # 极窄时只显示对话状态图标
+        tab.setFixedWidth(chat_width)
+        viewport = max(0, budget - chat_width)
+
+        if overflow:
+            # 整页签滚入视口，避免左右两端各露半个字。余下的几个像素交给行尾。
+            minimum = maximum = (viewport + gap) // slots - gap
+            viewport = slots * (maximum + gap) - gap
+        else:
+            minimum = 0
+            # 短标题用不完的宽度让给长文件名，直到标题都放下或达到上限。
+            remaining = viewport - gap * (count - 1)
+            maximum = 224
+            for i, width in enumerate(sorted(widths)):
+                share = remaining // (count - i)
+                if width >= share:
+                    maximum = min(maximum, share)
+                    break
+                remaining -= width
+        for button in self._tab_buttons:
+            if button.minimumWidth() != minimum:
+                button.setMinimumWidth(minimum)
+            if button.maximumWidth() != maximum:
+                button.setMaximumWidth(maximum)
+        return viewport, overflow
 
     def _sync_tab_scroll(self) -> None:
         """同步页签内容宽度、溢出按钮和当前页签可见性。
@@ -2049,40 +2170,46 @@ class WorkbenchPanel(QWidget):
             # 拖拽/落位动画期间布局由拖拽逻辑接管，不能重算页签区宽度
             return
         self._tab_scroll.stop_glide()
-        self._tab_bar_layout.activate()
-        hint = self._tab_bar_layout.sizeHint()
-        self._tab_host.resize(max(0, hint.width()), self._tab_host.height())
         has_tabs = bool(self._tab_ids)
-        self._tab_bar_host.setVisible(has_tabs or not self._chat_tab.isHidden())
+        fullscreen = not self._chat_tab.isHidden()
+        self._tab_bar_host.setVisible(has_tabs or fullscreen)
 
         bar = self._tab_bar_host.layout()
         margins = bar.contentsMargins()
         spacing = bar.spacing()
-        avail = max(0, self._tab_bar_host.width() - margins.left() - margins.right())
-        if not self._chat_tab.isHidden():
-            # 窄窗也给内容页签和右侧操作留空间，长标题由 CustomTabButton 省略。
-            width = min(self._chat_tab.sizeHint().width(), TAB_MAX_WIDTH, max(40, avail // 2))
-            self._chat_tab.setFixedWidth(width)
-            avail -= width + spacing
-        plus_visible = not self._new_tab_button.isHidden()
-        after_w = self._new_tab_button.width() if plus_visible else 0
-        content_w = self._tab_host.width()
-        # 页签滚动区之后的固定占用：按钮宽 + 布局间距（含 stretch 前那格）
-        reserve = after_w + spacing * (1 + (1 if plus_visible else 0))
-        overflow = has_tabs and content_w > max(0, avail - reserve)
+        avail = self._tab_bar_host.width() - margins.left() - margins.right() - spacing
+        if not self._new_tab_button.isHidden():
+            avail -= self._new_tab_button.width() + spacing
+        more_width = self._more_tabs_button.width() + spacing
+        if fullscreen:
+            avail -= self._chat_exit_button.width() + 2 * spacing
+            avail, overflow = self._fit_fullscreen_tabs(avail, more_width)
+
+        self._tab_bar_layout.activate()
+        content_w = max(0, self._tab_bar_layout.sizeHint().width())
+        self._tab_host.resize(content_w, self._tab_host.height())
+        if not fullscreen:
+            overflow = has_tabs and content_w > max(0, avail)
+            if overflow:
+                avail -= more_width
         self._more_tabs_button.setVisible(overflow)
         self._more_tabs_button.setToolTip(f"显示全部页签（{len(self._tab_ids)}）")
-        if overflow:
-            reserve += self._more_tabs_button.width() + spacing
-        scroll_w = max(0, min(content_w, avail - reserve))
+        scroll_w = max(0, min(content_w, avail))
         self._tab_scroll.setFixedWidth(scroll_w)
         bar.activate()
         if not overflow:
             self._tab_scroll.horizontalScrollBar().setValue(0)
         index = self.current_tab()
         if 0 <= index < len(self._tab_buttons):
-            self._tab_scroll.ensureWidgetVisible(self._tab_buttons[index], 12, 0)
-            self._indicator_ctl.move_to(self._tab_buttons[index].geometry(), animate=False)
+            button = self._tab_buttons[index]
+            if not self._chat_active:
+                self._tab_scroll.ensureWidgetVisible(button, 0 if fullscreen else 12, 0)
+                self._indicator_ctl.move_to(button.geometry(), animate=False)
+            if fullscreen and overflow:
+                # 对话页缩放时也要对齐，但不把用户滚开的列表拉回当前页。
+                scroll = self._tab_scroll.horizontalScrollBar()
+                step = button.width() + self._tab_bar_layout.spacing()
+                scroll.setValue(round(scroll.value() / step) * step)
 
     def _on_tab_clicked(self, tab_id: str) -> None:
         """页签点击：按 tab_id 定位 stack 索引（与 _tab_ids 顺序一致）"""
@@ -2401,7 +2528,7 @@ class WorkbenchPanel(QWidget):
         changed = index != prev_idx
         # 用户点击时做短距离方向过渡，程序化切窗恢复直接落位。
         direction = 0
-        if user and changed:
+        if user and changed and not self._chat_active:
             direction = 1 if index > prev_idx else -1
         switched = False
         if direction != 0:
@@ -2412,11 +2539,13 @@ class WorkbenchPanel(QWidget):
             self._stack.setCurrentIndex(index)
         # 逻辑选中先于高亮/胶囊写入：两者都读它，且滑动段1 stack 仍是旧页
         self._logical_index = index
+        if user and self._chat_active:
+            self._host_window()._set_fullscreen_chat(False)
         for i, btn in enumerate(self._tab_buttons):
-            btn.set_active(i == index)
+            btn.set_active(not self._chat_active and i == index)
         # 滑动指示器：用户点击切换时滑过去；程序性切换（切窗恢复 saved）瞬移落位
-        if 0 <= index < len(self._tab_buttons) and not (self._tab_drag and self._tab_drag.get("active")):
-            target = self._tab_buttons[index].geometry()
+        target = self._active_tab_geometry()
+        if target is not None:
             # 跨屏定位时滚动区会瞬移，胶囊也要同时到位，不能从屏外追赶目标。
             controller = self._indicator_ctl
             distance = abs(target.center().x() - controller.indicator.geometry().center().x())
@@ -2469,11 +2598,12 @@ class WorkbenchPanel(QWidget):
     def refresh_style(self) -> None:
         Colors.refresh()
         # 嵌入式：背景透明（由外层 #workbenchFrame 圆角矩形容器提供背景）
-        self.setStyleSheet(
-            "QWidget#workbenchPanel { background: transparent; border: none; }"
+        self.setStyleSheet("QWidget#workbenchPanel { background: transparent; border: none; }")
+        self._tab_bar_host.setStyleSheet(
             " QWidget#workbenchTabBarHost, QScrollArea#workbenchTabScroll { background: transparent; border: none; }"
-            f" QToolButton#moreTabsButton, QToolButton#newWorkbenchTabButton {{ color: {Colors.TEXT_SECONDARY}; background: transparent; border: 1px solid transparent;"
+            f" QToolButton#exitWorkbenchFullscreen, QToolButton#moreTabsButton, QToolButton#newWorkbenchTabButton {{ color: {Colors.TEXT_SECONDARY}; background: transparent; border: 1px solid transparent;"
             f" border-radius: 6px; padding: 0; }}"
+            " QToolButton#exitWorkbenchFullscreen:hover, QToolButton#exitWorkbenchFullscreen:pressed,"
             f" QToolButton#moreTabsButton:hover, QToolButton#moreTabsButton:pressed,"
             f" QToolButton#newWorkbenchTabButton:hover, QToolButton#newWorkbenchTabButton:pressed {{ color: {Colors.TEXT_PRIMARY}; background: {Colors.HOVER_BG}; }}"
             " QToolButton#moreTabsButton::menu-indicator { image: none; width: 0; }"
@@ -2494,6 +2624,7 @@ class WorkbenchPanel(QWidget):
             " QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
         )
         self._chat_tab.refresh_style()
+        self._chat_exit_button.setIcon(AppIcon.CHEVRON_RIGHT_MED.icon(color=qcolor_from_token(Colors.TEXT_SECONDARY)))
         self._more_tabs_button.setIcon(AppIcon.MORE.icon(color=qcolor_from_token(Colors.TEXT_SECONDARY)))
         self._more_tabs_button.setIconSize(QSize(14, 14))
         self._new_tab_button.setIcon(AppIcon.ADD.icon(color=qcolor_from_token(Colors.TEXT_SECONDARY)))

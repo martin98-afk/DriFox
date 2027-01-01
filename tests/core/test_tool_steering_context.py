@@ -32,8 +32,8 @@ def test_followup_worker_preserves_all_serialized_history(lab, run, outcome):
     first, second = result.last_request, follow.last_request
     assert [m["role"] for m in first] == ["user", "assistant", "tool", "assistant", "tool"]
     assert [m["role"] for m in second[len(first):]] == ["assistant", "user"]
-    assert result.cached == wire(first)[1] == follow.cached[:len(result.cached)]
-    assert follow.cached == wire(second)[1]
+    assert result.serialized == wire(first)[1] == follow.serialized[: len(result.serialized)]
+    assert follow.serialized == wire(second)[1]
     assert second[-1]["content"] == "继续" and first[-1]["success"] == (outcome == "ok")
     assert "_turn_steering" not in str(second) and "<internal_context" not in str(second)
     anthropic = import_module("plugins.system-transports.transports.anthropic_messages")

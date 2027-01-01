@@ -11,7 +11,9 @@ description: UI（界面组件）开发指南——文件位置、最小模板�
 
 独立对话前端、自建输入框和消息气泡、通过能力池替换聊天界面时，用 `plugin_workspace` 的 `{"action":"guide","ui":"frontend"}` 查询协议，再用 `ui="frontend"` 创建空白草稿。仅通过会话能力访问后端。
 
-整窗换肤、替换整个 UI、全窗接管或保留原输入框重做桌面时，通过 `plugin_workspace` 查询 `{"action":"guide","components":["ui"],"ui":"desktop"}`。同样用 `ui="desktop"` 创建独立用户插件草稿，声明布局服务并自己实现原生 Qt 视图。
+保留布局给原控件换肤、增加动效或描边，用 plugin_workspace 的 `{"action":"guide","ui":"surface"}`。创建和试运行均指定 ui=surface。
+
+重排原控件、替换整个 UI、全窗接管或保留原输入框重做桌面时，通过 `plugin_workspace` 查询 `{"action":"guide","components":["ui"],"ui":"desktop"}`。同样用 `ui="desktop"` 创建独立用户插件草稿，声明布局服务并自己实现原生 Qt 视图。
 
 ### WebView 混合插件
 

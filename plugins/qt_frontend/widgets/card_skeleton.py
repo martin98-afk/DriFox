@@ -57,6 +57,14 @@ from .card_render_core import (
 )
 
 
+_CODE_ICONS = {"save": "导入.svg", "copy": "复制.svg", "max": "最大化.svg", "think": "思考过程.svg", "down": "展开.svg"}
+
+
+def preheat_code_icons() -> None:
+    for filename in _CODE_ICONS.values():
+        _code_icon_mask_uri(filename)
+
+
 @lru_cache(maxsize=16)
 def _code_icon_mask_uri(icon_file: str) -> str:
     """把 qrc 图标转成 data URI，供骨架 CSS 的 mask-image 使用。
@@ -321,11 +329,9 @@ class CardSkeletonMixin:
         from .message_search import FIND_COLORS_CSS
         from ..utils.theme_refresh import welcome_icon_css
 
-        icon_files = {"save": "导入.svg", "copy": "复制.svg", "max": "最大化.svg", "think": "思考过程.svg", "down": "展开.svg"}
-
         def icon_variables(color):
             declarations = []
-            for key, filename in icon_files.items():
+            for key, filename in _CODE_ICONS.items():
                 uri = _code_icon_mask_uri(filename)
                 if uri:
                     svg = base64.b64decode(uri.partition(",")[2]).replace(b"#ffffff", color.encode())

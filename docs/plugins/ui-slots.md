@@ -15,7 +15,7 @@ def register_ui(registry):
 
 ### 入口与控制权限
 
-`register_ui(registry)` 的参数是当前插件的前端门面。它按白名单提供已挂载视图的操作，只有 `registry["ui.slots"]` 用于注册界面。前端新增内部方法不会自动成为插件接口。`service.qt_frontend:registry` 只提供视图控制，不能取得加载入口的注册能力。隔离视图只接收对应视图桥支持的插槽。
+`register_ui(registry)` 的参数是当前插件的前端门面。它按白名单提供已挂载视图的操作，`registry["ui.slots"]` 用于注册界面条目。给现有控件换肤可声明 `ui.surfaces`，用 `registry["ui.surfaces"]` 定位、绘制和撤销。参见[原窗口装饰指南](../../plugins/system-skills/skills/ui-plugin-creator/references/surfaces.md)。前端新增内部方法不会自动成为插件接口。`service.qt_frontend:registry` 只提供视图控制，不能取得加载入口的注册能力。隔离视图只接收对应视图桥支持的插槽。
 
 - `registry.chat_window_snapshot()` 返回窗口映射的浅拷贝。修改返回的字典不影响宿主索引。
 - `registry.view_command_names(owner)` 只返回名称。调用时用 `registry.invoke_view_command(name, args, owner=owner)` 核对归属，不转交处理函数。
@@ -113,10 +113,10 @@ def register_ui(registry):
 ```python
 def register_ui(registry):
     # 浮动卡片（container 可选 top、bottom、left、right、full 或当前对话的 completion）
-    # ★ left 语义（2026-10-12 起）：挂 #tabFrame 内部的 sidebarSplitter，
-    #   嵌在侧边栏圆角框内、TabPanel 右侧（视觉上从侧边栏长出）。卡片打开时
-    #   TabPanel 自动收起让位（46px）、frame 加宽、对话区让位；关闭时全部恢复。
-    #   拖主 splitter 增量只加卡片宽度；拖内部分隔条 TabPanel ↔ 卡片区互借宽度。
+    # left 卡片在会话列表右侧打开。列表先让位为图标栏，关卡片时恢复打开前的状态。
+    # 拖外侧分隔条改变整栏宽度，拖内侧分隔条在列表和插件之间分配宽度。
+    # 插件展开后至少保留 240 个逻辑像素。开合动画中的临时尺寸不写入宽度偏好。
+    # 在图标栏主动展开会话列表会收起当前停靠的左卡，独立弹窗保持打开。
     registry["ui.slots"](
         "register",
         slot="card:floating",

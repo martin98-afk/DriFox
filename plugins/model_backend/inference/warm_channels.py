@@ -121,6 +121,62 @@ def _start(fn, *args):
     return future
 
 
+# 仅保存尚未发送过任何请求的新客户端，不借用其它会话的连接或响应状态。
+_drafts = IdleChannels(limit=1, ttl=30)
+_draft_lock = threading.Lock()
+
+
+def _draft_key(config, settings):
+    import os
+
+    # 身份包含模型、地址、认证、代理、设置及证书环境。不同配置不能接管。
+    trust = {k: os.getenv(k) or "" for k in ("SSL_CERT_FILE", "SSL_CERT_DIR")}
+    return identity("", config, "openai_chat", {}, False, proxy_fingerprint(), {**settings, **trust})
+
+
+class _Draft:
+    def __init__(self, config):
+        from ..dependencies import http_client
+
+        self.metrics = {"draft_client": True}
+        self.future = _start(
+            lambda: http_client.build_openai_client(
+                api_key=str(config["API_KEY"]),
+                base_url=config["API_URL"],
+                timeout=httpx.Timeout(600.0, connect=60.0),
+                preparation=self.metrics,
+                draft=True,
+            )
+        )
+
+    def close(self):
+        def discard(done):
+            if not done.exception():
+                _close((done.result(),))
+
+        self.future.add_done_callback(discard)
+
+
+def prepare_chat(config, settings):
+    """连接提前准备，发送期间仍由唯一的会话请求线程接管。"""
+    url = httpx.URL(config.get("API_URL") or "")
+    if (
+        url.scheme != "https"
+        or not url.host
+        or url.host in ("localhost", "127.0.0.1", "::1")
+        or url.userinfo
+        or not str(config.get("API_KEY") or "").strip()
+    ):
+        return False
+    key = _draft_key(config, settings)
+    with _draft_lock:
+        with _drafts.lock:
+            if key in _drafts.idle:
+                return True
+        _drafts.put(key, (_Draft(config), None))
+    return True
+
+
 class WarmChannels:
     def __init__(self, session, config, protocol, headers, native, probe, prewarm=None):
         self.key = identity(session, config, protocol, headers, native, proxy_fingerprint(), probe.settings)
@@ -129,6 +185,12 @@ class WarmChannels:
         self.stopped = threading.Event()
         if self.pair:
             return
+        if protocol == "openai_chat" and not native and not probe.ws_url and probe.settings.get("draft_preconnect", True):
+            if prepared := _drafts.take(_draft_key(config, probe.settings)):
+                draft = prepared[0]
+                self.pending.append(draft.future)
+                self.preparation = draft.metrics
+                return
 
         def connect():
             start = time.monotonic()

@@ -186,7 +186,18 @@ class Execution:
             raise RuntimeError("插件正在卸载")
         if not inspect.iscoroutine(work):
             raise TypeError("task 需要协程或返回协程的函数")
-        task = asyncio.create_task(work)
+        if asyncio.get_running_loop().get_task_factory() is None:
+            task = asyncio.create_task(work)
+        else:
+            # 任务工厂可在 create_task 返回前运行插件，入口必须先取得本代任务归属。
+            async def owned():
+                self.tasks[asyncio.current_task()] = bool(cancel)
+                return await work
+
+            task = asyncio.create_task(owned())
+            if task not in self.tasks:
+                # 非立即执行的工厂可能在首轮之前取消外层任务，此时也要关闭内层协程。
+                task.add_done_callback(lambda _: work.close())
         self.tasks[task] = bool(cancel)
         task.add_done_callback(self._done)
         if self.ctx is None or self.signal.is_set():
@@ -559,8 +570,7 @@ class AsyncFork:
         while self._driver is not None:
             current = self._driver
             task = asyncio.current_task()
-            run = self._transition_run
-            if current is task or (run is not None and run.signal.is_set() and task in run.tasks):
+            if not current.done() and self._owns_task(task):
                 raise RuntimeError("插件不能等待自身的生命周期")
             if not current.done():
                 waiter = self._loop.create_future()
@@ -582,6 +592,8 @@ class AsyncFork:
         """更新订阅后等待受影响的异步作用域收尾和重建。"""
         if self._disposed:
             raise RuntimeError("插件已卸载")
+        if self._owns_task(asyncio.current_task()):
+            raise RuntimeError("受管任务不能等待自身重新绑定")
         required, optional = _names(required), _names(optional)
         if not required and not optional:
             if self._watch is not None:
@@ -609,6 +621,9 @@ class AsyncFork:
         """并行校验，较新的无效请求不阻止先前有效配置生效。"""
         if self._disposed:
             raise RuntimeError("插件已卸载")
+        # 改配置可能重启整代，必须在登记更新和触发试载之前拒绝重入。
+        if self._owns_task(asyncio.current_task()):
+            raise RuntimeError("受管任务不能等待自身更新")
         self._revision += 1
         revision = self._revision
         # 验证器可能由任务工厂立即执行并触发更新。先占位，保证字典按版本号排序。

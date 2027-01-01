@@ -48,6 +48,20 @@ def _inspect(host):
     return inspect_ui
 
 
+def _desktop_inspect(host, ctx):
+    if ctx.plugin == "system-diagnostics":
+        from .assistant_desktop import bind
+
+        return bind(host, ctx, write=False)
+
+
+def _desktop_configure(host, ctx):
+    if ctx.plugin == "capability-manager":
+        from .assistant_desktop import bind
+
+        return bind(host, ctx, write=True)
+
+
 def _preview(host):
     from ..live_preview import for_executor
 
@@ -98,8 +112,44 @@ def _card_show(host, ctx):
     return show
 
 
+def _timer_scheduler(_host, ctx):
+    if ctx.plugin != "system-timer":
+        return None
+
+    def call(operation, *, session_id, **params):
+        from .ui_bridge import _dispatch
+        from ..loaders.webview_imports import ui_package
+
+        def execute():
+            name, modules = ui_package("system-timer")
+            getter = getattr(modules.get(name), "get_scheduler", None)
+            scheduler = getter() if callable(getter) else None
+            if scheduler is None:
+                raise RuntimeError("宿主未运行系统定时任务")
+            if not isinstance(session_id, str) or not session_id.strip():
+                raise ValueError("缺少定时任务的会话 ID")
+            if operation == "list_tasks":
+                return [task for task in scheduler.list_tasks() if task["session_id"] == session_id]
+            if operation == "add_task":
+                return scheduler.add_task(session_id=session_id, **params)
+            if operation == "resolve_watch":
+                return scheduler.resolve_watch(params.get("watch"), session_id)
+            if operation == "add_event_task":
+                return scheduler.add_event_task(session_id=session_id, **params)
+            if operation == "cancel":
+                return scheduler.cancel(session_id=session_id, **params)
+            raise ValueError("未知定时调度操作")
+
+        return _dispatch(execute, wait=True)
+
+    return call
+
+
 def register(registry) -> None:
+    registry.register("service.qt_frontend:timer_scheduler", _timer_scheduler, surface="tool", owner="qt_frontend")
     registry.register("ui.card.show", _card_show, surface="tool", owner="qt_frontend")
+    registry.register("service.qt_frontend:desktop_inspect", _desktop_inspect, surface="tool", owner="qt_frontend")
+    registry.register("service.qt_frontend:desktop_configure", _desktop_configure, surface="tool", owner="qt_frontend")
     registry.register("service.qt_frontend:live_rebuild", _rebuild, surface="tool", owner="qt_frontend")
     registry.register("service.qt_frontend:live_preview", _preview, surface="tool", owner="qt_frontend")
     registry.register("service.qt_frontend:studio_edit", _studio_edit, surface="tool", owner="qt_frontend")

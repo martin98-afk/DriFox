@@ -309,6 +309,8 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `document.preview` / `document.preview.register` | 请求只读文档预览 / 在 UI 作用域登记预览处理函数（分别高权限授权） | ui |
 | `capability.manage` | 经用户授权管理常用工具、技能和钩子，高权限 | tool |
 | `session.interaction` | 按会话读取提问和审批，按请求与调用标识提交答复 | ui |
+| `speech.local` | 使用系统已安装语言模型转写插件提供的录音 | ui |
+| `ui.surfaces` | 原窗口按语义定位、绘制、更新和统计，随作用域卸载 | ui |
 | `ui.slots` | 查询前端插槽与参数，按插件作用域注册、撤销界面条目 | ui |
 | `ui.panels` | 查询设置与插件面板，新建独立视图嵌入前端容器 | ui |
 | `ui.diff.review` | UI 线程取得准备函数，后台准备补丁，回 UI 线程展示。会话失效取消 | ui |

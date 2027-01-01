@@ -97,6 +97,67 @@ def test_left_card_toggle_keeps_chat_text(ui_app, qtbot, opening, request):
 
 
 @pytest.mark.ui
+@pytest.mark.parametrize("motion", [True, False])
+def test_session_switch_restores_left_dock_before_first_frame(ui_app, qtbot, monkeypatch, motion):
+    """折叠会话与带插件的折叠会话来回切换，首帧即落位，旧动画不能再移动正文。"""
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from tests.ui.test_history_first_paint import _make_messages, _seed_history
+
+    tm, chat = ui_app["tm"], ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    slot = tm._global_left_wrapper
+    qtbot.waitUntil(slot.isHidden)
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: motion)
+    reg = UIPluginRegistry.get_instance()
+    previous = tm._current_view_session_id()
+    dock, plain = [_seed_history(chat, _make_messages(1, False), f"dock-{motion}-{n}") for n in range(2)]
+    for sid in (dock, plain):
+        tm._sidebar_collapsed_by_scope[sid] = True
+        tm._wb_visible_by_scope[sid] = False
+
+    def geometry():
+        return tm._splitter.sizes(), tm._sidebar_splitter.sizes()
+
+    try:
+        assert tm._bind_session(dock) is chat
+        qtbot.wait(80)
+        collapsed = geometry()
+        _toggle_left_card(tm, "t-left-scope", True)
+        qtbot.waitUntil(lambda: slot.isVisible() and not slot._host_animating)
+        qtbot.wait(50)
+        expanded = geometry()
+        assert expanded[1][1] > 100
+        for sid in (plain, dock, plain, dock):
+            assert tm._bind_session(sid) is chat
+            expected = expanded if sid == dock else collapsed
+            assert tm._tab_panel._collapsed and slot.isVisible() == (sid == dock)
+            assert not slot._host_animating and not slot._pending_host_hide
+            assert geometry() == expected
+            qtbot.wait(30)
+            assert geometry() == expected
+        qtbot.wait(300)
+        assert geometry() == expanded
+
+        # 两边在同一轮一起切换时，工作台把手也不应在下一拍挤动聊天区。
+        tm._wb_visible_by_scope[plain] = True
+        assert tm._bind_session(plain) is chat
+        right = geometry()
+        assert right[0][2] > 0 and right[1] == collapsed[1]
+        qtbot.wait(50)
+        assert geometry() == right
+        assert tm._bind_session(dock) is chat
+        assert geometry() == expanded
+        qtbot.wait(50)
+        assert geometry() == expanded
+    finally:
+        reg.unload_plugin("t-left-toggle")
+        if previous:
+            tm._bind_session(previous)
+        qtbot.waitUntil(slot.isHidden)
+
+
+@pytest.mark.ui
 @pytest.mark.parametrize("collapsed", [False, True])
 def test_session_switch_during_left_card_exit_keeps_sidebar_width(ui_app, qtbot, monkeypatch, collapsed):
     """退场时切会话，250 ms 后不能把动画中的临时宽度写回侧栏。"""
@@ -330,8 +391,12 @@ def test_left_card_tracks_sidebar_button_each_frame(ui_app, qtbot):
             button_rect = btn.rect().translated(btn.mapToGlobal(btn.rect().topLeft()))
             if any(r.intersects(button_rect) for r in tm._front_card_rects()):
                 assert btn.icon().isNull(), pct
-        assert tb._sidebar_toggle_occluded
-        reg.toggle_floating_card(card_id)
+        assert btn.parentWidget() is tb and btn.isEnabled()
+        right = tb._workbench_btn
+        assert btn.mapTo(tm, btn.rect().center()).y() == right.mapTo(tm, right.rect().center()).y()
+        assert not btn.icon().isNull() and not tb._sidebar_toggle_occluded
+        assert tm.childAt(btn.mapTo(tm, btn.rect().center())) is btn
+        btn.click()
         qtbot.waitUntil(tm._global_left_wrapper.isHidden)
         assert btn.isEnabled() and not btn.icon().isNull()
     finally:
@@ -547,3 +612,109 @@ def test_history_header_actions_receive_clicks(ui_app, qtbot, ui_capture):
         if not loaded:
             registry.unload_plugin(card_id)
             tm._update_shared_launcher()
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize(
+    "operation", ["inner", "outer", "workbench", "narrow", "expand", "reopen", "chat", "reverse", "button"]
+)
+def test_compact_sidebar_plugin_interactions(ui_app, qtbot, monkeypatch, operation):
+    """窄栏插件不能被任何一层分隔条挤没。显式展开和关闭插件有不同的返回目标。"""
+    from PyQt5.QtCore import Qt
+
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets.tab_manager_window import _LEFT_CARD_MIN_VISIBLE_WIDTH
+
+    tm, chat = ui_app["tm"], ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    reg = UIPluginRegistry.get_instance()
+    slot, panel = tm._global_left_wrapper, tm._tab_panel
+    key = "test-compact-rail"
+    size, initial = tm.size(), panel._collapsed
+    # 拖到最左端会记住工作台的最大宽度，后续用例仍要能双向拖动。
+    remembered_width = tm._wb_width_memory
+    session_width = getattr(chat, "_workbench_width_memory", 0)
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: operation != "reopen")
+    tm.set_workbench_visible(False, animate=False)
+    tm.resize(1350, 780)
+    qtbot.waitUntil(slot.isHidden)
+    if not panel._collapsed:
+        panel._toggle_sidebar()
+    qtbot.waitUntil(lambda: not panel._animating)
+    rail = tm._splitter.sizes()[0]
+    reg.register_floating_card(key, key, QWidget, "left", title="侧栏插件")
+    try:
+        panel._on_ui_plugin_clicked(key)
+        qtbot.waitUntil(lambda: slot.isVisible() and not slot._host_animating and panel._left_card_present)
+        if operation in ("expand", "chat", "reverse", "button"):
+            if operation == "button":
+                button = tm.titleBar._sidebar_btn
+                assert tm.childAt(button.mapTo(tm, button.rect().center())) is button
+                qtbot.mouseClick(button, Qt.LeftButton)
+            elif operation == "chat":
+                from plugins.qt_frontend.widgets.tab_manager_window import CHAT_TAB_ID
+
+                tm.titleBar.set_active_tab(CHAT_TAB_ID)
+                assert panel._collapsed
+                button = tm.titleBar._tabs[CHAT_TAB_ID]
+                assert button.isVisible() and button.isEnabled()
+                assert "展开会话列表" in button.toolTip()
+                qtbot.mouseClick(button, Qt.LeftButton)
+                assert button.toolTip() == button.accessibleName()
+            else:
+                qtbot.mouseDClick(tm._splitter_left_handle, Qt.LeftButton)
+            if operation == "reverse":
+                qtbot.waitUntil(lambda: slot._pending_host_hide)
+                tm._left_card_anim.setCurrentTime(tm._left_card_anim.duration() // 3)
+                tm._toggle_sidebar_from_handle()
+                qtbot.waitUntil(slot.isHidden)
+                assert panel._collapsed and tm._splitter.sizes()[0] == rail
+                return
+            qtbot.waitUntil(slot.isHidden)
+            assert not panel._collapsed and not tm._sidebar_collapsed_by_scope[tm._wb_scope_key()]
+            assert tm._splitter.sizes()[0] > rail + 100
+            return
+        if operation == "inner":
+            tm._sidebar_splitter.moveSplitter(1000, 1)
+        elif operation == "outer":
+            tm._splitter.moveSplitter(0, 1)
+            assert slot.visibleRegion().boundingRect().width() >= _LEFT_CARD_MIN_VISIBLE_WIDTH, (
+                tm._splitter.sizes(), tm._sidebar_splitter.sizes()
+            )
+            tm._on_splitter_idle()
+        elif operation == "narrow":
+            tm.resize(600, 780)
+            qtbot.wait(180)
+            tm.set_workbench_visible(True, animate=False)
+        elif operation == "workbench":
+            tm.set_workbench_visible(True, animate=False)
+            tm._splitter.moveSplitter(0, 2)
+            tm.resize(710, 780)
+            qtbot.waitUntil(lambda: not tm.is_workbench_visible())
+        else:
+            tm._splitter.moveSplitter(0, 1)
+            tm._on_splitter_idle()
+            panel._on_ui_plugin_clicked(key)
+            qtbot.waitUntil(slot.isHidden)
+            panel._on_ui_plugin_clicked(key)
+            qtbot.waitUntil(lambda: slot.isVisible() and panel._left_card_present)
+        qtbot.wait(80)
+        assert slot.visibleRegion().boundingRect().width() >= _LEFT_CARD_MIN_VISIBLE_WIDTH, (
+            tm._splitter.sizes(), tm._sidebar_splitter.sizes()
+        )
+        panel._on_ui_plugin_clicked(key)
+        qtbot.waitUntil(slot.isHidden)
+        if operation != "inner":
+            assert panel._collapsed and tm._splitter.sizes()[0] == rail
+    finally:
+        reg.hide_floating_card_globally(key)
+        qtbot.waitUntil(slot.isHidden)
+        reg.unload_plugin(key)
+        tm.set_workbench_visible(False, animate=False)
+        tm._wb_width_memory = remembered_width
+        chat._workbench_width_memory = session_width
+        tm.resize(size)
+        if panel._collapsed != initial:
+            panel._toggle_sidebar()
+        qtbot.waitUntil(lambda: not panel._animating)

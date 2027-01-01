@@ -23,34 +23,6 @@ class _FakeCfg(dict):
     load_error = False
 
 
-class _FakeStream:
-    """只带映射所需字段的 _APIStream 替身。"""
-
-    def __init__(self, stream_id="s1", session_id="sid-1", loop=None):
-        self.stream_id = stream_id
-        self.session_id = session_id
-        self.loop = loop or asyncio.new_event_loop()
-        self.token = ""
-        self.queue: asyncio.Queue = asyncio.Queue()
-        self.pieces = []
-        self.pushed = []
-        self.finished = False
-
-    content = property(lambda self: "".join(self.pieces))
-    closed = property(lambda self: self.finished)
-
-    def append_content(self, piece):
-        self.pieces.append(piece)
-
-    def push(self, payload):
-        self.pushed.append(payload)
-
-    def finish(self):
-        self.finished = True
-
-    close = finish
-
-
 def _collect(loop, stream):
     async def drain():
         await asyncio.sleep(0)
@@ -123,12 +95,12 @@ def test_stream_event_error_finishes_with_error_frame():
         loop.close()
 
 
-def test_stream_event_permission_uses_gateway_auto_approve(monkeypatch):
+async def test_stream_event_permission_uses_gateway_auto_approve(monkeypatch):
     handler = sh.APISessionHandler(lambda: None)
     calls = []
     monkeypatch.setattr(sh, "session_command", lambda *a, **k: calls.append((a, k)) or True)
     monkeypatch.setattr(sh, "sandbox_config", lambda: _FakeCfg(gateway_auto_approve=True))
-    stream = _FakeStream()
+    stream = sh._APIStream("s1", "sid-1", asyncio.get_running_loop())
     stream.token = "tok"
     handler._on_stream_event(
         stream,
@@ -138,7 +110,7 @@ def test_stream_event_permission_uses_gateway_auto_approve(monkeypatch):
     assert calls[0][1]["session_id"] == "sid-1"
 
 
-def test_stream_event_permission_sandbox_confirm_denies(monkeypatch):
+async def test_stream_event_permission_sandbox_confirm_denies(monkeypatch):
     handler = sh.APISessionHandler(lambda: None)
     calls = []
     monkeypatch.setattr(sh, "session_command", lambda *a, **k: calls.append((a, k)) or True)
@@ -150,7 +122,7 @@ def test_stream_event_permission_sandbox_confirm_denies(monkeypatch):
             return "confirm"
 
     monkeypatch.setattr(sh, "sandbox", _Sandbox)
-    stream = _FakeStream()
+    stream = sh._APIStream("s1", "sid-1", asyncio.get_running_loop())
     stream.token = "tok"
     handler._on_stream_event(
         stream,
@@ -160,17 +132,6 @@ def test_stream_event_permission_sandbox_confirm_denies(monkeypatch):
 
 
 # ── 3. chat_stream 全链路（桩替换会话服务通道） ──
-
-
-class _FakeHistory:
-    def __init__(self, record):
-        self._record = record
-
-    def get_session_by_session_id(self, session_id):
-        return dict(self._record) if session_id == self._record["session_id"] else None
-
-    def _load_from_sqlite(self):
-        return None
 
 
 def test_chat_stream_drives_session_service(monkeypatch):
@@ -184,9 +145,7 @@ def test_chat_stream_drives_session_service(monkeypatch):
         "last_time": "2026-12-31 10:00:00",
     }
     handler = sh.APISessionHandler(lambda: None)
-    handler._api_history_manager = _FakeHistory(record)
-    handler._api_history_manager_widget_id = None
-    handler._session_record = lambda session_id: dict(record) if session_id == "sid-1" else None
+    monkeypatch.setattr(handler, "_session_record", lambda session_id: dict(record) if session_id == "sid-1" else None)
 
     def fake_command(token, name, *args, **kwargs):
         calls.append((name, args, kwargs))
@@ -245,9 +204,9 @@ def test_chat_stream_drives_session_service(monkeypatch):
     assert send[1] == ("sid-1", events[0]["stream_id"], "你好")
 
 
-def test_chat_stream_rejects_missing_session():
+def test_chat_stream_rejects_missing_session(monkeypatch):
     handler = sh.APISessionHandler(lambda: None)
-    handler._session_record = lambda session_id: None
+    monkeypatch.setattr(handler, "_session_record", lambda session_id: None)
 
     async def run():
         return [f async for f in handler.chat_stream("missing", "hi")]
@@ -275,7 +234,7 @@ def test_queued_main_timeout_never_executes_late(monkeypatch):
 @pytest.mark.parametrize("stop", ["disconnect", "stop", "close"])
 async def test_cancel_during_attach_does_not_send_or_orphan_client(monkeypatch, stop):
     handler = sh.APISessionHandler(lambda: None)
-    handler._session_record = lambda _: {"session_id": "sid-1", "messages": []}
+    monkeypatch.setattr(handler, "_session_record", lambda _: {"session_id": "sid-1", "messages": []})
     entered, leave = threading.Event(), threading.Event()
     calls = []
 
@@ -324,9 +283,9 @@ async def test_cancel_during_attach_does_not_send_or_orphan_client(monkeypatch, 
         await gen.aclose()
 
 
-async def test_rejected_stream_does_not_hold_lock_during_yield():
+async def test_rejected_stream_does_not_hold_lock_during_yield(monkeypatch):
     handler = sh.APISessionHandler(lambda: None)
-    handler._session_record = lambda _: {"session_id": "sid-1"}
+    monkeypatch.setattr(handler, "_session_record", lambda _: {"session_id": "sid-1"})
     handler.close()
     gen = handler.chat_stream("sid-1", "hello")
     try:
@@ -363,15 +322,20 @@ def test_delete_reports_backend_rejection_without_index_lookup(monkeypatch):
     assert deleted == ["target"]
 
 
-def test_http_stop_and_delete_do_not_claim_success_after_rejection(monkeypatch):
-    from fastapi.testclient import TestClient
+def _http_client(app):
+    import httpx
+
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver")
+
+
+async def test_http_stop_and_delete_do_not_claim_success_after_rejection(monkeypatch):
     from plugins.integrations.local_service.api_server import LLMAPIService
 
     handler = SimpleNamespace(stop_stream=lambda _: False, delete_session=lambda _: False)
     monkeypatch.setattr(LLMAPIService, "_session_handler", handler)
-    with TestClient(LLMAPIService(host="127.0.0.1").app) as client:
-        assert client.post("/chat/stop", json={"stream_id": "missing"}).status_code == 409
-        assert client.delete("/sessions/missing").status_code == 500
+    async with _http_client(LLMAPIService(host="127.0.0.1").app) as client:
+        assert (await client.post("/chat/stop", json={"stream_id": "missing"})).status_code == 409
+        assert (await client.delete("/sessions/missing")).status_code == 500
 
 
 def test_stop_after_terminal_does_not_cancel_other_turn(monkeypatch):
@@ -392,8 +356,7 @@ def test_stop_after_terminal_does_not_cancel_other_turn(monkeypatch):
         loop.close()
 
 
-def test_http_config_uses_current_window_and_returns_only_public_settings(monkeypatch):
-    from fastapi.testclient import TestClient
+async def test_http_config_uses_current_window_and_returns_only_public_settings(monkeypatch):
     from plugins.integrations.local_service.api_server import LLMAPIService
 
     config = {"provider": "example", "模型名称": "first", "API_KEY": "dummy-key", "headers": {"X-Private": "private"}}
@@ -407,23 +370,22 @@ def test_http_config_uses_current_window_and_returns_only_public_settings(monkey
 
     monkeypatch.setattr(handler, "_on_main", dispatch_read)
     monkeypatch.setattr(LLMAPIService, "_session_handler", None)
-    with TestClient(LLMAPIService(host="127.0.0.1").app) as client:
-        assert client.get("/config").status_code == 503
+    async with _http_client(LLMAPIService(host="127.0.0.1").app) as client:
+        assert (await client.get("/config")).status_code == 503
         monkeypatch.setattr(LLMAPIService, "_session_handler", handler)
-        response = client.get("/config")
+        response = await client.get("/config")
         assert response.status_code == 200
         assert response.json() == {"config": {"provider": "example", "模型名称": "first", "API_KEY": "***-key"}}
         assert config["API_KEY"] == "dummy-key"
         window = SimpleNamespace(_get_current_model_config=lambda: {"模型名称": "second", "API_KEY": "ab"})
-        assert client.get("/config").json() == {"config": {"模型名称": "second", "API_KEY": "***"}}
+        assert (await client.get("/config")).json() == {"config": {"模型名称": "second", "API_KEY": "***"}}
         window._is_destroyed = True
-        assert client.get("/config").status_code == 503
+        assert (await client.get("/config")).status_code == 503
         assert len(dispatched) == 3
 
 
-def test_http_stream_exception_is_a_json_event(monkeypatch):
+async def test_http_stream_exception_is_a_json_event(monkeypatch):
     import orjson
-    from fastapi.testclient import TestClient
     from plugins.integrations.local_service.api_server import LLMAPIService
 
     async def stream(**kwargs):
@@ -431,8 +393,8 @@ def test_http_stream_exception_is_a_json_event(monkeypatch):
         raise RuntimeError("中断")
 
     monkeypatch.setattr(LLMAPIService, "_session_handler", SimpleNamespace(chat_stream=stream))
-    with TestClient(LLMAPIService(host="127.0.0.1").app) as client:
-        response = client.post("/sessions/sid/chat/stream", json={"message": "hello"})
+    async with _http_client(LLMAPIService(host="127.0.0.1").app) as client:
+        response = await client.post("/sessions/sid/chat/stream", json={"message": "hello"})
     assert response.status_code == 200
     events = [orjson.loads(line.removeprefix("data: ")) for line in response.text.splitlines() if line]
     assert events == [{"event": "start"}, {"error": "中断"}]

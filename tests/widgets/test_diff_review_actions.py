@@ -50,6 +50,42 @@ def review(qtbot, tmp_path):
     return load, view, host, added
 
 
+def test_wrapped_review_does_not_scroll_horizontally(review):
+    load, view, *_ = review
+    view.resize(328, 410)
+    patch = (
+        '--- a/plugin.json\n+++ b/plugin.json\n@@ -1,6 +1,8 @@\n'
+        '     "exports": {\n'
+        '       "host": {\n'
+        '         "tool": [\n'
+        '+          "service.qt_frontend:desktop_inspect",\n'
+        '+          "service.qt_frontend:desktop_configure",\n'
+        '           "service.qt_frontend:live_preview",\n'
+        '           "service.qt_frontend:live_rebuild",\n'
+        '           "service.qt_frontend:studio_edit"\n'
+    )
+    js = load(DiffHtmlGenerator.generate_html_report(patch, default_view="unified"))
+    js("""window.wrapMetrics = selector => {
+        const scroll = pick('.diff-scroll'), code = pick(selector);
+        return [scroll.scrollWidth - scroll.clientWidth, code.scrollWidth - code.clientWidth,
+            Math.round(code.offsetHeight / parseFloat(getComputedStyle(code).lineHeight)), code.textContent];
+    };""")
+    unified = "wrapMetrics('[data-type=added] .du-code')"
+    split = "wrapMetrics('.ds-pair.add .ds-side:last-child .ds-code')"
+    for layout, metrics in (("unified", unified), ("split", split), ("unified", unified)):
+        js(f"tap('#btn-{layout}')")
+        overflow, code_overflow, lines, text = js(metrics)
+        assert overflow == code_overflow == 0, (layout, overflow, code_overflow, lines)
+        assert lines > 1
+        assert text == '          "service.qt_frontend:desktop_inspect",'
+    js("tap('.wrap')")
+    _, code_overflow, lines, _ = js(unified)
+    assert code_overflow > 0
+    assert lines == 1
+    js("tap('.wrap')")
+    assert js(unified)[:2] == [0, 0]
+
+
 def test_windowed_review_navigation(review, qtbot):
     load, view, host, added = review
     patch = "--- a/a.py\n+++ b/a.py\n@@ -1,1500 +1,1500 @@\n"

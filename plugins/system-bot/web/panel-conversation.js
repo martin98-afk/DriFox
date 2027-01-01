@@ -29,7 +29,7 @@ const DriBotConversation = (() => {
   }
 
   // chat-search.mjs
-  function createChatSearch({ app, call, getState, openChat, openArchived, avatar: avatar2, cluster, transcript, header, reveal, notice }) {
+  function createChatSearch({ app, pages, call, getState, openChat, openArchived, avatar: avatar2, cluster, transcript, header, reveal, notice }) {
     const dialog = el("dialog", "", "bt-palette pi-search-dialog"), head = el("div", "", "bt-palette-head"), glyph = el("span", "", "bt-palette-glyph"), input3 = el("input"), clear = el("button", "", "bt-palette-clear"), list = el("div", "", "bt-palette-list"), status = el("div", "", "pi-search-status");
     dialog.setAttribute("aria-label", "搜索 Bot、群聊和消息");
     input3.placeholder = "搜索 Bot、群聊、消息或附件名";
@@ -187,40 +187,62 @@ const DriBotConversation = (() => {
       prev.disabled = next.disabled = !hits.length;
       if (!hits.length) return;
       const hit = hits[at];
-      if (globalThis.CSS?.highlights && globalThis.Highlight) {
-        CSS.highlights.set(allKey, new Highlight(...hits.map((h) => h.range)));
+      if (!hit.line?.isConnected && scroll) {
+        const node = pages.locate(hit.id);
+        if (!node) return;
+        const found = rendered(node, lastQuery);
+        Object.assign(hit, found[hit.index] || found[0] || {line:node});
+      }
+      if (!hit.line?.isConnected) return;
+      if (globalThis.CSS?.highlights && globalThis.Highlight && hit.range) {
+        CSS.highlights.set(allKey, new Highlight(...hits.filter(h => h.line?.isConnected && h.range).map(h => h.range)));
         CSS.highlights.set(activeKey, new Highlight(hit.range));
       }
       hit.line.setAttribute("data-find-current", "");
-      if (scroll) reveal(hit.range.startContainer.parentElement);
+      if (scroll) reveal(hit.range?.startContainer?.parentElement || hit.line);
+    }
+    function rendered(line, q) {
+      const bubble = line.querySelector(".bt-ububble,.bt-bubble");
+      if (!bubble) return [];
+      const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT, { acceptNode: (n) => n.parentElement.closest("button,script,style,[hidden]") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT }), nodes = [];
+      let node, text = "";
+      while (node = walker.nextNode()) {
+        nodes.push({ node, start: text.length });
+        text += node.textContent;
+      }
+      const result = [], lower = text.toLocaleLowerCase();
+      for (let offset = lower.indexOf(q); offset >= 0 && result.length < 1000; offset = lower.indexOf(q, offset + q.length)) {
+        const end = offset + q.length, startNode = nodes.findLast(n => n.start <= offset), endNode = nodes.findLast(n => n.start < end);
+        if (!startNode || !endNode) continue;
+        const range = document.createRange();
+        range.setStart(startNode.node, offset - startNode.start);
+        range.setEnd(endNode.node, end - endNode.start);
+        result.push({ range, line, index:result.length, id:line.dataset.lineId });
+      }
+      return result;
     }
     function scan(scroll = false) {
-      const q = find.value.trim().toLocaleLowerCase(), prior = hits[at], identity = prior && [prior.line.dataset.lineId, prior.offset];
+      const q = find.value.trim().toLocaleLowerCase(), prior = hits[at];
       hits = [];
-      if (q) for (const line of transcript.querySelectorAll("[data-line-id]")) {
-        const bubble = line.querySelector(".bt-ububble,.bt-bubble");
-        if (!bubble) continue;
-        const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT, { acceptNode: (n) => n.parentElement.closest("button,script,style,[hidden]") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT }), nodes = [];
-        let node, text = "";
-        while (node = walker.nextNode()) {
-          nodes.push({ node, start: text.length });
-          text += node.textContent;
-        }
-        let offset = 0;
-        const lower = text.toLocaleLowerCase();
-        while (hits.length < 1e3 && (offset = lower.indexOf(q, offset)) !== -1) {
-          const end = offset + q.length, startNode = nodes.findLast((n) => n.start <= offset), endNode = nodes.findLast((n) => n.start < end);
-          if (startNode && endNode) {
-            const range = document.createRange();
-            range.setStart(startNode.node, offset - startNode.start);
-            range.setEnd(endNode.node, end - endNode.start);
-            hits.push({ range, line, offset });
+      if (q) {
+        const current = new Map([...transcript.querySelectorAll("[data-line-id]")].map(node => [node.dataset.lineId, node]));
+        const records = pages.all.length ? pages.all : [...current.keys()].map(id => ({id}));
+        for (const {id,text} of records) {
+          const line = current.get(id);
+          if (line) {
+            hits.push(...rendered(line, q).slice(0, 1000 - hits.length));
+          } else {
+            // 未挂载的正文直接检索，选中时才绘制该页并解析精确的高亮范围。
+            const raw = String(text || "").toLowerCase();
+            let index = 0;
+            for (let pos = raw.indexOf(q); pos >= 0 && hits.length < 1000; pos = raw.indexOf(q, pos + q.length)) {
+              hits.push({id,index:index++});
+            }
           }
-          offset = end;
+          if (hits.length >= 1000) break;
         }
-        if (hits.length >= 1e3) break;
       }
-      const kept = q === lastQuery && identity ? hits.findIndex((h) => h.line.dataset.lineId === identity[0] && h.offset === identity[1]) : -1;
+      const kept = q === lastQuery && prior ? hits.findIndex(h => h.id === prior.id && h.index === prior.index) : -1;
       at = kept >= 0 ? kept : 0;
       lastQuery = q;
       if (!q) {
@@ -880,7 +902,22 @@ const DriBotConversation = (() => {
   }
 
   // markdown.mjs
-  function markdown(text, plain = (value) => document.createTextNode(value), openFile) {
+  // 简单算式保留为可选择的文本。复杂公式、代码和复制的原文保持不变。
+  function inlineMath(value) {
+    if (!value.includes("\\(")) return value;
+    const fractions = {"12":"½", "13":"⅓", "23":"⅔", "14":"¼", "34":"¾", "15":"⅕", "18":"⅛"};
+    return value.replace(/\\\(([^()\n]{1,160})\\\)/g, (original, body) => {
+      if (!/\d/.test(body)) return original;
+      const result = body.replace(/\\(?:d?frac)\s*(?:\{(\d+)\}|(\d))\s*(?:\{(\d+)\}|(\d))/g, (_, a, b, c, d) => {
+        const top = a || b, bottom = c || d;
+        return fractions[top + bottom] || top + "⁄" + bottom;
+      }).replace(/\\(?:times|cdot)(?![A-Za-z])/g, "×").replace(/\\div(?![A-Za-z])/g, "÷")
+        .replace(/\\%/g, "%").replace(/\\[,; ]/g, " ");
+      return /^[\d\s×÷=+\-−.%,⁄½⅓⅔¼¾⅕⅛]+$/.test(result) ? result : original;
+    });
+  }
+  function markdown(text, renderText = (value) => document.createTextNode(value), openFile) {
+    const plain = value => renderText(inlineMath(value));
     const root = el("div"), lines = String(text ?? "").split("\n");
     function inline(target, value) {
       const pattern = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\(([^\s)]+)\)|~~([^~\n]+)~~|\*([^*\n]+)\*/g;
@@ -1314,7 +1351,7 @@ const DriBotConversation = (() => {
     document.addEventListener("pointerdown", outside);
     document.addEventListener("keydown", escape, true);
     app.addEventListener("scroll", scroll, true);
-    function chooseModel(button, models, select) {
+    function chooseModel(button, models, select, currentKey) {
       if (trigger === button) return close();
       const menu = show2(button, "选择聊天模型");
       let group = "";
@@ -1323,7 +1360,7 @@ const DriBotConversation = (() => {
           group = item.providerName;
           menu.append(el("div", group, "bt-model-group"));
         }
-        choice(menu, item.alias || item.label || item.key, false, () => select(item.key));
+        choice(menu, item.alias || item.label || item.key, currentKey === item.key, () => select(item.key));
       }
       menu.querySelector("button")?.focus();
     }
@@ -1414,13 +1451,13 @@ const DriBotConversation = (() => {
   }
 
   // transcript-navigation.mjs
-  function createTranscriptNavigation({ scroller, transcript, composer }) {
+  function createTranscriptNavigation({ pages, scroller, transcript, composer }) {
     const chip = el("div", "", "bt-news pi-bot-to-bottom"), jump = el("button", "", "bt-news-jump"), label5 = el("span"), dismiss = el("button", "", "bt-news-x");
     chip.hidden = true;
     chip.dataset.direction = "down";
     jump.type = dismiss.type = "button";
     const glyph = el("span", "", "bt-news-ico");
-    glyph.append(icon("ArrowDownIcon"));
+    glyph.setAttribute("aria-hidden", "true");
     jump.append(glyph, label5);
     dismiss.append(icon("CloseIcon"));
     dismiss.setAttribute("aria-label", "忽略新消息提示");
@@ -1477,7 +1514,7 @@ const DriBotConversation = (() => {
         linger = 0;
       }
     }
-    const atBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 24;
+    const atBottom = () => !pages.hasLater && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 24;
     function paint() {
       if (pinned && chip.hidden) return;
       chip.hidden = pinned || scroller.scrollHeight <= scroller.clientHeight + 24;
@@ -1505,6 +1542,7 @@ const DriBotConversation = (() => {
       });
     }
     function latest() {
+      pages.latest();
       manual = false;
       pinned = true;
       unread.clear();
@@ -1520,8 +1558,15 @@ const DriBotConversation = (() => {
     };
     function onScroll() {
       const top = scroller.scrollTop;
+      scroller.parentElement.toggleAttribute("data-dri-scrolled", top > 2);
       if (top < lastTop - 1 && (manual || !atBottom())) pinned = false;
       if (atBottom() && top >= lastTop) pinned = true;
+      if (!pinned && top !== lastTop && pages.edge(top < lastTop)) {
+        lastTop = scroller.scrollTop;
+        manual = false;
+        paint();
+        return;
+      }
       lastTop = top;
       manual = false;
       if (pinned) unread.clear();
@@ -1566,6 +1611,7 @@ const DriBotConversation = (() => {
     observer.observe(scroller);
     observer.observe(transcript);
     return {
+      get pinned() { return pinned; },
       beforeRender(key, lines) {
         const replies = lines.filter((l) => l.who !== "User" && l.navigationReply !== false && !l.activityOnly && String(l.text || "").trim()), keys = new Set(replies.map(identity));
         currentIds = new Map(replies.map((l) => [identity(l), String(l.id)]));
@@ -1600,7 +1646,13 @@ const DriBotConversation = (() => {
       reveal(node) {
         manual = false;
         pinned = false;
-        node.scrollIntoView({ block: "center", behavior: "instant" });
+        const row = node.getBoundingClientRect(), view = scroller.getBoundingClientRect();
+        const header = scroller.parentElement?.querySelector(".conversation-header")?.getBoundingClientRect();
+        const inset = Math.max(topInset(), (header?.bottom || 0) - view.top + 10);
+        if (row.height > view.height - inset - composer.offsetHeight) {
+          // 超过一屏的原消息要从开头读。居中会把标题和第一项藏到屏幕上方。
+          scroller.scrollTop += row.top - view.top - inset;
+        } else node.scrollIntoView({ block: "center", behavior: "instant" });
         lastTop = scroller.scrollTop;
         paint();
       },
@@ -1663,7 +1715,7 @@ const DriBotConversation = (() => {
         for (const id of accepted) entries.delete(id);
       },
       lines(target) {
-        return [...entries.values()].filter((e) => e.target.kind === target?.kind && e.target.id === target?.id).map((e) => ({ id: e.id, clientMessageId: e.id, who: "User", text: e.content, attachments: e.attachments, references:e.references, noTools:e.noTools, at: e.at, delivery: e.delivery, error: e.error }));
+        return [...entries.values()].filter((e) => e.target.kind === target?.kind && e.target.id === target?.id).map((e) => ({ id: e.id, clientMessageId: e.id, who: "User", text: e.content, activityId:e.target.activityId, attachments: e.attachments, references:e.references, noTools:e.noTools, at: e.at, delivery: e.delivery, error: e.error }));
       }
     };
   }
@@ -4235,9 +4287,10 @@ const DriBotConversation = (() => {
     return /^(message_bot|stop_bot|create_bot|update_bot|create_group|update_group|delete_group|post_to_group)$/.test(name) ? "sending" : /search|fetch|browse|read|grep|glob|list|recall/i.test(name) ? "searching" : "working";
   }
   function avatarState(state, id) {
+    if (id === state.primaryId && state.primaryNeedsInput) return "alert";
     if ((state.questions || []).some((q) => q.botId === id && q.status === "pending")) return "alert";
     const jobs = (state.jobs || []).filter((j) => j.botId === id);
-    if (jobs.some((j) => j.status === "waiting")) return "alert";
+    if (jobs.some((j) => j.status === "waiting") || state.waiting?.includes(id) || jobs.at(-1)?.needsInput) return "alert";
     const job = jobs.find((j) => j.status === "running") || jobs.find((j) => j.status === "launching");
     if (job) {
       if (job.currentTool && ["running", "pending", "waiting"].includes(job.currentToolStatus)) return toolState(job.currentTool);
@@ -4247,6 +4300,7 @@ const DriBotConversation = (() => {
     return state.botActivity?.[id]?.state === "waiting_teammates" ? "waiting" : "idle";
   }
   function attachAvatarMotion(app) {
+    const stopBlinks = window.attachBotBlinks(app);
     let frame = 0, point = null;
     const previous = /* @__PURE__ */ new Map(), settled = /* @__PURE__ */ new Map();
     const reset = () => {
@@ -4268,6 +4322,7 @@ const DriBotConversation = (() => {
       }
     }
     const move = (event) => {
+      if (app.hasAttribute("data-motion-paused")) return;
       point = { x: event.clientX, y: event.clientY };
       if (!frame) frame = requestAnimationFrame(draw);
     };
@@ -4300,6 +4355,7 @@ const DriBotConversation = (() => {
       }
     }
     return { sync, dispose() {
+      stopBlinks();
       cancelAnimationFrame(frame);
       for (const timer of settled.values()) clearTimeout(timer);
       settled.clear();

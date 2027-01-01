@@ -165,6 +165,28 @@ def _mcp_by_name(records: dict | list) -> dict:
     return {item["name"]: item for item in records if isinstance(item, dict) and isinstance(item.get("name"), str)}
 
 
+def merge_mcp_modes(installed: dict, incoming: dict) -> bool:
+    """市场更新时只迁移同名服务的显式连接偏好，不迁移启动参数和凭据。"""
+    previous = _mcp_by_name(_mcp_records(installed))
+    changed = False
+    for name, new in _mcp_by_name(_mcp_records(incoming)).items():
+        old = previous.get(name)
+        if not isinstance(old, dict) or not isinstance(new, dict):
+            continue
+        # 设置页切换连接方式时总是同时写这两个布尔值。缺字段时沿用新包默认值。
+        mode = {key: old.get(key) for key in ("enabled", "onDemand")}
+        if not all(isinstance(v, bool) for v in mode.values()) or all(mode.values()):
+            continue
+        if all(new.get(k) is v for k, v in mode.items()):
+            continue
+        # 服务定义改变时，旧定义的常驻选择不能让新版默认关闭的命令自动运行。
+        if mode["enabled"] and {**old, "name": name} != {**new, **mode, "name": name}:
+            continue
+        new.update(mode)
+        changed = True
+    return changed
+
+
 def _set_mcp_record(content: dict, name: str, data: dict, *, previous: str | None = None) -> None:
     records = _mcp_records(content)
     entries = _mcp_by_name(records)

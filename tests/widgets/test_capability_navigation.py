@@ -11,6 +11,93 @@ from plugins.qt_frontend.widgets.servo_view import servo_host_path
 page = import_module("plugins.capability-manager.ui.page")
 
 
+@pytest.mark.skipif(servo_host_path() is None, reason="需要 Servo 宿主")
+def test_management_requires_explicit_confirmation(qtbot, monkeypatch):
+    from types import SimpleNamespace
+    from PyQt5.QtWidgets import QApplication, QLabel, QPushButton, QScrollArea, QWidget
+
+    calls = []
+
+    def change(cfg, enabled):
+        cfg.ai_capability_management.value = enabled
+        calls.append(enabled)
+
+    cfg = SimpleNamespace(ai_capability_management=SimpleNamespace(value=False))
+    monkeypatch.setattr(page.CapabilityPage, "payload", lambda self, tab: {
+        "tools": {"loading": {"managed": cfg.ai_capability_management.value, "managerAvailable": True}}
+    })
+    monkeypatch.setattr(page.CapabilityPage, "snapshot", lambda self: {
+        "sections": [{"rows": [{"type": "capabilities", "tab": "overview"}]}], "values": {}
+    })
+    monkeypatch.setattr(page, "capability_management", SimpleNamespace(set_management_enabled=change))
+    host = QWidget()
+    qtbot.addWidget(host)
+    host.resize(920, 680)
+    panel = page.CapabilityPage(parent=host)
+    panel.cfg = cfg
+    panel.setGeometry(12, 16, 392, 640)
+    host.show()
+    key = "ai_capability_management"
+
+    def click(text):
+        dialog = panel._management_dialog
+        next(b for b in dialog.findChildren(QPushButton) if b.text() == text).click()
+        qtbot.waitUntil(lambda: panel._management_dialog is None)
+
+    def switch(action=""):
+        out = []
+        panel._view.runJavaScript(
+            """(()=>{const b=document.querySelector('[data-key="ai_capability_management"]');
+            if(!b)return '';""" + action + "return b.getAttribute('aria-checked')})()", out.append
+        )
+        qtbot.waitUntil(lambda: bool(out), timeout=5000)
+        return out[0]
+
+    qtbot.waitUntil(lambda: not panel._loading, timeout=15000)
+    qtbot.waitUntil(lambda: switch() == "false")
+    assert switch("b.click();") == "false"
+    qtbot.waitUntil(lambda: panel._management_dialog is not None)
+    first = panel._management_dialog
+    assert first.parentWidget() is panel and first.geometry() == panel.rect()
+    assert not first.isWindow() and not first.isModal() and QApplication.activeModalWidget() is None
+    assert first.rect().contains(first.widget.geometry())
+    assert host.childAt(700, 300) is None
+    panel.resize(340, 570)
+    qtbot.waitUntil(lambda: first.geometry() == panel.rect())
+    assert first.rect().contains(first.widget.geometry())
+    assert host.childAt(700, 300) is None
+    panel.resize(340, 320)
+    scroll = first.findChild(QScrollArea)
+    qtbot.waitUntil(lambda: scroll.verticalScrollBar().maximum() > 0)
+    assert first.rect().contains(first.widget.geometry())
+    assert all(first.rect().contains(b.mapTo(first, b.rect().bottomRight())) for b in first.findChildren(QPushButton))
+    panel.resize(392, 640)
+    qtbot.waitUntil(lambda: scroll.verticalScrollBar().maximum() == 0)
+    text = "".join(label.text() for label in first.findChildren(QLabel))
+    for term in ("常用技能", "工具", "钩子", "插件模型", "子代理", "MCP", "密钥", "保留"):
+        assert term in text
+    panel.write_value(key, "true")
+    assert panel._management_dialog is first and not calls
+    click("取消")
+    assert not calls
+    panel.write_value(key, "true")
+    panel._management_dialog.reject()
+    qtbot.waitUntil(lambda: panel._management_dialog is None)
+    assert not calls
+    panel.write_value(key, "true")
+    click("允许并开启")
+    panel.write_value(key, "true")
+    assert calls == [True] and panel._management_dialog is None
+    qtbot.waitUntil(lambda: switch() == "true")
+    switch("b.click();")
+    qtbot.waitUntil(lambda: calls == [True, False])
+    assert calls == [True, False] and panel._management_dialog is None
+    panel.write_value(key, "true")
+    panel.hide()
+    qtbot.waitUntil(lambda: panel._management_dialog is None)
+    assert calls == [True, False]
+
+
 def test_overview_omits_token_estimation(monkeypatch):
     from types import SimpleNamespace
 

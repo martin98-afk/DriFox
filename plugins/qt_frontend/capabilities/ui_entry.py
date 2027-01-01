@@ -71,10 +71,10 @@ def _forward(registry, name, scope, plugin):
     return call
 
 
-def _slot_resolver(registry, plugin, views, caps, scope):
+def _ui_resolver(registry, plugin, views, caps, scope):
     resolved = None
 
-    def resolve():
+    def resolve(name):
         nonlocal resolved
         if scope.closed:
             raise PermissionError("插件 UI 作用域已关闭")
@@ -85,8 +85,8 @@ def _slot_resolver(registry, plugin, views, caps, scope):
             if caps.scope_for(plugin, "ui") is not scope:
                 raise PermissionError("插件 UI 已换代")
             host = _SlotHost(registry, plugin, views)
-            resolved = caps.build_pool(surface="ui", plugin=plugin, host=host)["ui.slots"]
-        return resolved
+            resolved = caps.build_pool(surface="ui", plugin=plugin, host=host)
+        return resolved[name]
 
     return resolve
 
@@ -94,26 +94,26 @@ def _slot_resolver(registry, plugin, views, caps, scope):
 class UIEntry:
     """只缓存明确授权的操作，不透传注册表属性。原生隔离视图仅有插槽入口。"""
 
-    __slots__ = ("__controls", "__resolve_slots")
+    __slots__ = ("__controls", "__resolve_ui")
 
     def __init__(self, registry, plugin="", views=None):
         from drifox_zero.capabilities.registry import CapabilityRegistry
 
         names = _ENTRY_CONTROLS if plugin else _CONTROLS
         scope = None
-        self.__resolve_slots = None
+        self.__resolve_ui = None
         if plugin:
             caps = CapabilityRegistry.get_instance()
             scope = caps.scope_for(plugin, "ui")
-            self.__resolve_slots = _slot_resolver(registry, plugin, views, caps, scope)
+            self.__resolve_ui = _ui_resolver(registry, plugin, views, caps, scope)
         self.__controls = MappingProxyType(
             {} if views is not None else {name: _forward(registry, name, scope, plugin) for name in names}
         )
 
     def __getitem__(self, name):
-        if name != "ui.slots" or self.__resolve_slots is None:
+        if name not in ("ui.slots", "ui.surfaces") or self.__resolve_ui is None:
             raise KeyError(name)
-        return self.__resolve_slots()
+        return self.__resolve_ui(name)
 
     def __getattr__(self, name):
         try:

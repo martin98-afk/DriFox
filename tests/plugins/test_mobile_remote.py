@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 import pytest
 
@@ -183,7 +183,9 @@ def test_revoking_device_closes_existing_event_stream(monkeypatch, tmp_path):
     try:
         device = svc.auth.pair(svc.auth.pair_code())
         req = Request(f"http://127.0.0.1:{svc.port}/api/events", headers={"Authorization": "Bearer " + device["token"]})
-        with urlopen(req, timeout=3) as response:
+        # SSE 必须直连本用例启动的服务器，不复用其他用例或系统代理创建的全局 opener。
+        client = build_opener(ProxyHandler({}))
+        with client.open(req, timeout=3) as response:
             assert b'"hello"' in response.readline()
             response.readline()
             assert svc.auth.revoke(device["device_id"])
@@ -578,8 +580,6 @@ def test_long_poll_exits_on_revocation(remote):
 
 
 def test_authorized_state_etag_checked_only_after_auth(remote, monkeypatch):
-    from urllib.request import build_opener, ProxyHandler
-
     svc, _ = remote
     monkeypatch.setattr(service, "list_windows", lambda: [])
     monkeypatch.setattr(service, "current_window", lambda: {})

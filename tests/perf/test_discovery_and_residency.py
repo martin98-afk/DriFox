@@ -10,6 +10,7 @@ import pytest
 from plugins.session_backend.core.conversation.chat_session import ChatSession, SessionManager
 from plugins.qt_frontend.widgets.render import BlockCache, RenderCtx, render_message
 from plugins.storage_backend.utils.history_manager import HistoryManager
+from tests.utils.test_history_manager import _FakeSessionStore
 from tests.plugins.test_plugin_discovery_cache import _Env, _make_plugin, _make_pm
 
 pytestmark = pytest.mark.perf
@@ -90,6 +91,8 @@ def test_pinned_session_access():
 
 def test_bulk_session_release(monkeypatch):
     history = HistoryManager.__new__(HistoryManager)
+    history._use_sqlite = True
+    history._session_store = _FakeSessionStore([])
     monkeypatch.setattr(history, "_ensure_history_loaded", lambda: None)
     history._pending_save_session_id = None
     archived = [{"session_id": str(i), "messages": []} for i in range(10_000)]

@@ -23,12 +23,14 @@
   "tool_entry_capabilities": {
     "diagnostics_tools": ["lsp.query"],
     "plugin_inspect": ["service.extension_host:inspect", "service.fox-runtime:describe", "service.fox-runtime:totals"],
+    "desktop": ["service.qt_frontend:desktop_inspect"],
     "qt_live": ["service.qt_frontend:live_preview", "service.qt_frontend:live_rebuild"]
   },
   "capabilities": [
     "service.fox-runtime:describe",
     "service.fox-runtime:totals",
     "lsp.query",
+    "service.qt_frontend:desktop_inspect",
     "service.qt_frontend:live_preview",
     "service.qt_frontend:live_rebuild",
     "service.extension_host:inspect"

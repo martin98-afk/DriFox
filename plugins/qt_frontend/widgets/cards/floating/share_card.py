@@ -1,42 +1,52 @@
-# -*- coding: utf-8 -*-
-"""
-分享卡片内容组件
-
-包含格式选择、预览、操作按钮。
-通过 BaseSettingsCard 包裹后嵌入 TopCardContainer。
-"""
+"""分享当前会话。选择轮次并预览，支持文本复制、本地导出与临时网页发布。"""
 
 import json
-import markdown
 import os
 import subprocess
 import sys
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from functools import cached_property, partial
 from pathlib import Path
-from datetime import datetime
-from functools import partial
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List
 
-from PyQt5.QtCore import QSize, Qt, QThread, QTimer, pyqtSignal
+import markdown
+from PyQt5 import sip
+from PyQt5.QtCore import QItemSelectionModel, QPoint, QSize, Qt, QThread, QTimer, pyqtSignal
+from PyQt5.QtGui import QColor, QFont, QTextCharFormat, QTextCursor
 from PyQt5.QtWidgets import (
     QApplication,
     QFileDialog,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QListView,
+    QMessageBox,
+    QPlainTextEdit,
     QPushButton,
-    QSizePolicy,
-    QToolButton,
+    QStackedWidget,
     QVBoxLayout,
-    QWidget,
 )
-from ....qt.info_bar import InfoBar, InfoBarPosition
-from ....qt.controls import ScrollArea
 
-from ....dependencies import base_events, engine_messages, event_bus
-from ....dependencies import base_paths
-from ....utils.design_tokens import Colors, current_theme, font_size_css, get_unified_scrollbar_style, readable_text_on
+from ....dependencies import base_events, base_paths, engine_messages, event_bus
+from ....qt.controls import CheckBox
+from ....qt.dialogs import MaskDialogBase
+from ....qt.info_bar import InfoBar, InfoBarPosition
+from ....utils.app_icon import AppIcon
+from ....utils.appearance import get_font_family_css
+from ....utils.design_tokens import (
+    Colors,
+    current_theme,
+    font_size_css,
+    get_unified_scrollbar_style,
+    qcolor_from_token,
+    readable_text_on,
+)
 from ....utils.scroll_tuning import install_fast_wheel
 from ....utils.theme_manager import theme_manager
-from ....utils.appearance import get_font_family_css, get_icon, get_unified_font
+from ...elided_label import _ElidedLabel
+from ...rounded_menu import ActionMenu
+from .share_picker import ShareCover, TurnDelegate, TurnModel
 
 
 # ── 导出工具函数 ──────────────────────────────────────────────────
@@ -48,8 +58,8 @@ def _format_timestamp(msg: Dict[str, Any]) -> str:
         try:
             dt = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
             return dt.strftime("%m-%d %H:%M")
-        except (ValueError, TypeError):
-            return ts
+        except ValueError, TypeError:
+            return str(ts)
     return ""
 
 
@@ -60,15 +70,17 @@ def _content_to_plain(content: Any) -> str:
         texts = []
         for block in content:
             if isinstance(block, dict):
-                t = block.get("type", "")
+                t = block.get("type", "text")
                 if t == "text":
                     texts.append(str(block.get("text", "")))
                 elif t in ("image_url", "input_image", "image", "image_ref"):
                     texts.append("[图片]")
                 elif t == "reasoning":
-                    texts.append(f"【思考过程】\n{block.get('content', '')}")
+                    texts.append(f"【思考过程】\n{block.get('content') or block.get('text') or ''}")
                 elif t == "tool_result":
-                    texts.append(f"[工具: {block.get('name', 'tool')}] {block.get('result', '')[:300]}")
+                    texts.append(
+                        f"[工具: {block.get('name', 'tool')}] {str(block.get('result') or block.get('content') or '')}"
+                    )
                 else:
                     texts.append(str(block.get("text", block.get("content", ""))))
             else:
@@ -151,16 +163,6 @@ def _markdown_sections(messages: List[Dict], record: Dict | None):
 
 def _export_markdown(messages: List[Dict], record: Dict = None) -> str:
     return "".join(_markdown_sections(messages, record)).strip()
-
-
-def _preview_prefix(parts, limit=400):
-    """只读取足够显示的片段，完整导出仍按操作时的最新快照生成。"""
-    prefix = ""
-    for part in parts:
-        if len(prefix) + len(part) > limit:
-            return prefix + part[: limit - len(prefix)] + "…"
-        prefix += part
-    return prefix
 
 
 # ── JSON 导出 ──────────────────────────────────────────────────────
@@ -756,420 +758,630 @@ details.reasoning summary {{ font-weight: 600; color: var(--text-muted); cursor:
 </html>"""
 
 
-# ── 分享卡片内容组件 ──────────────────────────────────────────────
+@dataclass
+class _Turn:
+    messages: list[dict]
+
+    @cached_property
+    def summary(self):
+        def snippet(message):
+            content = message.get("content", "")
+            if isinstance(content, list):
+                content = [
+                    b for b in content if not isinstance(b, dict) or b.get("type") not in ("reasoning", "tool_result")
+                ]
+            return " ".join(_content_to_plain(content)[:220].split())[:160]
+
+        question = self.messages[0]
+        answer = next(
+            (snippet(m) for m in reversed(self.messages) if m.get("role") == "assistant" and m.get("content")), ""
+        )
+        if question.get("role") == "assistant":
+            return "助手回复", answer
+        return snippet(question) or "（空消息）", answer or "暂无回复"
+
+    @property
+    def time(self):
+        return _format_timestamp(self.messages[0])[-5:]
 
 
-class ShareCardContent(QWidget):
-    """分享卡片的内容（格式选择 + 预览 + 操作按钮），由 BaseSettingsCard 包裹"""
+def _turns(messages):
+    turns = []
+    for msg in _readable(messages):
+        role = msg.get("role")
+        if role not in ("user", "assistant", "tool"):
+            continue
+        if role == "user" or not turns:
+            if role == "tool":
+                continue
+            turns.append(_Turn([]))
+        turns[-1].messages.append(msg)
+    return turns
 
-    def __init__(self, parent=None, *, header_label=None):
+
+def _share_messages(turns, details):
+    """构造对外正文，避免把未选轮次、系统提示或原始记录元数据带进分享。"""
+    for turn in turns:
+        for msg in turn.messages:
+            role = msg.get("role")
+            if role == "tool" and not details:
+                continue
+            content = msg.get("content")
+            if isinstance(content, list):
+                content = [
+                    dict(b) if isinstance(b, dict) else b
+                    for b in content
+                    if not isinstance(b, dict)
+                    or b.get("type", "text") in ("text", "image_url", "input_image", "image", "image_ref")
+                    or (details and b.get("type") in ("tool_result", "reasoning"))
+                ]
+            if details and role == "assistant" and (reasoning := msg.get("reasoning_content")):
+                blocks = _ensure_content_blocks(content or "")
+                if not any(isinstance(b, dict) and b.get("type") == "reasoning" for b in blocks):
+                    content = [{"type": "reasoning", "content": reasoning}, *blocks]
+            if content:
+                yield {
+                    "role": role,
+                    "content": content,
+                    "timestamp": msg.get("timestamp", ""),
+                    "name": msg.get("name", "tool"),
+                }
+
+
+def _export_path(title, fmt):
+    safe = "".join(c for c in title if c not in '<>:"/\\|?*' and c.isprintable())[:64].rstrip(". ") or "对话分享"
+    folder = base_paths.get_app_data_dir() / "share" / "sessions"
+    folder.mkdir(parents=True, exist_ok=True)
+    ext = "md" if fmt == "markdown" else fmt
+    return folder / f"{safe}_{datetime.now():%Y%m%d_%H%M%S_%f}.{ext}"
+
+
+class ShareCardContent(MaskDialogBase):
+    """整个窗口内的分享面板，只有明确点击发布才上传。"""
+
+    def __init__(self, parent=None):
         super().__init__(parent)
-        self._header_label = header_label
-        self._messages: List[Dict] = []
-        self._record: Dict = {}
-        self._record_provider: Optional[Callable[[], Dict[str, Any]]] = None
-        self._selected_format = "json"
+        self.layout().setSizeConstraint(QVBoxLayout.SetNoConstraint)
+        self._record = {}
+        self._record_provider = None
+        self._publishing = False
+        self._published = None
+        self._revision = 0
+        self._compact = False
+        self._preview_record = None
+        self.setWindowTitle("分享对话")
+        self.setClosableOnMaskClicked(True)
+        self.setMaskColor(QColor(4, 10, 22, 145))
+        self._expiry = QTimer(self)
+        self._expiry.setSingleShot(True)
+        self._expiry.setTimerType(Qt.PreciseTimer)
+        self._expiry.timeout.connect(self._expire_link)
+        self.finished.connect(self._release_snapshot)
         self._setup_ui()
+        self.refresh_style()
+        self._fit()
+
+    def _button(self, label, slot, name=""):
+        button = QPushButton(label, self.widget)
+        button.setObjectName(name)
+        button.setCursor(Qt.PointingHandCursor)
+        button.setAutoDefault(False)
+        button.setIconSize(QSize(16, 16))
+        button.clicked.connect(slot)
+        return button
 
     def _setup_ui(self):
-        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
+        layout = QVBoxLayout(self.widget)
+        layout.setContentsMargins(1, 1, 1, 1)
+        layout.setSpacing(0)
+        cover = ShareCover(self.widget)
+        head = QVBoxLayout(cover)
+        self._head = head
+        head.setContentsMargins(22, 13, 16, 16)
+        head.setSpacing(4)
+        top = QHBoxLayout()
+        top.addWidget(QLabel("分享对话", objectName="shareHeading"))
+        top.addStretch()
+        self._close = self._button("", self.reject, "closeShare")
+        self._close.setAccessibleName("关闭分享")
+        self._close.setFixedSize(28, 28)
+        top.addWidget(self._close)
+        head.addLayout(top)
+        self._title = _ElidedLabel(elide_mode=Qt.ElideRight)
+        head.addWidget(self._title)
+        self._meta = _ElidedLabel(elide_mode=Qt.ElideRight)
+        head.addWidget(self._meta)
+        layout.addWidget(cover)
 
-        main_layout = QVBoxLayout(self)
-        main_layout.setContentsMargins(4, 4, 4, 6)
-        main_layout.setSpacing(10)
-        heading = QVBoxLayout()
-        heading.setSpacing(3)
-        self._title = QLabel(self)
-        self._title.setTextFormat(Qt.PlainText)
-        self._title.setWordWrap(True)
-        self._meta = QLabel(self)
-        self._meta.setTextFormat(Qt.PlainText)
-        self._meta.setWordWrap(True)
-        heading.addWidget(self._title)
-        heading.addWidget(self._meta)
-        main_layout.addLayout(heading)
-
-        # ── 格式选择 ──
-        from ...custom_title_bar import TabIndicatorController
-
-        self._format_btns = {}
-        formats = QWidget(self)
-        formats.setObjectName("shareFormats")
-        self._format_indicator = TabIndicatorController(
-            formats, self, lambda: self._format_btns[self._selected_format].geometry()
-        )
-        self._format_indicator.indicator.set_accent_tint(True)
-        self._format_indicator.indicator.set_radius(5)
-        fmt_layout = QHBoxLayout(formats)
-        fmt_layout.setContentsMargins(3, 3, 3, 3)
-        fmt_layout.setSpacing(2)
-        Colors.refresh()
-        for fmt_id, fmt_name in [
-            ("json", "JSON"),
-            ("markdown", "Markdown"),
-            ("html", "HTML"),
-        ]:
-            btn = QPushButton(fmt_name, self)
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.setObjectName("shareFormat")
-            btn.setCheckable(True)
-            btn.setAutoExclusive(True)
-            btn.clicked.connect(lambda checked, f=fmt_id: self._select_format(f))
-            self._format_btns[fmt_id] = btn
-            fmt_layout.addWidget(btn, 1)
-        main_layout.addWidget(formats)
-
-        # ── 预览区 ──
-        self._preview_toggle = QToolButton(self)
-        self._preview_toggle.setObjectName("sharePreviewToggle")
-        self._preview_toggle.setText("文件预览")
-        self._preview_toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        self._preview_toggle.setArrowType(Qt.RightArrow)
+        body = self._body = QVBoxLayout()
+        body.setContentsMargins(22, 12, 22, 20)
+        body.setSpacing(10)
+        layout.addLayout(body, 1)
+        toolbar = QHBoxLayout()
+        toolbar.setSpacing(4)
+        toolbar.setContentsMargins(14, 0, 0, 0)
+        self._all = CheckBox("全选", self.widget)
+        self._all.clicked.connect(self._toggle_all)
+        toolbar.addWidget(self._all)
+        toolbar.addStretch()
+        self._last = self._button("仅最后一轮", self._select_last, "lastTurn")
+        self._preview_toggle = self._button("预览", self._toggle_preview, "sharePreview")
         self._preview_toggle.setCheckable(True)
-        self._preview_toggle.setCursor(Qt.PointingHandCursor)
-        self._preview_toggle.toggled.connect(self._toggle_preview)
-        main_layout.addWidget(self._preview_toggle, 0, Qt.AlignLeft)
-        self._preview_area = ScrollArea(self)
-        self._preview_area.setWidgetResizable(True)
-        install_fast_wheel(self._preview_area)
-        self._preview_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self._preview_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        self._preview_area.setFrameShape(ScrollArea.NoFrame)
+        toolbar.addWidget(self._last)
+        toolbar.addSpacing(6)
+        toolbar.addWidget(self._preview_toggle)
+        body.addLayout(toolbar)
 
-        self._preview_content = QLabel()
-        self._preview_content.setWordWrap(True)
-        self._preview_content.setTextFormat(Qt.PlainText)
-        self._preview_content.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-        self._preview_content.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self._preview_area.setWidget(self._preview_content)
-        main_layout.addWidget(self._preview_area)
-        self._preview_area.hide()
+        self._pages = QStackedWidget(self.widget)
+        self._list = QListView(self._pages)
+        self._list.setAccessibleName("选择分享轮次")
+        self._model = TurnModel(self)
+        self._list.setModel(self._model)
+        self._list.setEditTriggers(QListView.NoEditTriggers)
+        self._list.setItemDelegate(TurnDelegate(self._list))
+        self._list.setSelectionMode(QListView.MultiSelection)
+        self._list.setUniformItemSizes(True)
+        self._list.setMouseTracking(True)
+        self._list.viewport().setCursor(Qt.PointingHandCursor)
+        self._list.setVerticalScrollMode(QListView.ScrollPerPixel)
+        self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._list.selectionModel().selectionChanged.connect(self._selection_changed)
+        self._pages.addWidget(self._list)
+        self._preview_parts = None
+        self._preview_content = QPlainTextEdit(self._pages)
+        self._preview_content.setReadOnly(True)
+        self._preview_content.setAccessibleName("分享正文预览")
+        self._preview_content.verticalScrollBar().valueChanged.connect(self._more_preview)
+        self._pages.addWidget(self._preview_content)
+        for view in (self._list, self._preview_content):
+            install_fast_wheel(view)
+        body.addWidget(self._pages, 1)
+        self._details = CheckBox("包含工具结果和思考过程")
+        self._details.toggled.connect(self._selection_changed)
+        body.addWidget(self._details, 0, Qt.AlignLeft)
 
-        # ── 操作按钮 ──
-        actions_layout = QHBoxLayout()
-        actions_layout.setSpacing(6)
+        self._notice = QLabel()
+        self._notice.setWordWrap(True)
+        self._notice.setTextFormat(Qt.PlainText)
+        body.addWidget(self._notice)
+        result = QHBoxLayout()
+        self._url = QLineEdit()
+        self._url.setReadOnly(True)
+        self._url.setAccessibleName("上次发布的链接")
+        self._recopy = self._button("复制链接", self._copy_link)
+        result.addWidget(self._url, 1)
+        result.addWidget(self._recopy)
+        body.addLayout(result)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self._copy_btn = self._button("复制文本", lambda: self._on_copy())
+        self._copy_btn.setToolTip("复制所选对话的 Markdown 文本")
+        self._save_btn = self._button("导出", self._export_menu)
+        self._upload_btn = self._button("发布并复制链接", self._on_upload, "sharePrimary")
+        self._upload_btn.setToolTip("将选中的对话发布到 EdgeOne，并复制有效期为 30 分钟的链接")
+        actions.addWidget(self._copy_btn)
+        actions.addWidget(self._save_btn)
+        actions.addStretch()
+        actions.addWidget(self._upload_btn)
+        body.addLayout(actions)
 
-        self._copy_btn = QPushButton(get_icon("复制"), "复制", self)
-        self._copy_btn.setToolTip("复制导出内容")
-        self._copy_btn.setCursor(Qt.PointingHandCursor)
-        self._copy_btn.clicked.connect(self._on_copy)
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
 
-        self._save_btn = QPushButton(get_icon("save"), "保存", self)
-        self._save_btn.setToolTip("保存到文件")
-        self._save_btn.setCursor(Qt.PointingHandCursor)
-        self._save_btn.clicked.connect(self._on_save_file)
-
-        self._upload_btn = QPushButton(get_icon("link"), "生成链接", self)
-        self._upload_btn.setCursor(Qt.PointingHandCursor)
-        self._upload_btn.setObjectName("sharePrimary")
-        self._upload_btn.clicked.connect(self._on_upload)
-        for btn in (self._copy_btn, self._save_btn, self._upload_btn):
-            btn.setIconSize(QSize(16, 16))
-
-        actions_layout.addWidget(self._copy_btn)
-        actions_layout.addWidget(self._save_btn)
-        actions_layout.addStretch()
-        actions_layout.addWidget(self._upload_btn)
-        main_layout.addLayout(actions_layout)
-
-        # 无数据状态
-        self._empty_label = QLabel("当前会话暂无消息", self)
-        self._empty_label.setAlignment(Qt.AlignCenter)
-        self._empty_label.setFont(get_unified_font(11))
-        self._empty_label.setStyleSheet(f"color: {Colors.INPUT_PLACEHOLDER}; background: transparent; padding: 20px;")
-        main_layout.addWidget(self._empty_label)
-        self._empty_label.hide()
-
-        self.refresh_style()
-        self._select_format(self._selected_format)
+    def _fit(self):
+        width = min(616, max(300, self.width() - 28))
+        for label in (self._title, self._meta):
+            label.setMaximumWidth(width - (178 if width >= 432 else 62))
+        short = self.height() < 520
+        self._meta.setVisible(not short and bool(self._meta.text()))
+        self._head.setContentsMargins(22, 6 if short else 13, 16, 8 if short else 16)
+        self._body.setSpacing(6 if short else 10)
+        self._body.setContentsMargins(
+            16 if width < 405 else 22, 6 if short else 12, 16 if width < 405 else 22, 10 if short else 20
+        )
+        compact = width < 450
+        self._copy_btn.setText("复制" if compact else "复制文本")
+        self._compact = compact
+        self._update_actions()
+        self.widget.setFixedSize(width, min(618, max(290, self.height() - 36)))
+        self.widget.layout().activate()
 
     def refresh_style(self):
         Colors.refresh()
-        accent = Colors.TEXT_ACCENT
-        foreground = readable_text_on(accent, Colors.BUTTON_TEXT_ON_ACCENT, min_ratio=4.5)
-        self.setStyleSheet(f"""
-            QLabel, QPushButton, QToolButton {{ {get_font_family_css()} {font_size_css(13)} color: {Colors.TEXT_PRIMARY}; }}
-            QToolButton#sharePreviewToggle {{ border: none; padding: 2px; color: {Colors.TEXT_SECONDARY}; }}
-            QToolButton#sharePreviewToggle:hover {{ color: {Colors.TEXT_PRIMARY}; }}
-            QWidget#shareFormats {{ background: {Colors.HOVER_BG}; border-radius: 7px; }}
-            QPushButton {{ padding: 6px 10px; border: 1px solid {Colors.BORDER}; border-radius: 5px;
-                           background: transparent; }}
-            QPushButton:hover {{ background: {Colors.HOVER_BG}; }}
-            QPushButton#shareFormat {{ border-color: transparent; color: {Colors.TEXT_SECONDARY}; }}
-            QPushButton#shareFormat:checked {{ background: transparent; color: {Colors.TEXT_PRIMARY};
-                                               font-weight: 600; }}
-            QPushButton#shareFormat:focus {{ border-color: {Colors.BORDER_ACCENT}; }}
-            QPushButton#sharePrimary {{ background: {accent}; color: {foreground}; border-color: transparent;
-                                       font-weight: 600; }}
+        fg = readable_text_on(Colors.TEXT_ACCENT, Colors.BUTTON_TEXT_ON_ACCENT, min_ratio=4.5)
+        self.widget.setStyleSheet(
+            f"""
+            #dialogPanel {{ background: {Colors.CARD_BG_SOLID}; border: 1px solid {Colors.BORDER}; border-radius: 18px; }}
+            QLabel, QPushButton, QCheckBox, QLineEdit, QPlainTextEdit {{
+                {get_font_family_css()} {font_size_css(13)} color: {Colors.TEXT_PRIMARY}; background: transparent;
+            }}
+            QLabel#shareHeading {{ color: #a4f5ea; font-weight: 600; }}
+            QPushButton {{ padding: 9px 13px; border: 1px solid {Colors.BORDER}; border-radius: 9px; font-weight: 500; }}
+            QPushButton#closeShare {{ background: rgba(255,255,255,0.10); border: none; padding: 0; border-radius: 14px; }}
+            QPushButton#closeShare:hover {{ background: rgba(255,255,255,0.25); }}
+            QPushButton:hover {{ background: {Colors.HOVER_BG_STRONG}; }}
+            QPushButton:pressed {{ background: {Colors.SELECTED_BG}; }}
+            QPushButton#sharePrimary {{ background: {Colors.TEXT_ACCENT}; color: {fg}; border-color: transparent;
+                                        font-weight: 600; }}
+            QPushButton#sharePrimary:hover {{ border-color: {fg}; }}
+            QPushButton:focus {{ border-color: {Colors.BORDER_ACCENT}; }}
+            QPushButton:disabled, QPushButton#sharePrimary:disabled {{ color: {Colors.TEXT_MUTED};
+                                                                      background: {Colors.HOVER_BG}; }}
+            QListView, QPlainTextEdit, QLineEdit {{ background: transparent; border: 1px solid {Colors.BORDER};
+                                                     border-radius: 10px; padding: 2px; }}
+            QPlainTextEdit, QLineEdit {{ padding: 8px; }}
+        """
+            + get_unified_scrollbar_style(5)
+        )
+        self._title.setStyleSheet(f"{font_size_css(21)} color: #f5fffe; font-weight: 600;")
+        self._meta.setStyleSheet(f"{font_size_css(12)} color: #b7cfdc;")
+        self._all.setStyleSheet("font-weight: 600; spacing: 9px;")
+        light = theme_manager.is_light_theme()
+        ink = "#096c6c" if light else "#86eee0"
+        self._preview_ink = QColor(ink)
+        self._preview_toggle.setIcon(
+            (AppIcon.LEFT_ARROW if self._preview_toggle.isChecked() else AppIcon.VIEW).icon(color=self._preview_ink)
+        )
+        self._preview_toggle.setStyleSheet(f"""
+            QPushButton {{ color: {ink}; background: rgba(26, 179, 161, 0.13); border-radius: 15px;
+                           padding: 5px 13px; border: 1px solid transparent; font-weight: 600; }}
+            QPushButton:hover, QPushButton:checked {{ background: rgba(26, 179, 161, 0.23); }}
+            QPushButton:focus {{ border-color: {ink}; }}
+            QPushButton:disabled {{ color: {Colors.TEXT_MUTED}; background: {Colors.HOVER_BG}; }}
+        """)
+        self._last.setStyleSheet(f"""
+            QPushButton {{ padding: 5px 9px; border: 1px solid transparent; color: {Colors.TEXT_SECONDARY};
+                           border-radius: 15px; font-weight: 500; }}
+            QPushButton:hover {{ background: {Colors.HOVER_BG_STRONG}; color: {Colors.TEXT_PRIMARY}; }}
             QPushButton:focus {{ border-color: {Colors.BORDER_ACCENT}; }}
         """)
-        if self._header_label is not None:
-            self._header_label.setStyleSheet(
-                f"{get_font_family_css()} {font_size_css(14)} color: {Colors.TEXT_SECONDARY}; font-weight: 500;"
-            )
-        self._title.setStyleSheet(f"{font_size_css(16)} font-weight: 600;")
-        self._meta.setStyleSheet(f"{font_size_css(12)} color: {Colors.TEXT_MUTED};")
-        self._preview_area.setStyleSheet(
-            f"QScrollArea {{ border: none; background: {Colors.HOVER_BG}; border-radius: 6px; }}"
-            + get_unified_scrollbar_style(4)
-        )
-        self._preview_area.viewport().setAutoFillBackground(False)
-        self._preview_content.setStyleSheet(
-            f"color: {Colors.TEXT_SECONDARY}; background: transparent; padding: 0 12px;"
-        )
-        # 留白固定在视口两端，预览滚动时边缘仍有间距，首帧只显示完整行。
-        self._preview_area.setViewportMargins(0, 8, 0, 8)
-        self._preview_content.ensurePolished()
-        self._preview_area.setFixedHeight(self._preview_content.fontMetrics().lineSpacing() * 5 + 20)
-
-    def _toggle_preview(self, expanded: bool):
-        self._preview_toggle.setArrowType(Qt.DownArrow if expanded else Qt.RightArrow)
-        self._preview_area.setVisible(expanded)
-        if expanded:
-            self._update_preview()
-        self._sync_card_height()
-
-    def _sync_card_height(self):
-        """预览区显隐后按新内容高度重新展开外层卡片
-
-        SystemCardFrame 没有 heightChanged 信号，CardContainer 只在窗口 resize
-        或卡片整体显隐时重算高度；预览区展开/收起只改卡片内部布局，容器高度
-        会冻结在旧值（展开时卡片底部被裁，收起时留白）。
-
-        展开必须走 QTimer(0) 延迟：QBoxLayout 给每个 item 缓存 sizeHint，
-        同步 invalidate()/activate() 都不清该缓存，直接 _schedule_expand 时
-        _do_expand 读到的仍是旧高度（实测展开停在 219、收起停在 321）。
-        LayoutRequest 先于 timer(0) 投递，事件循环处理后再展开读到新值。
+        self._list.setStyleSheet(
+            f"""
+            QListView {{ border: 1px solid {Colors.DIVIDER_COLOR}; border-radius: 12px; padding: 2px;
+                         background: transparent; outline: none; }}
         """
-        self.updateGeometry()
-        w = self.parentWidget()
-        while w is not None:
-            lay = w.layout()
-            if lay is not None:
-                lay.invalidate()
-            if hasattr(w, "_schedule_expand"):
-                QTimer.singleShot(0, w._schedule_expand)
-                return
-            w = w.parentWidget()
+            + get_unified_scrollbar_style(5)
+        )
+        self._notice.setStyleSheet(f"{font_size_css(12)} color: {Colors.TEXT_SECONDARY};")
+        self._close.setIcon(AppIcon.CLOSE.icon(color=QColor("white")))
+        self._copy_btn.setIcon(AppIcon.COPY.icon())
+        self._save_btn.setIcon(AppIcon.DOWNLOAD.icon())
+        self._upload_btn.setIcon(AppIcon.LINK.icon(color=qcolor_from_token(fg)))
+        self.widget.ensurePolished()
+        self._list.doItemsLayout()
+        self._list.viewport().update()
 
-    def showEvent(self, event):
-        super().showEvent(event)
-        self._format_indicator.snap_to_active()
+    def _selection_count(self):
+        return sum(r.height() for r in self._list.selectionModel().selection())
 
-    def hideEvent(self, event):
-        self._format_indicator.reset()
-        super().hideEvent(event)
+    def _selected(self):
+        return sorted(i.row() for i in self._list.selectedIndexes())
 
-    def _select_format(self, fmt_id: str):
-        changed = self._selected_format != fmt_id
-        self._selected_format = fmt_id
-        guide = {
-            "json": "完整备份，可重新导入。包含内部上下文，请谨慎分享。",
-            "markdown": "适合复制或编辑，已隐藏内部提示。工具结果可能包含个人信息。",
-            "html": "可在浏览器中阅读。发布网页前请检查对话和工具结果。",
-        }
-        project = self._record.get("project")
-        self._meta.setText("  ·  ".join(filter(None, (project, guide[fmt_id]))))
-        if changed:
-            self._preview_area.verticalScrollBar().setValue(0)
-        button = self._format_btns[fmt_id]
-        button.setChecked(True)
-        self._format_indicator.move_to(button.geometry(), animate=changed and self.isVisible())
+    def _toggle_all(self):
+        if self._selection_count() == len(self._model.turns):
+            self._list.clearSelection()
+        else:
+            self._list.selectAll()
 
-        # HTML 走 EdgeOne 在线渲染，按钮语义与其它格式不同
-        self._upload_btn.setVisible(fmt_id == "html")
-        if self._upload_btn.isEnabled():
-            self._upload_btn.setIcon(get_icon("websearch" if fmt_id == "html" else "link"))
-            self._upload_btn.setText("发布网页" if fmt_id == "html" else "生成链接")
+    def _select_last(self):
+        index = self._model.index(len(self._model.turns) - 1)
+        self._list.selectionModel().setCurrentIndex(index, QItemSelectionModel.ClearAndSelect)
+        self._list.scrollToBottom()
 
-        self._empty_label.setVisible(not self._messages)
-        if self._preview_toggle.isChecked():
-            self._update_preview()
+    def _selection_changed(self):
+        self._revision += 1
+        self._update_actions()
 
-    def _update_preview(self):
-        if not self._messages:
-            self._preview_content.clear()
-            return
-        fmt_id = self._selected_format
-        try:
-            if fmt_id == "html":
-                message = next(_readable(self._messages), {})
-                self._preview_content.setText(_message_snippet(message, limit=200))
-            elif fmt_id == "markdown":
-                self._preview_content.setText(_preview_prefix(_markdown_sections(self._messages, self._record)))
-            else:
-                encoder = json.JSONEncoder(ensure_ascii=False, indent=2)
-                self._preview_content.setText(_preview_prefix(encoder.iterencode(self._record)))
-        except Exception as e:
-            self._preview_content.setText(f"生成预览失败: {e}")
+    def _update_actions(self):
+        total = len(self._model.turns)
+        count = self._selection_count()
+        compact = self._compact
+        preview = self._preview_toggle.isChecked()
+        self._all.setTristate(0 < count < total)
+        self._all.setCheckState(Qt.Unchecked if not count else Qt.Checked if count == total else Qt.PartiallyChecked)
+        self._all.setText(f"{count}/{total} 轮" if compact else f"已选 {count} / {total} 轮")
+        self._all.setToolTip("取消全选" if count == total else "全选")
+        self._all.setAccessibleName(self._all.toolTip() + "，" + self._all.text())
+        self._all.setEnabled(bool(total) and not preview)
+        self._last.setText("最后一轮" if compact else "仅最后一轮")
+        self._preview_toggle.setText("返回选择" if preview else "预览")
+        self._preview_toggle.setIcon((AppIcon.LEFT_ARROW if preview else AppIcon.VIEW).icon(color=self._preview_ink))
+        self._last.setVisible(total > 1 and not preview)
+        self._preview_toggle.setEnabled(bool(count))
+        self._copy_btn.setEnabled(bool(count))
+        self._upload_btn.setEnabled(bool(count) and not self._publishing)
+        published = self._published
+        active = published and published[0] == self._record.get("session_id")
+        self._url.setVisible(bool(active))
+        self._recopy.setVisible(bool(active))
+        url = published[1] if active else ""
+        if self._url.text() != url:
+            self._url.setText(url)
+            self._url.setCursorPosition(0)
+        text = "发布链接" if compact else "发布并复制链接"
+        notice = "链接通过 EdgeOne 发布，持有链接的人可在 30 分钟内查看。"
+        if active:
+            notice = f"上次发布了 {published[2]} 轮，链接在 {published[3]:%H:%M} 到期。更改选区后需重新发布。"
+            text = "重新发布"
+        if self._publishing:
+            text = "发布中…"
+        if not count:
+            notice = "请至少选择一轮对话。" if total else "没有可分享的对话，可在导出菜单中备份完整 JSON。"
+        self._upload_btn.setText(text)
+        self._notice.setText(notice)
+        if count == 1 and total > 1 and self._list.selectionModel().isSelected(self._model.index(total - 1)):
+            QTimer.singleShot(0, self._list.scrollToBottom)
 
-    def _get_export_text(self, fmt: str = None) -> str:
-        fmt = fmt or self._selected_format
-        if fmt == "markdown":
-            return _export_markdown(self._messages, self._record)
-        elif fmt == "json":
-            return _export_json(self._record)
-        elif fmt == "html":
-            return _export_html(self._messages, self._record)
-        return ""
+    def _release_snapshot(self):
+        # 弹窗会复用。关闭后仅保留链接和发布状态，不让长会话随主窗口常驻。
+        self._record_provider = None
+        self.set_messages({})
 
-    def set_record_provider(self, provider: Optional[Callable[[], Dict[str, Any]]]) -> None:
-        """设置导出前刷新记录的回调，避免分享卡片导出打开时的旧快照。"""
+    def set_record_provider(self, provider):
         self._record_provider = provider
 
-    def _refresh_record_for_export(self) -> None:
-        provider = self._record_provider
-        if not callable(provider):
+    def set_messages(self, record, title=""):
+        if self._preview_toggle.isChecked():
+            self._toggle_preview(False)
+        self._details.setChecked(False)
+        self._record = record or {}
+        messages = self._record.get("messages") or []
+        self._title.setText(self._record.get("title") or title or _get_session_title(messages))
+        meta = "   ·   ".join(
+            filter(None, (self._record.get("project"), str(self._record.get("last_time") or "")[:16]))
+        )
+        self._meta.setText(meta)
+        self._meta.setVisible(bool(meta) and self.height() >= 520)
+        self._model.reset_turns(_turns(messages))
+        self._list.selectAll()
+        self._list.scrollToTop()
+        self._selection_changed()
+
+    def _snapshot(self, fmt):
+        """刷新流式尾部。轮次变动时先要求重选，避免按旧序号分享另一段对话。"""
+        record = self._record
+        if self._record_provider:
+            try:
+                record = self._record_provider()
+            except Exception:
+                record = None
+            if not record or record.get("session_id") != self._record.get("session_id"):
+                self._show_info("对话已切换或读取失败，请重新打开分享。", "warning")
+                return None
+        if fmt == "json":
+            return record
+        if self._preview_record is not None:
+            return self._preview_record
+        turns = self._model.turns
+        if self._record_provider:
+            latest = _turns(record.get("messages") or [])
+            if len(latest) != len(turns) or any(
+                any(a.messages[0].get(k) != b.messages[0].get(k) for k in ("role", "_turn_id", "content"))
+                for a, b in zip(turns, latest)
+            ):
+                self.set_messages(record)
+                self._list.clearSelection()
+                self._show_info("对话已变化，请重新选择要分享的轮次。", "warning")
+                return None
+            turns = self._model.turns = latest
+            self._list.viewport().update()
+            self._record = record
+        selected = self._selected()
+        messages = list(_share_messages([turns[i] for i in selected], self._details.isChecked()))
+        if not messages:
+            self._show_info("所选轮次没有可分享的正文", "warning")
+            return None
+        title = record.get("title") if len(selected) == len(turns) else None
+        return {
+            "session_id": record.get("session_id", ""),
+            "title": title or _get_session_title(messages),
+            "message_count": len(selected),
+            "messages": messages,
+        }
+
+    def _toggle_preview(self, checked):
+        self._preview_record = self._snapshot("markdown") if checked else None
+        visible = self._preview_record is not None
+        self._preview_toggle.setChecked(visible)
+
+        self._details.setEnabled(not visible)
+        self._pages.setCurrentIndex(int(visible))
+        self._preview_parts = None
+        self._preview_content.clear()
+        if visible:
+            self._preview_parts = self._preview_chunks(self._preview_record)
+            self._more_preview()
+        self._update_actions()
+
+    @staticmethod
+    def _preview_chunks(record):
+        yield record["title"] + "\n", "title"
+        for msg in record["messages"]:
+            role = msg["role"]
+            name = {"user": "你", "assistant": "助手", "tool": f"工具 · {msg['name']}"}[role]
+            yield f"\n{name}    {_format_timestamp(msg)}\n", role
+            text = _content_to_plain(msg["content"])
+            for i in range(0, len(text), 3000):
+                yield text[i : i + 3000], ""
+            yield "\n", ""
+
+    def _more_preview(self, *_):
+        bar = self._preview_content.verticalScrollBar()
+        if not self._preview_parts or bar.maximum() - bar.value() > 5:
+            return
+        cursor = self._preview_content.textCursor()
+        cursor.movePosition(QTextCursor.End)
+        cursor.beginEditBlock()
+        size = 0
+        for part, role in self._preview_parts:
+            style = QTextCharFormat()
+            if role:
+                style.setFontWeight(QFont.DemiBold)
+                if role != "title":
+                    style.setForeground(
+                        qcolor_from_token(Colors.TEXT_ACCENT if role == "user" else Colors.TEXT_SECONDARY)
+                    )
+            cursor.insertText(part, style)
+            size += len(part)
+            if size > 6000:
+                break
+        else:
+            self._preview_parts = None
+        cursor.endEditBlock()
+
+    def _export_menu(self):
+        menu = ActionMenu(self)
+        for label, fmt, action in (
+            ("保存 Markdown 文件", "markdown", self._on_save_file),
+            ("保存 HTML 网页", "html", self._on_save_file),
+            ("复制 HTML 源码", "html", self._on_copy),
+        ):
+            item = menu.addAction(label)
+            item.setEnabled(bool(self._selection_count()))
+            item.triggered.connect(lambda checked, f=fmt, a=action: a(f))
+        menu.addSeparator()
+        menu.addAction("完整会话 · 含内部上下文").setEnabled(False)
+        menu.addAction("保存完整 JSON 备份").triggered.connect(lambda: self._on_save_file("json"))
+        menu.addAction("复制完整 JSON").triggered.connect(lambda: self._on_copy("json"))
+        menu.exec_once(self._save_btn.mapToGlobal(QPoint(0, -menu.sizeHint().height() - 6)))
+
+    @staticmethod
+    def _render(record, fmt):
+        if fmt == "json":
+            return _export_json(record)
+        if fmt == "html":
+            return _export_html(record["messages"], record)
+        return _export_markdown(record["messages"], record)
+
+    def _on_copy(self, fmt="markdown"):
+        if not (record := self._snapshot(fmt)):
             return
         try:
-            record = provider()
-        except Exception:
+            QApplication.clipboard().setText(self._render(record, fmt))
+        except Exception as exc:
+            self._show_info(f"复制失败：{exc}", "error")
             return
-        if isinstance(record, dict):
-            self.set_messages(record, record.get("title") or "")
+        # 用户在后台发布期间另行复制了文本，不用稍后返回的链接覆盖它。
+        self._revision += 1
+        self._show_info(
+            {"markdown": "已复制所选对话", "html": "已复制 HTML 源码", "json": "已复制完整 JSON"}[fmt], "success"
+        )
 
-    def set_messages(self, record: Dict, title: str = ""):
-        self._record = record or {}
-        self._messages = self._record.get("messages", []) or []
-        self._title.setText(self._record.get("title") or title or _get_session_title(self._messages))
-        self._select_format(self._selected_format)
-
-    def _on_copy(self):
-        self._refresh_record_for_export()
-        if not self._messages:
-            self._show_info("当前会话无消息", "warning")
+    def _on_save_file(self, fmt="markdown"):
+        record = self._snapshot(fmt)
+        if not record:
             return
-        text = self._get_export_text()
-        if not text:
-            self._show_info("内容为空", "warning")
+        title = record.get("title") or _get_session_title(record["messages"])
+        try:
+            default = _export_path(title, fmt)
+        except OSError as exc:
+            self._show_info(f"创建分享目录失败：{exc}", "error")
             return
-        QApplication.clipboard().setText(text)
-        self._show_info("已复制到剪贴板", "success")
-
-    def _on_save_file(self):
-        if not self._messages:
-            self._show_info("当前会话无消息", "warning")
-            return
-        fmt = self._selected_format
-        ext_map = {"markdown": "Markdown (*.md)", "json": "JSON (*.json)", "html": "HTML (*.html)"}
-        filter_str = ext_map.get(fmt, "All Files (*)")
-        ext = ".md" if fmt == "markdown" else f".{fmt}"
-        title = (self._record.get("title") or _get_session_title(self._messages) or "对话分享").strip()
-        safe_title = "".join(c for c in title if c not in r'<>:"/\|?*').rstrip(". ") or "对话分享"
-        shared_dir = base_paths.get_app_data_dir() / "share" / "sessions"
-        shared_dir.mkdir(parents=True, exist_ok=True)
-        default_path = str(shared_dir / f"{safe_title}_{datetime.now().strftime('%Y%m%d_%H%M%S')}{ext}")
-        path, _ = QFileDialog.getSaveFileName(self, "保存文件", default_path, filter_str)
+        filter_str = {"markdown": "Markdown (*.md)", "json": "JSON (*.json)", "html": "HTML (*.html)"}[fmt]
+        revision = self._revision
+        path, _ = QFileDialog.getSaveFileName(self, "保存文件", str(default), filter_str)
         if not path:
             return
         if not Path(path).suffix:
-            path += ext
-            if Path(path).exists():
-                from PyQt5.QtWidgets import QMessageBox
-
-                if QMessageBox.question(
-                    self, "替换文件", f"「{Path(path).name}」已存在，确定替换吗？",
-                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-                ) != QMessageBox.Yes:
-                    return
-        # 文件对话框打开期间流式输出可能继续。确认保存前重新读最新记录。
-        self._refresh_record_for_export()
-        if not self._messages:
-            self._show_info("当前会话无消息", "warning")
+            path += default.suffix
+            if (
+                Path(path).exists()
+                and QMessageBox.question(
+                    self,
+                    "替换文件",
+                    f"「{Path(path).name}」已存在，确定替换吗？",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                != QMessageBox.Yes
+            ):
+                return
+        if self._revision != revision:
+            self._show_info("分享内容已变化，请重新保存。", "warning")
             return
-        text = self._get_export_text(fmt)
-        if not text:
-            self._show_info("内容为空", "warning")
+        if self._record_provider and not (record := self._snapshot(fmt)):
             return
-        title = (self._record.get("title") or _get_session_title(self._messages) or "对话分享").strip()
-        count = len(self._messages) if fmt == "json" else sum(1 for _ in _readable(self._messages))
-        notify = _session_export_notice(self._record, count, title, fmt)
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(text)
-            self._show_info(f"已保存到 {path}", "success")
-            notify(path=path, url="")
-            # ── 自动打开文件夹并选中文件 ──
-            try:
-                if os.name == "nt":
-                    subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
-                elif sys.platform == "darwin":
-                    subprocess.Popen(["open", "-R", path])
-                else:
-                    folder = os.path.dirname(path)
-                    if folder:
-                        subprocess.Popen(["xdg-open", folder])
-            except Exception as open_err:
-                from loguru import logger
-
-                logger.debug(f"[ShareCard] 打开文件夹失败: {open_err}")
-        except Exception as e:
-            self._show_info(f"保存失败: {e}", "error")
+            Path(path).write_text(self._render(record, fmt), encoding="utf-8")
+        except Exception as exc:
+            self._show_info(f"保存失败：{exc}", "error")
+            return
+        self._show_info(f"已保存到 {path}", "success")
+        _session_export_notice(self._record, len(record["messages"]), title, fmt)(path=path, url="")
+        try:
+            if os.name == "nt":
+                subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", "-R", path])
+            else:
+                subprocess.Popen(["xdg-open", str(Path(path).parent)])
+        except OSError:
+            self._show_info("文件已保存，无法打开所在文件夹。", "warning")
 
     def _on_upload(self):
-        self._refresh_record_for_export()
-        if not self._messages:
-            self._show_info("当前会话无消息", "warning")
+        if self._publishing or not (record := self._snapshot("html")):
             return
-        text = self._get_export_text()
-        if not text:
-            self._show_info("内容为空，无法上传", "warning")
-            return
-        fmt = self._selected_format
-        ext_map = {"markdown": ".md", "json": ".json", "html": ".html"}
-        ext = ext_map.get(fmt, ".txt")
-
-        # 自动保存到 ~/.drifox/share/sessions/
+        title = record["title"]
         try:
-            shared_dir = base_paths.get_app_data_dir() / "share" / "sessions"
-            shared_dir.mkdir(parents=True, exist_ok=True)
-        except Exception as e:
-            self._show_info(f"创建分享目录失败: {e}", "error")
+            path = _export_path(title, "html")
+            worker = _EdgeOneDeployThread(record, path)
+        except Exception as exc:
+            self._show_info(f"准备发布失败：{exc}", "error")
             return
-
-        title = (self._record.get("title") or _get_session_title(self._messages) or "对话分享").strip()
-        safe_title = "".join(c for c in title if c not in r'<>:"/\|?*').rstrip(". ") or "对话分享"
-        filename = f"{safe_title}_{datetime.now().strftime('%Y%m%d_%H%M%S')}{ext}"
-        save_path = shared_dir / filename
-
+        self._publishing = True
+        self._upload_btn.setEnabled(False)
+        self._update_actions()
+        self._upload_thread = worker
+        notify = _session_export_notice(self._record, len(record["messages"]), title, "html")
+        finish = partial(
+            self._on_upload_finished,
+            notify,
+            path,
+            self._revision,
+            self._record.get("session_id"),
+            record["message_count"],
+        )
+        worker.finished_signal.connect(finish)
+        worker.finished.connect(worker.deleteLater)
         try:
-            save_path.write_text(text, encoding="utf-8")
-        except Exception as e:
-            self._show_info(f"保存分享文件失败: {e}", "error")
-            return
-
-        count = len(self._messages) if fmt == "json" else sum(1 for _ in _readable(self._messages))
-        notify = _session_export_notice(self._record, count, title, fmt)
-        html = fmt == "html"
-        if not html:
-            notify(path=str(save_path), url="")
-            self._show_info("文件已保存到本地。")
-            return
-        try:
-            worker = _EdgeOneDeployThread(text, title)
-
-            self._upload_btn.setEnabled(False)
-            self._upload_btn.setIcon(get_icon("执行中"))
-            self._upload_btn.setText("发布中…" if html else "上传中…")
-            self._upload_thread = worker
-            worker.finished_signal.connect(partial(self._on_upload_finished, notify, save_path, html))
-            worker.finished.connect(worker.deleteLater)
             worker.start()
-        except Exception as e:
-            self._on_upload_finished(notify, save_path, html, ("", str(e)))
+        except Exception as exc:
+            worker.deleteLater()
+            finish(("", str(exc)))
 
-    def _on_upload_finished(self, notify, save_path, html, result):
-        url, err = result
-        notify(path=str(save_path), url="" if err else url)
-        self._upload_btn.setEnabled(True)
-        self._select_format(self._selected_format)
-        if err:
-            action = "发布" if html else "上传"
-            self._show_info(f"{action}失败: {err}（文件已保存到本地）", "warning")
+    def _on_upload_finished(self, notify, path, revision, sid, count, result):
+        self._publishing = False
+        url, error = result
+        if path.is_file():
+            notify(path=str(path), url=url or "")
+        if sip.isdeleted(self):
             return
-        QApplication.clipboard().setText(url)
-        expiry = "（30 分钟内有效）" if html else ""
-        self._show_info(f"链接已复制到剪贴板{expiry}\n本地备份: {save_path.name}", "success")
+        if error or not url:
+            self._update_actions()
+            saved = f"（文件已保存到本地：{path.name}）" if path.is_file() else ""
+            self._show_info(f"发布失败：{error or '没有返回链接'}{saved}", "warning")
+            return
+        self._published = (sid, url, count, datetime.now() + timedelta(minutes=30))
+        self._expiry.start(30 * 60 * 1000)
+        self._update_actions()
+        if self.isVisible() and self._closing_result is None and revision == self._revision:
+            self._copy_link()
+        else:
+            self._show_info("网页已发布，可重新打开原对话的分享窗口复制链接。", "success")
+
+    def _expire_link(self):
+        self._published = None
+        self._update_actions()
+
+    def _copy_link(self):
+        if self._published and self._published[3] > datetime.now() and self._url.text():
+            self._revision += 1
+            QApplication.clipboard().setText(self._url.text())
+            self._show_info(f"已复制链接，有效期至 {self._published[3]:%H:%M}", "success")
+        else:
+            self._expire_link()
+            self._show_info("链接已过期，请重新发布。", "warning")
 
     def _show_info(self, message: str, level: str = "info"):
         from ...tab_manager_window import TabManagerWindow
@@ -1193,23 +1405,23 @@ class ShareCardContent(QWidget):
 
 
 class _EdgeOneDeployThread(QThread):
-    """后台线程：把 HTML 部署到 EdgeOne 匿名站点，避免点击"发布网页"后 UI 冻结。
-
-    finished_signal 携带 deploy_html 返回值 (url, err)，二者有且仅有一个非空。
-    """
+    """转换 Markdown、生成本地副本和发布均在后台执行。"""
 
     finished_signal = pyqtSignal(object)
 
-    def __init__(self, html_text, title, parent=None):
-        super().__init__(parent)
-        self._html_text = html_text
-        self._title = title
+    def __init__(self, record, path):
+        super().__init__()
+        self._record = record
+        self._path = path
 
     def run(self):
         try:
             from ....dependencies import deployer
 
-            self._result = deployer().deploy_html(self._html_text, self._title)
-        except Exception as e:
-            self._result = (None, str(e))
-        self.finished_signal.emit(self._result)
+            text = _export_html(self._record["messages"], self._record)
+            self._path.write_text(text, encoding="utf-8")
+            result = deployer().deploy_html(text, self._record["title"])
+        except Exception as exc:
+            result = (None, str(exc))
+        self._record = None
+        self.finished_signal.emit(result)

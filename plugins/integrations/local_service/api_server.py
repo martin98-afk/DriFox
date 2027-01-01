@@ -89,6 +89,8 @@ class LLMAPIService:
         )
         self._state_lock = threading.Lock()
         self._last_run: threading.Event | None = None
+        self._docs_request: threading.Event | None = None
+        self._requested_address: tuple[str, int] | None = None
         self.server = None
         self._running = False
         self._setup_routes()
@@ -255,7 +257,8 @@ class LLMAPIService:
             result = get_lock_screen_remote_manager().enable(
                 lock_now=lock_now, keep_display_on=keep_display_on
             )
-            return {"success": True, "status": result}
+            success = result["enabled"] and (not lock_now or result["lock_requested"])
+            return {"success": bool(success), "status": result}
 
         @self.app.post("/system/lock-remote/disable")
         async def lock_remote_disable():
@@ -281,13 +284,19 @@ class LLMAPIService:
     def start(self, background: bool = True):
         """启动服务"""
         with self._state_lock:
-            if self._running:
+            address = self.host, self.port
+            if self._running and self._requested_address == address:
                 return
+            # 旧服务可能尚在启动，或已经绑定了上一次选择的端口。
+            if self.server is not None:
+                self.server.should_exit = True
+                self.server = None
+            self._requested_address = address
             previous = self._last_run
             done = threading.Event()
             self._last_run = done
             self._running = True
-            args = previous, done, self.host, self.port
+            args = previous, done, *address
 
         if background:
             try:
@@ -310,7 +319,10 @@ class LLMAPIService:
             import asyncio
 
             import uvicorn
+            from starlette.routing import Route
 
+            # 内置接口只使用 HTTP 和 SSE。挂载子应用或额外的 WebSocket 路由时仍交给服务器判断。
+            http_only = all(isinstance(route, Route) for route in self.app.routes)
             config = uvicorn.Config(
                 self.app,
                 host=host,
@@ -318,6 +330,7 @@ class LLMAPIService:
                 log_level="info",
                 workers=1,
                 loop="asyncio",
+                ws="none" if http_only else "auto",
                 lifespan="off",
                 use_colors=False,
             )
@@ -369,40 +382,45 @@ def is_service_running() -> bool:
     return _llm_api_service is not None and _llm_api_service._running
 
 
-def _wait_local_port_ready(port: int, timeout: float = 3.0, interval: float = 0.1) -> bool:
-    """等待本地 HTTP 服务端口就绪（替代固定 sleep(1)，就绪即返回）
+def _open_when_ready(service: LLMAPIService, done: threading.Event) -> None:
+    """只为这一次启动打开文档。等待期间不占用界面线程，也不探测其他进程的端口。"""
+    import time
+    import webbrowser
 
-    Args:
-        port: 本地端口
-        timeout: 总超时（秒），主线程最坏阻塞上限
-        interval: 轮询间隔（秒）
-
-    Returns:
-        True = 端口已就绪；False = 超时（调用方仍打开浏览器，加载时可能已就绪）
-    """
-    import socket
-    import time as _time
-
-    deadline = _time.monotonic() + timeout
-    while _time.monotonic() < deadline:
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=interval):
-                return True
-        except OSError:
-            _time.sleep(interval)
-    return False
+    deadline = time.monotonic() + 3.0
+    try:
+        while not done.is_set():
+            with service._state_lock:
+                if service._last_run is not done or not service._running:
+                    return
+                server = service.server
+                if server is not None and server.started and not server.should_exit:
+                    port = server.config.port
+                    break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning("[GatewayLocal] 本地服务尚未启动完成，暂未打开文档")
+                return
+            done.wait(min(remaining, 0.05))
+        else:
+            return
+        webbrowser.open(f"http://localhost:{port}/docs")
+    finally:
+        with service._state_lock:
+            if service._docs_request is done:
+                service._docs_request = None
 
 
 def open_docs():
-    """打开 API 文档页面"""
-    if _llm_api_service and _llm_api_service._running:
-        import webbrowser
-        webbrowser.open(f"http://localhost:{_llm_api_service.port}/docs")
-    else:
-        start_llm_api_service()
-        # 🛡️ T4-TOP11：固定 sleep(1) → 轮询端口就绪（0.1s 间隔，就绪即打开）。
-        # 服务通常 <1s 就绪，平均等待远小于固定 1s 空等；3s 超时兜底（超时也
-        # 打开浏览器，加载时服务可能已就绪，与原先行为一致）。
-        _wait_local_port_ready(_llm_api_service.port)
-        import webbrowser
-        webbrowser.open(f"http://localhost:{_llm_api_service.port}/docs")
+    """打开当前端口的 API 文档，合并等待启动期间的重复点击。"""
+    service = ensure_service_running()
+    with service._state_lock:
+        done = service._last_run
+        if not service._running or done is None or service._docs_request is done:
+            return
+        service._docs_request = done
+        try:
+            threading.Thread(target=_open_when_ready, args=(service, done), daemon=True, name="local-api-docs").start()
+        except RuntimeError:
+            service._docs_request = None
+            raise

@@ -123,6 +123,10 @@ class WorkspacePageHost:
         from ..dependencies import teams
 
         sid = self._scope_id()
+        win = self._tab_window.get_current_window() if self._tab_window else None
+        projected = win.__dict__.get("_activation_team_scope") if win is not None else None
+        if projected is not None and projected[0] == sid:
+            return projected[1]
         if sid:
             tm = teams()
             if tm.is_team_member(sid):

@@ -99,7 +99,7 @@ def test_share_event_and_sync_follow_plugin_lifecycle(tmp_path, monkeypatch, fre
         fresh_registry.unload_plugin("share-history")
 
 
-def test_session_export_with_and_without_history(tmp_path, monkeypatch, fresh_registry):
+def test_session_export_with_and_without_history(tmp_path, monkeypatch, fresh_registry, qtbot):
     from unittest.mock import Mock
 
     from plugins.qt_frontend.widgets.cards.floating import share_card
@@ -108,23 +108,21 @@ def test_session_export_with_and_without_history(tmp_path, monkeypatch, fresh_re
     destination = tmp_path / "session.md"
     monkeypatch.setattr(share_card.QFileDialog, "getSaveFileName", lambda *_: (str(destination), ""))
     monkeypatch.setattr(share_card.subprocess, "Popen", Mock())
-    card = Mock(
-        _messages=[{"role": "user", "content": "message"}],
-        _record={"title": "Example", "session_id": "a"},
-        _selected_format="markdown",
-    )
-    card._get_export_text.return_value = "before"
-    share_card.ShareCardContent._on_save_file(card)
-    assert destination.read_text() == "before"
+    card = share_card.ShareCardContent()
+    qtbot.addWidget(card)
+    card.set_messages({"messages": [{"role": "user", "content": "before"}], "title": "Example", "session_id": "a"})
+    card._show_info = Mock()
+    card._on_save_file()
+    assert "before" in destination.read_text()
     history = tmp_path / "share" / "records.json"
     assert not history.exists()
 
     plugin = Path(__file__).resolve().parents[2] / "plugins" / "share-history"
     assert fresh_registry.load_plugin("share-history", plugin)
     try:
-        card._get_export_text.return_value = "after"
-        share_card.ShareCardContent._on_save_file(card)
-        assert destination.read_text() == "after"
+        card.set_messages({"messages": [{"role": "user", "content": "after"}], "title": "Example", "session_id": "a"})
+        card._on_save_file()
+        assert "after" in destination.read_text()
         (row,) = json.loads(history.read_bytes())
         assert (row["type"], row["ref_id"], row["file_path"]) == ("session", "a", str(destination))
     finally:
@@ -157,41 +155,55 @@ def test_project_export_reports_local_path(tmp_path, monkeypatch, share_file_pro
     assert row["extra_info"]["session_count"] == 1
 
 
-@pytest.mark.parametrize("fmt,stored_format", [("html", "html")])
 @pytest.mark.parametrize("outcome", ["success", "remote_error", "start_error"])
-def test_async_export_keeps_original_session(
-    tmp_path, monkeypatch, share_file_provider, qapp, fmt, stored_format, outcome
-):
+def test_async_export_keeps_original_session(tmp_path, monkeypatch, share_file_provider, qtbot, outcome):
     from unittest.mock import Mock
 
     from plugins.qt_frontend.widgets.cards.floating import share_card
 
     monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
     worker = Mock()
-    worker_class = "_EdgeOneDeployThread"
-    monkeypatch.setattr(share_card, worker_class, lambda *_: worker)
+    constructor = Mock(return_value=worker)
+    monkeypatch.setattr(share_card, "_EdgeOneDeployThread", constructor)
+    clipboard = Mock()
+    monkeypatch.setattr(share_card.QApplication, "clipboard", lambda: clipboard)
     if outcome == "start_error":
         worker.start.side_effect = RuntimeError("start failed")
-    card = Mock(_messages=[{}], _record={"title": "First", "session_id": "one", "project": "A"}, _selected_format=fmt)
-    card._on_upload_finished = MethodType(share_card.ShareCardContent._on_upload_finished, card)
-    card._get_export_text.return_value = "First"
-    share_card.ShareCardContent._on_upload(card)
+    card = share_card.ShareCardContent()
+    qtbot.addWidget(card)
+    card._show_info = Mock()
+    card.set_messages(
+        {"title": "First", "session_id": "one", "project": "A", "messages": [{"role": "user", "content": "First"}]}
+    )
+    card.show()
+    card._on_upload()
+    if outcome == "start_error":
+        assert "start failed" in card._show_info.call_args.args[0]
+        assert "已保存" not in card._show_info.call_args.args[0]
+        assert not share_file_provider.file_adapter.db.get_records()
+        assert card._upload_btn.isEnabled()
+        return
+    record, path = constructor.call_args.args
+    path.write_text(record["title"], encoding="utf-8")
     callback = worker.finished_signal.connect.call_args.args[0]
-    card._record = {"title": "Second", "session_id": "two", "project": "B"}
-    card._messages = [{}, {}]
+    card.set_messages(
+        {"title": "Second", "session_id": "two", "project": "B", "messages": [{"role": "user", "content": "Second"}]}
+    )
     link = "https://example.org/first" if outcome == "success" else ""
-    if outcome != "start_error":
-        callback((link, "" if link else "remote error"))
+    callback((link, "" if link else "remote error"))
+    clipboard.setText.assert_not_called()
+    assert not card._url.isVisible()
     if not link:
         assert "文件已保存到本地" in card._show_info.call_args.args[0]
     (row,) = share_file_provider.file_adapter.db.get_records()
-    assert (row["title"], row["ref_id"], row["format"]) == ("First", "one", stored_format)
+    assert (row["title"], row["ref_id"], row["format"]) == ("First", "one", "html")
     assert row["extra_info"] == {"project": "A", "msg_count": 1}
     assert row["upload_url"] == link
     assert Path(row["file_path"]).read_text() == "First"
 
 
 def test_local_export_delivers_event_on_gui_thread(tmp_path, monkeypatch, share_file_provider, qtbot):
+    import subprocess
     from unittest.mock import Mock
 
     from PyQt5.QtCore import QThread
@@ -204,7 +216,9 @@ def test_local_export_delivers_event_on_gui_thread(tmp_path, monkeypatch, share_
     qtbot.addWidget(card)
     monkeypatch.setattr(card, "_show_info", Mock())
     card.set_messages({"title": "Test", "messages": [{"role": "user", "content": "hello"}]})
-    card._select_format("json")
+    target = tmp_path / "archive.json"
+    monkeypatch.setattr("PyQt5.QtWidgets.QFileDialog.getSaveFileName", lambda *_: (str(target), ""))
+    monkeypatch.setattr(subprocess, "Popen", Mock())
     threads = []
     bus = UIEventBus.get_instance()
 
@@ -213,7 +227,7 @@ def test_local_export_delivers_event_on_gui_thread(tmp_path, monkeypatch, share_
 
     bus.subscribe("session.exported", received)
     try:
-        card._on_upload()
+        card._on_save_file("json")
         qtbot.waitUntil(lambda: bool(threads))
         assert threads == [card.thread()]
         (row,) = share_file_provider.file_adapter.db.get_records()

@@ -28,6 +28,26 @@ from .config import ConversationConfig, HookPolicy, PermissionStrategy
 from .core import ConversationCore
 from .execution import SessionExecution
 
+_RUNTIME_COMPONENTS = (
+    "hook_policies",
+    "loop_policies",
+    "model_adapters",
+    "serializers",
+    "stream_sinks",
+    "transports",
+)
+
+
+def _warm_runtime_components() -> None:
+    """独立会话会固定注册表版本；桌面进程不再预热模型运行时组件，进入回合前按需补齐。"""
+    try:
+        from ...dependencies import extensions_components
+
+        for component in _RUNTIME_COMPONENTS:
+            extensions_components.warmup_component(component, wait_done=True)
+    except Exception as e:  # noqa: BLE001 - 组件不可用时保留引擎原有告警与回退
+        logger.warning(f"[EngineSession] 运行时组件预热失败：{e}")
+
 
 @dataclass
 class ChatResult:
@@ -146,6 +166,8 @@ class EngineSessionImpl:
         self._hook_backend = backend
         if isinstance(permission_strategy, str):
             permission_strategy = PermissionStrategy(permission_strategy)
+
+        _warm_runtime_components()
 
         # 隔离的 ConversationCore：独立 SessionManager，不污染主窗口会话
         self._core = ConversationCore.create(

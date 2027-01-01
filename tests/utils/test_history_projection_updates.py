@@ -76,6 +76,7 @@ def test_projection_tracks_fallback_preview_and_message_count(manager, release_a
     sid = "session-4"
     store.save_session({"session_id": sid, "messages": _messages("2026-07-01 11:10:25"), "message_count": 1})
     manager._session_store = store
+    manager._use_sqlite = True
     initial = _read(manager)[0]
     assert manager.get_session_by_session_id(sid, cache_messages=False)["message_count"] == 1
     assert _read(manager)[0] is initial

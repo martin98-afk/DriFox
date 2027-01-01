@@ -18,7 +18,15 @@
 
 内置 `PluginChanged` Hook 只在工具新增、移除或定义变更时通知会话。通知列出来源和工具名，模型调用前通过 `tool_search` 查询最新参数。单独重载 UI、切换插件或改变 MCP 连接状态时，如果工具没有变化，会话保持静默。
 
+从插件市场安装工具后，关闭市场并新建对话即可使用新版本。切回原对话时，已有工具快照可以复用，无需清空历史。核对请求前缀时应同时比较工具定义、系统提示词和原消息。首次生成的 `AGENTS.md` 和再次读取时使用相同的首尾空白处理，文件本身保留末尾换行。上游缓存命中情况以服务商返回的用量为准。
+
 首个会话接收通知前记录工具快照。两次模型请求之间新加又撤回的工具不会单独触发提醒，移除原有工具则会通知模型停止调用。
+
+## 更新时保留 MCP 连接方式
+
+社区市场在校验新版清单后、替换插件目录前，按同一插件的同名服务合并连接方式。设置页同时写入的 `enabled` 和 `onDemand` 必须是有效布尔值。新版仍提供的服务保留原来的关闭或按需选择。只在服务定义没有变化时迁移常驻选择，启动审批仍然生效。已停用插件在原目录更新，不会因此启用。
+
+命令、参数、地址、环境变量和凭据均以新版文件为准。不会恢复已移除的服务，也不会修改新增服务的默认方式。首次安装、缺少配置、符号链接和格式错误的配置不参与迁移。迁移仅写入临时目录，替换失败可沿用原文件。
 
 ## 保存后没有看到变化时
 
@@ -162,6 +170,14 @@ export QT_QPA_PLATFORM=offscreen
 .venv/bin/python -m tools.verify_packaged_reload "$BUNDLE" --profile --migrate --chunks 400 --artifacts "$(mktemp -d)"
 .venv/bin/python -m tools.verify_marketplace_isolation "$COMMUNITY" --strict --artifacts "$(mktemp -d)" --cards game2048 breakout snake tetris memory-match minesweeper solitaire calendar sky-glide context-stats
 ```
+
+### 执行进程的启动预编译
+
+扫描插件期间，执行进程只预热编译器。扫描结束后，宿主先准备启用且允许加载的工具，再用剩余预算准备已启用的注册表组件。运行时入口文件为 4 KiB 到 1 MiB，整批共用 64 个文件和 2 MiB 源码的上限。目录枚举、线程创建或预编译失败时，加载器仍可按需编译。
+
+后台只准备代码。加载器仍按原顺序核对源码、执行入口和注册组件。启动结束或中途退出时，执行进程释放本批未使用的结果，随后完成的旧任务也不能把结果放回队列。桌面首窗的延迟回调会在窗口销毁时取消，同一回调最多恢复一次。
+
+回归见[工具和运行时预编译](../../tests/plugins/test_startup_tool_handoff.py)与[窗口启动和回收](../../tests/utils/test_startup_lifetime.py)。
 
 ## 在不兼容的类之间迁移
 
@@ -352,6 +368,16 @@ DRIFOX_TEST_CARD_ROOT=/path/to/isolated/plugins QT_QPA_PLATFORM=offscreen \
 正常启动复用发现缓存键中的目录和清单快照，移除签名里的目录时间后再加入覆盖和禁用设置。首次全扫也复用扫描前的目录版本。这样省掉一次目录遍历，启动后立即保存的新清单仍会被下次重扫发现。
 
 [服务入口测试](../../tests/plugins/test_system_publication.py)覆盖等长保存、注册期间改写、跨入口拒绝和显式停用。[流式对话验收](../../tools/verify_zero_stream.py)同时启动桌面与本机 IM 请求，故意漏掉会话命令，修复时新增服务，再修改同一窗口的输入框，检查请求总数、完整回复、会话和草稿。故障保护依赖宿主能够识别错误。成功注册的业务代码仍可能执行出错，插件自行发起的网络或磁盘操作无法自动撤回。见[计时与对照](../perf/perf-ledger.md#system-publication-20261227)。
+
+### 在发行包副本中验证流式热更新
+
+使用 [verify_packaged_reload.py](../../tools/verify_packaged_reload.py) 的 `--migrate` 选项，在离屏窗口里同时运行桌面、本机 IM 和新建后台会话。脚本将发行包复制到临时目录，通过副本的后台入口观察运行时版本。流缓冲由独立后台进程持有，迁移检查也在该进程内完成。它保存迁移前的对象句柄和正文，换代后逐一检查原句柄是否已切换到新类型、原文是否仍是新正文的前缀。正式应用无需增加观测接口。
+
+```bash
+PYTHONPATH=. QT_QPA_PLATFORM=offscreen .venv/bin/python tools/verify_packaged_reload.py dist/Drifox.app --artifacts /tmp/drifox-pack-check --migrate --chunks 120
+```
+
+验收目录内的 `metrics.json` 记录迁移、消息交付和主线程心跳。需要分析卡顿时加 `--profile`，再检查 `stalls.json`。该测试会主动中断临时插件进程，心跳指标包含这些故障和热更新的开销。
 
 ## 普通进程内服务的源码更新
 

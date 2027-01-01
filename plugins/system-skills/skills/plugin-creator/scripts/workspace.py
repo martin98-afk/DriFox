@@ -87,6 +87,8 @@ def _create(dest: Path, keys: list[str], title: str, position: str, ui: str) -> 
             "components": dict.fromkeys(keys, True),
             "capabilities": ["ui.slots"] if "ui" in keys and ui not in _FULL_WINDOW else [],
         }
+        if ui == "surface" and "ui" in keys:
+            manifest["capabilities"] = ["ui.surfaces"]
         if ui == "web-frontend":
             manifest["capabilities"] = [
                 "ui.slots",
@@ -123,6 +125,13 @@ def _check(dest: Path, ui: str, *, web=False) -> list[str]:
     if any(not isinstance(value, str) or not value.strip() for value in manifest["capabilities"]):
         raise ValueError("capabilities 只接受非空的能力名")
     keys = _components([k for k, v in manifest["components"].items() if v is True])
+    if ui == "surface" and (
+        "ui" not in keys
+        or "ui.surfaces" not in manifest["capabilities"]
+        or "ui_worker" in manifest
+        or "ui_process" in manifest
+    ):
+        raise ValueError("原位绘制需要进程内 ui 和 ui.surfaces")
     atomic = manifest.get("ui_atomic_layout", False)
     if atomic is not False and (
         atomic is not True
@@ -193,7 +202,7 @@ def workspace(
     drafts = base / "plugin-drafts"
     if drafts.resolve() != drafts:
         raise ValueError("草稿根目录不能是链接")
-    if ui in _FULL_WINDOW and components is None and action in {"guide", "create"}:
+    if (ui in _FULL_WINDOW or ui == "surface") and components is None and action in {"guide", "create"}:
         components = ["ui"]
     if action == "guide":
         if not components:
@@ -204,6 +213,8 @@ def workspace(
         if keys[0] == "ui" and ui in _FULL_WINDOW:
             guide = PACKAGE.parent / "ui-plugin-creator/references" / _FULL_WINDOW[ui]
             return guide.read_text(encoding="utf-8")
+        if keys[0] == "ui" and ui == "surface":
+            return (PACKAGE.parent / "ui-plugin-creator/references/surfaces.md").read_text(encoding="utf-8")
         if keys[0] == "ui" and ui == "web-list":
             guide = PACKAGE.parent / "ui-plugin-creator/references/webview-performance.md"
             return guide.read_text(encoding="utf-8")
@@ -251,10 +262,14 @@ def workspace(
         raise ValueError("草稿目录不能是链接")
     if action == "create":
         keys = _components(components)
+        if ui == "surface" and "ui" not in keys:
+            raise ValueError("原位绘制需要 ui 组件")
         if ui in _FULL_WINDOW and "ui" not in keys:
             raise ValueError("整窗接管需要 ui 组件")
         drafts.mkdir(mode=0o700, parents=True, exist_ok=True)
         _create(dest, keys, title or name, position, ui)
+        if ui == "surface":
+            return f"已创建 {dest}。编辑 ui/__init__.py 的绘制函数，用 ui=surface 执行 check 和 trial 查看实际窗口与绘制统计。"
         if ui in _FULL_WINDOW:
             if ui == "web-frontend":
                 return f"创建完成 {dest}。整窗命令 /{name.replace('-', '')}。已有会话桥接。需要设置、审批、插件页时按 guide 编辑草稿 .drifox-plugin/plugin.json 的 capabilities 数组即可，网页操作名无需逐项查询。直接写 ui/index.html 和可选 ui/designs.json，用 trial 或 compare 试运行。"
@@ -298,6 +313,11 @@ def workspace(
         except SyntaxError as exc:
             raise ValueError(f"{exc.filename} 第 {exc.lineno} 行 {exc.msg}") from exc
         if action == "trial":
+            if ui == "surface":
+                if keys != ["ui"] or steps:
+                    raise ValueError("原位试运行只接受纯 ui 草稿，不支持会话步骤")
+                script = PACKAGE / "scripts/surface_trial.py"
+                return runpy.run_path(str(script))["trial"](dest, PACKAGE.parents[3], report)
             if ui != "frontend" or keys != ["ui"]:
                 raise ValueError("trial 仅接受 ui=frontend 的纯界面草稿")
             script = PACKAGE / "scripts/frontend_trial.py"

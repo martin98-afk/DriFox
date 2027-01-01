@@ -633,6 +633,7 @@ class CardDockHandle(QWidget):
         self._start: QPoint | None = None
         self._preview: _DockPreview | None = None
         self._thumbnail: _DragCard | None = None
+        self._hidden_window: QWidget | None = None
         self.title = title or card.windowTitle() or card.accessibleName() or "移动插件"
         self.setFixedSize(48, 14)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
@@ -707,7 +708,22 @@ class CardDockHandle(QWidget):
                 self._sync_grip()
         if self._start is not None:
             if kind == QEvent.Type.WindowDeactivate and obj is self.window():
-                self._cancel()
+                if self._hidden_window is not obj:
+                    self._cancel()
+            elif self._hidden_window is not None and kind == QEvent.Type.MouseMove:
+                # 窗口隐藏后鼠标事件不再回到抓手，改由应用级过滤器接管落点跟踪。
+                if int(event.buttons() & Qt.MouseButton.LeftButton) == 0:
+                    self._cancel()
+                else:
+                    self._follow_drag(event.globalPos())
+                return True
+            elif (
+                self._hidden_window is not None
+                and kind == QEvent.Type.MouseButtonRelease
+                and event.button() == Qt.MouseButton.LeftButton
+            ):
+                self._finish_drag(event.globalPos())
+                return True
             elif (
                 kind in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress)
                 and isinstance(event, QKeyEvent)
@@ -810,55 +826,114 @@ class CardDockHandle(QWidget):
                 return
             self._preview = _DockPreview(host, self._home, allow_modify=self._allow_modify, allow_detach=True)
             self._thumbnail = _DragCard(host, card, self.title)
-        self._preview.point_at(event.globalPos())
-        if self._thumbnail is not None:
-            self._thumbnail.follow(
-                event.globalPos(), self._preview.target, self._preview.label_region, detached=self._preview.outside
-            )
+            self._hide_source_window(host)
+        self._follow_drag(event.globalPos())
 
     def mouseReleaseEvent(self, a0):
         if a0 is None:
             return
         event = a0
         if event.button() == Qt.MouseButton.LeftButton:
-            point = event.globalPos()
-            target = self._preview.point_at(point) if self._preview else ""
-            outside = self._preview is not None and self._preview.outside_window(point)
-            self._cancel(land=not outside)
-            if outside:
-                self.detachRequested.emit(point)
-            elif target == "destroy":
-                self.destroyRequested.emit()
-            elif target == "modify":
-                self.modifyRequested.emit()
-            elif target:
-                self.moveRequested.emit(target)
+            self._finish_drag(event.globalPos())
+
+    def _follow_drag(self, point: QPoint) -> None:
+        if self._preview is None:
+            return
+        self._preview.point_at(point)
+        if self._thumbnail is not None:
+            self._thumbnail.follow(
+                point, self._preview.target, self._preview.label_region, detached=self._preview.outside
+            )
+
+    def _hide_source_window(self, host) -> None:
+        """独立窗口作为拖拽源时先收起，避免盖住主窗口落点；松手或取消后恢复。"""
+        window = self.window()
+        if window is None or window is host or not window.isWindow():
+            return
+        try:
+            from ..plugin_window import PluginWindow
+        except Exception:
+            return
+        if not isinstance(window, PluginWindow):
+            return
+        self._hidden_window = window
+        window.hide()
+
+    def _finish_drag(self, point: QPoint) -> None:
+        target = self._preview.point_at(point) if self._preview is not None else ""
+        outside = self._preview is not None and self._preview.outside_window(point)
+        hidden = self._hidden_window
+        self._cancel(land=not outside, restore=False)
+        if outside:
+            self.detachRequested.emit(point)
+        elif target == "destroy":
+            self.destroyRequested.emit()
+            hidden = None
+        elif target == "modify":
+            self.modifyRequested.emit()
+        elif target:
+            self.moveRequested.emit(target)
+        if hidden is not None:
+            # 停靠/弹出成功时窗口已被移走内容、关闭或重新 present；只在仍持有内容时兜底恢复。
+            QTimer.singleShot(0, lambda: self._restore_orphaned_window(hidden))
+
+    @staticmethod
+    def _restore_window(window) -> None:
+        try:
+            if window is None or sip.isdeleted(window) or window.isVisible():
+                return
+            present = getattr(window, "present", None)
+            if callable(present):
+                present()
+            else:
+                window.show()
+                window.raise_()
+                window.activateWindow()
+        except RuntimeError:
+            pass
+
+    def _restore_orphaned_window(self, window) -> None:
+        try:
+            if window is None or sip.isdeleted(window) or not window.isHidden():
+                return
+            content = getattr(window, "_content", None)
+            if content is not None and not sip.isdeleted(content) and content.parentWidget() is window:
+                self._restore_window(window)
+        except RuntimeError:
+            pass
 
     def hideEvent(self, a0):
+        if self._hidden_window is not None:
+            # 随独立窗口一起隐藏是起拖动作本身，不能取消进行中的拖拽。
+            return
         self._cancel()
         self._keyboard_focus = self._near_top = False
         self._fade.stop()
         self._opacity = 0.0
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
 
-    def _cancel(self, *, land=True):
+    def _cancel(self, *, land=True, restore=True):
         if self._start is None:
             return
         self._start = None
+        preview, thumbnail = self._preview, self._thumbnail
+        self._preview, self._thumbnail = None, None
+        hidden = self._hidden_window
+        self._hidden_window = None
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
-        if self._preview is not None:
-            self._preview.hide()
-            self._preview.deleteLater()
-            self._preview = None
-        if self._thumbnail is not None:
+        if preview is not None:
+            preview.hide()
+            preview.deleteLater()
+        if thumbnail is not None:
             if land:
-                self._thumbnail.land()
+                thumbnail.land()
             else:
-                self._thumbnail.hide()
-                self._thumbnail.deleteLater()
-            self._thumbnail = None
+                thumbnail.hide()
+                thumbnail.deleteLater()
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self._sync_grip()
         self.update()
+        if restore and hidden is not None:
+            self._restore_window(hidden)

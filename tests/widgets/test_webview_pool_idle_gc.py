@@ -204,3 +204,23 @@ class TestIdleGc:
         assert timer.isActive() and 11_000 <= timer.interval() <= 12_000
         assert pool.acquire(light=True) is recent
         assert not timer.isActive()
+
+
+def test_large_chat_mapping_expires_early_without_retiming_normal_pages(pool, monkeypatch):
+    monkeypatch.delenv("DRIFOX_WEBVIEW_POOL_IDLE_SECONDS", raising=False)
+    small, large = _StubViewer(), _StubViewer()
+    large._frame_capacity = 2 * 1024 * 1024
+    assert pool.release(small) and pool.release(large)
+    assert pool._idle_gc_timer.interval() == 1000
+    large._pool_idle_since = small._pool_idle_since = time.time() - 2
+    pool._idle_gc()
+    assert pool.size() == 1 and pool.acquire() is small
+
+
+def test_large_page_keeps_explicit_idle_setting(pool, monkeypatch):
+    monkeypatch.setenv("DRIFOX_WEBVIEW_POOL_IDLE_SECONDS", "5")
+    page = _StubViewer()
+    page._frame_capacity = 2 * 1024 * 1024
+    assert pool.release(page)
+    assert pool._idle_gc_timer.interval() == _IDLE_GC_DELAY_MS
+    assert pool.acquire() is page and "_pool_large_frame" not in vars(page)

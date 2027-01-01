@@ -238,9 +238,9 @@ class Assistant:
 
 
 def _now_iso() -> str:
-    from datetime import datetime
+    from datetime import UTC, datetime
 
-    return datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 _ID_SAFE_RE = re.compile(r"[^a-z0-9_-]+")

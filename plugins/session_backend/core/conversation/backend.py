@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 import orjson as json
@@ -61,6 +61,45 @@ def _copy_message_data(value: Any, memo: dict[int, Any]) -> Any:
         field = item if type(item) is str else _copy_message_data(item, memo)
         result[name if type(name) is str else copy.deepcopy(name, memo)] = field
     return result
+
+
+def _runner_snapshot(session, sid: str, messages: list, project: str) -> dict:
+    # 会话级元数据（模型选择等）随会话落盘；_ 前缀临时态不持久化。
+    raw_meta = getattr(session, "metadata", None)
+    metadata = (
+        {k: v for k, v in raw_meta.items() if isinstance(k, str) and not k.startswith("_")}
+        if isinstance(raw_meta, dict)
+        else {}
+    )
+    team_meta = {}
+    try:
+        from ...dependencies import tools_team_members
+
+        team_meta = tools_team_members.session_team_meta(session) or {}
+    except Exception:
+        team_meta = {}
+
+    export_usage = getattr(session, "api_usage_dict", None)
+    usage = export_usage() if callable(export_usage) else {}
+    return {
+        "session_id": sid,
+        "messages": messages,
+        "title": str(getattr(session, "topic_summary", "") or getattr(session, "name", "") or "历史对话"),
+        "compaction_state": getattr(session, "compaction_state", {}) or {},
+        "compaction_cache": getattr(session, "compaction_cache", {}) or {},
+        "system_prompt": getattr(session, "system_prompt", "") or "",
+        "metadata": metadata,
+        "team_meta": team_meta,
+        "pin_on_first_save": getattr(session, "pin_on_first_save", False) is True,
+        "user_edited_title": getattr(session, "user_edited_title", False) is True,
+        "api_usage": usage if isinstance(usage, dict) else {},
+        "project": project,
+        "worktree_path": (
+            str(raw_meta.get("worktree_path") or "")
+            if isinstance(raw_meta, dict) and "worktree_path" in raw_meta
+            else None
+        ),
+    }
 
 
 def get_session_storage():
@@ -629,8 +668,16 @@ class ChatBackend:
         """优先由 UI 保存当前会话，后台会话则按 ID 走存储兜底。"""
         if getattr(session, "is_temp", False) is True:
             return True  # 临时会话以内存为准，不能为回执额外写历史。
-        persistor = self._internal_delivery_persistor
         session_id = str(getattr(session, "session_id", "") or "")
+        if session_id in self.__dict__.get("_logged_turns", ()):
+            writer = self.__dict__.get("_turn_writers", {}).get(session_id)
+            if writer is not None:
+                # 当前轮内的来信占位和回执都是本轮写入，不能让后续工具与回复失去版本归属。
+                return writer(self._save_internal_delivery, session, session_id)
+        return self._save_internal_delivery(session, session_id)
+
+    def _save_internal_delivery(self, session: ChatSession, session_id: str) -> bool:
+        persistor = self._internal_delivery_persistor
         if callable(persistor):
             try:
                 if persistor(session):
@@ -649,22 +696,52 @@ class ChatBackend:
         hook_event: str = "SessionSend",
         expected_session_id: str,
         subagent_mail: Optional[Dict[str, Any]] = None,
+        subagent_batch: list[dict] | None = None,
         team_mail: Optional[Dict[str, Any]] = None,
         reply_options: Optional[Dict[str, Any]] = None,
     ) -> bool:
-        """投递一条父会话内部 mailbox 消息。
+        """投递父会话内部消息，允许同一会话的子代理来信合并唤醒。
 
         这条链对应父子 agent 的 mailbox 语义。父 worker 忙时消息进入可靠
         hook 队列，由当前轮消费。父 worker 空闲时直接追加隐藏消息并同步
         持久化。显式提供 reply_options 时，在同一临界区内决定是否需要唤醒，
         避免重复通知开启两次回复，或投递前后的忙态变化使消息无人消费。
         """
-        delivery_id = str(event_id or "").strip()
         session_id = str(expected_session_id or "").strip()
-        body = str(text or "")
-        event = str(hook_event or "SessionSend").strip() or "SessionSend"
-        if not delivery_id or not session_id or not body.strip():
+        if not session_id:
             return False
+        from .message_content import invalidate_consolidate_cache
+        from .subagent_quote import QUOTE_HOOK_EVENTS, is_pending_mail, public_delivery, public_mail_content
+
+        # 批内仍是独立的隐藏消息，不能把问题拼成一封信，否则无法单独回答、去重或恢复。
+        first = dict(text=text, event_id=event_id, hook_event=hook_event, subagent_mail=subagent_mail)
+        items = {}
+        for entry in (first, *(subagent_batch or ())):
+            key = str(entry.get("event_id") or "").strip()
+            body = str(entry.get("text") or "")
+            event = str(entry.get("hook_event") or "SessionSend").strip() or "SessionSend"
+            raw = entry.get("subagent_mail")
+            mail = dict(raw) if isinstance(raw, dict) and raw else None
+            if not key or key in items or not body.strip():
+                return False
+            if subagent_batch and (event not in QUOTE_HOOK_EVENTS or not mail or reply_options is None):
+                return False
+            if mail or event in QUOTE_HOOK_EVENTS:
+                body, mail = public_mail_content(body, mail)
+            item = {
+                "role": "user", "content": body, "_hook_event": event,
+                "_delivery_id": key, "_delivery_session_id": session_id, "_hook_injected": True,
+            }
+            if mail:
+                mail["event_id"] = key
+                for flag in ("pending", "starts_reply", "reply_group"):
+                    mail.pop(flag, None)
+                item["_subagent_mail"] = mail
+            if event == "TeamMail" and team_mail:
+                from .message_content import team_mail_envelope
+
+                item["_team_mail"] = team_mail_envelope(team_mail)
+            items[key] = item
 
         with self._internal_delivery_lock:
             # [统一会话] 按 session_id 定位目标会话：并发对话下子代理结果可投给
@@ -678,126 +755,94 @@ class ChatBackend:
                 return False
 
             existing = session.messages
-            previous = next(
-                (m for m in reversed(existing) if isinstance(m, dict) and m.get("_delivery_id") == delivery_id
-                 and m.get("_hook_injected") is True), None
-            )
-            previous_mail = previous.get("_subagent_mail") if previous else None
-            pending = isinstance(previous_mail, dict) and previous_mail.get("pending")
             busy = self._internal_delivery_is_busy(session_id)
-            if previous is not None and not pending:
-                # 旧库消息可能刚由 normalize_message 迁移到内存，原始 DB
-                # 仍没有内部身份字段。对重复 delivery 做一次同步保存，
-                # 让收件箱下一拍能够确认，而不是永久 hold_live。
+            previous = {
+                m["_delivery_id"]: m for m in existing
+                if isinstance(m, dict) and m.get("_hook_injected") is True and m.get("_delivery_id") in items
+            }
+            # 旧库回执可能刚迁移到内存。只补存已读消息，不能因此重发同批其他来信。
+            read = {key for key, message in previous.items() if not is_pending_mail(message)}
+            if read:
                 try:
-                    persisted = self._persist_internal_delivery(session)
+                    if not self._persist_internal_delivery(session):
+                        return False
                 except Exception as exc:  # noqa: BLE001 - 保留收件箱重试
                     logger.warning(f"[ChatBackend] 既有 mailbox 消息迁移保存失败: {exc}")
                     return False
-                if not persisted:
-                    return False
-                self._internal_delivery_pending.discard(delivery_id)
+                self._internal_delivery_pending.difference_update(read)
+                for key in read:
+                    del items[key]
+            retry = {key for key in items if key in previous or key in self._internal_delivery_pending}
+            if retry:
+                # 接管上次排空之后到达或启动失败的占位。用户主动停止的消息留待下次真实输入。
+                deferred = retry if busy or reply_options is None else self.deferred_mail(session_id)
+                for key in retry & deferred:
+                    del items[key]
+                for key in retry - deferred:
+                    self._take_pending_delivery(session_id, key)
+                    self._internal_delivery_pending.discard(key)
+                    if key in previous:
+                        existing.remove(previous[key])
+                        invalidate_consolidate_cache(existing)
+                        session.bump_messages_version()
+            if not items:
                 return True
-            if pending or delivery_id in self._internal_delivery_pending:
-                if busy or reply_options is None:
-                    return True
-                # 最后一次排空之后才入队，或原进程在写入占位后退出。此时由空闲会话接手。
-                if delivery_id in self.deferred_mail(session_id):
-                    return True
-                self._take_pending_delivery(session_id, delivery_id)
-                self._internal_delivery_pending.discard(delivery_id)
-                if pending:
-                    from .message_content import invalidate_consolidate_cache
 
-                    existing.remove(previous)
-                    invalidate_consolidate_cache(existing)
-                    session.bump_messages_version()
+            delivery_id = next(iter(items))
+            if not busy:
+                for key, item in items.items():
+                    if mail := item.get("_subagent_mail"):
+                        if key == delivery_id:
+                            mail["starts_reply"] = True
+                        else:
+                            mail["reply_group"] = delivery_id
 
-            def notify_subscribers(item):
+            def notify_subscribers():
                 service = getattr(self, "_service", None)
                 if service is None:
                     return
-                from ...dependencies import event_types as ev
-                from .subagent_quote import public_delivery
+                for message in items.values():
+                    payload = public_delivery(message)
+                    if payload is not None:
+                        if busy:
+                            payload["pending"] = True
+                        service.publish(session_id, ev.SUBAGENT_MAIL_DELIVERED, {"payload": payload})
 
-                payload = public_delivery(item)
-                if payload is not None:
-                    if busy:
-                        payload["pending"] = True
-                    service.publish(session_id, ev.SUBAGENT_MAIL_DELIVERED, {"payload": payload})
+            def append_message(message):
+                extra = {}
+                if mail := message.get("_subagent_mail"):
+                    # 预写只保证可恢复。正式阅读位置由工作线程或空闲会话接手时确定。
+                    extra["_subagent_mail"] = {**mail, "pending": True} if busy or reply_options is not None else mail
+                if message.get("_team_mail"):
+                    extra["_team_mail"] = message["_team_mail"]
+                session.add_user_message(
+                    message["content"], _hook_event=message["_hook_event"], _delivery_id=message["_delivery_id"],
+                    _hook_injected=True, **extra,
+                )
 
-            clean_mail = dict(subagent_mail) if isinstance(subagent_mail, dict) and subagent_mail else None
-            # 热重载前已产生的旧回信也可能尚在收件箱中，入队和预写必须用同一份正文。
-            if clean_mail or event in ("SubAgentFinished", "SubAgentMessage"):
-                from .subagent_quote import public_mail_content
-
-                body, clean_mail = public_mail_content(body, clean_mail)
-            if event == "TeamMail" and team_mail:
-                from .message_content import team_mail_envelope
-
-                team_mail = team_mail_envelope(team_mail)
-            else:
-                team_mail = None
-            mail_item = {
-                "role": "user",
-                "content": body,
-                "_hook_event": event,
-                "_delivery_id": delivery_id,
-                "_delivery_session_id": session_id,
-                "_hook_injected": True,
-                **({"_subagent_mail": clean_mail} if clean_mail else {}),
-                **({"_team_mail": team_mail} if team_mail else {}),
-            }
-            if clean_mail:
-                clean_mail.pop("pending", None)
-                clean_mail["event_id"] = delivery_id
-                # 忙时由工作线程在工具边界内联消费。空闲时单独续轮，引用应属于新回复。
-                if not busy:
-                    clean_mail["starts_reply"] = True
-                else:
-                    clean_mail.pop("starts_reply", None)
             if busy:
-                accepted = _put_hook_message(self._hook_message_queue, dict(mail_item))
-                if accepted:
-                    if clean_mail:
-                        # 预写只保证可恢复，不决定显示位置。worker 在工具或正文结束后
-                        # 消费独立的队列项，以相同投递号替换占位并确定实际阅读顺序。
-                        try:
-                            session.add_user_message(
-                                body,
-                                _hook_event=event,
-                                _delivery_id=delivery_id,
-                                _hook_injected=True,
-                                _subagent_mail={**clean_mail, "pending": True},
-                            )
-                            if not self._persist_internal_delivery(session):
-                                # 内存占位仍不可见。最后一次排空恰好错过时，下一拍无需等待租约到期。
-                                logger.debug("[ChatBackend] 内部消息占位未保存，保留队列与收件箱")
-                        except Exception as exc:  # noqa: BLE001
-                            logger.debug(f"[ChatBackend] busy prewrite session failed: {exc}")
-                    self._internal_delivery_pending.add(delivery_id)
-                    if len(self._internal_delivery_pending) > 2048:
-                        self._internal_delivery_pending = set(list(self._internal_delivery_pending)[-1024:])
-                    notify_subscribers(mail_item)
-                return accepted
+                for key, item in items.items():
+                    if not _put_hook_message(self._hook_message_queue, dict(item)):
+                        return False
+                    self._internal_delivery_pending.add(key)
+                if len(self._internal_delivery_pending) > 2048:
+                    self._internal_delivery_pending = set(list(self._internal_delivery_pending)[-1024:])
+                try:
+                    if any("_subagent_mail" in item for item in items.values()):
+                        for item in items.values():
+                            append_message(item)
+                        if not self._persist_internal_delivery(session):
+                            logger.debug("[ChatBackend] 内部消息占位未保存，保留队列与收件箱")
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(f"[ChatBackend] busy prewrite session failed: {exc}")
+                notify_subscribers()
+                return True
 
             before_len = len(existing)
             try:
-                add_kwargs = {"_team_mail": team_mail} if team_mail else {}
-                if clean_mail:
-                    # 先保存未读占位。启动被拒或在启动前退出时，磁盘上不能出现虚假的已读记录。
-                    add_kwargs["_subagent_mail"] = (
-                        {**clean_mail, "pending": True} if reply_options is not None else clean_mail
-                    )
-                session.add_user_message(
-                    body,
-                    _hook_event=event,
-                    _delivery_id=delivery_id,
-                    _hook_injected=True,
-                    **add_kwargs,
-                )
-                persisted = self._persist_internal_delivery(session)
-                if not persisted:
+                for item in items.values():
+                    append_message(item)
+                if not self._persist_internal_delivery(session):
                     raise OSError("内部 mailbox 消息未确认落库")
             except Exception as exc:  # noqa: BLE001 - 失败必须回滚，收件箱稍后重试
                 del existing[before_len:]
@@ -807,27 +852,29 @@ class ChatBackend:
                 return False
 
             if reply_options is not None:
-                if clean_mail:
-                    # 工作线程与前端只能读到正式消息。另建一份，避免修改存储层持有的浅快照。
-                    self._set_mail_pending(session, delivery_id, False)
+                # 首封标记回复边界。所有来信必须在构建本轮模型请求前一起可见。
+                for key in items:
+                    self._set_mail_pending(session, key, False)
+                head = items[delivery_id]
                 try:
                     started = self.send_to_session(
-                        session_id, body, session=session, **reply_options,
-                        _hook_event=event, _delivery_id=delivery_id, _hook_injected=True,
+                        session_id, head["content"], session=session, **reply_options,
+                        _hook_event=head["_hook_event"], _delivery_id=delivery_id, _hook_injected=True,
                     )
                 except Exception as exc:  # noqa: BLE001 - 保留收件箱重试
                     logger.warning(f"[ChatBackend] 内部消息启动失败: {exc}")
                     started = None
                 if not started:
-                    self._set_mail_pending(session, delivery_id, True)
+                    for key in items:
+                        self._set_mail_pending(session, key, True)
                     return False
-                if clean_mail:
+                if "_subagent_mail" in head:
                     # 已启动后即使保存失败也不能再次发送。收件箱等到落盘再确认。
                     try:
                         self._persist_internal_delivery(session)
                     except Exception as exc:  # noqa: BLE001 - 保留实时事件，等待空闲补存
                         logger.warning(f"[ChatBackend] 内部消息回执保存失败: {exc}")
-            notify_subscribers(mail_item)
+            notify_subscribers()
             return True
 
     def mark_mail_answered(self, session_id: str, delivery_id: str) -> None:
@@ -1484,6 +1531,8 @@ class ChatBackend:
                 pass
         self._end_approval(session_id)
         self.__dict__.get("_retry_tails", {}).pop(session_id, None)
+        self.__dict__.get("_turn_writers", {}).pop(session_id, None)
+        self.__dict__.setdefault("_logged_turns", set()).discard(session_id)
         runner = self._session_runners.pop(session_id, None)
         if runner is None:
             return
@@ -1535,7 +1584,7 @@ class ChatBackend:
             svc = self._service_instance()
             runner = SessionRunner(sid, session, engine, svc)
             runner.queue_drop_sink = self._on_ui_session_event
-            runner.bind_callbacks = self._install_session_bridge
+            runner.bind_callbacks = self._install_request_bridge
             if getattr(self, "_api_session_id", "") == sid:
                 runner.exclusive_request_id = self._api_request_id
             self._session_runners[sid] = runner
@@ -1689,6 +1738,7 @@ class ChatBackend:
         """已确认移除后，撤销订阅、运行时、所有权和仅属该会话的内存数据。"""
         if not sid:
             return
+        self.__dict__.get("_retained_temp_sessions", {}).pop(sid, None)
         if self._ui_session_id == sid:
             self._bind_ui_subscription("")
             self._ui_session_id = ""
@@ -1811,7 +1861,25 @@ class ChatBackend:
         if runner is not None:
             self._owned_session_ids.add(str(session_id))
             return runner.session
-        return None
+        retained = self.__dict__.get("_retained_temp_sessions", {}).get(session_id)
+        return retained[0] if retained and retained[0].is_temp else None
+
+    def _retain_current_temp_session(self):
+        """临时会话正文由连接持有，仅在内存中保留，绝不进入历史存储。"""
+        session = self.get_current_session() if self._session_manager is not None else None
+        if session is None or not session.is_temp:
+            return
+        from .message_content import _is_hook_message
+
+        sid = session.session_id
+        if not (self._is_session_pinned(sid) or any(
+            m.get("role") in ("user", "assistant", "tool") and not _is_hook_message(m)
+            for m in session.messages
+        )):
+            return
+        path = self.tool_resources.get_workdir() if self.tool_resources else None
+        if path:
+            self.__dict__.setdefault("_retained_temp_sessions", {})[sid] = (session, str(path))
 
     def owns_session(self, session_id: str) -> bool:
         """判断会话是否由此 backend 接管，包含 runner 被回收后的会话。"""
@@ -1869,6 +1937,9 @@ class ChatBackend:
             if path:
                 return str(path)
 
+        retained = self.__dict__.get("_retained_temp_sessions", {}).get(sid)
+        if retained and retained[0].is_temp and os.path.isdir(retained[1]):
+            return retained[1]
         session = self._session_by_id(sid)
         metadata = getattr(session, "metadata", None)
         if isinstance(metadata, dict):
@@ -1975,6 +2046,12 @@ class ChatBackend:
             pass
         return engine
 
+    def _install_request_bridge(self, session_id: str, engine) -> None:
+        # 只在 runner 开始新请求时换代。切换窗口也会重装回调，但仍然属于同一轮。
+        self.__dict__.get("_turn_writers", {}).pop(session_id, None)
+        self.__dict__.setdefault("_logged_turns", set()).discard(session_id)
+        self._install_session_bridge(session_id, engine)
+
     def _install_session_bridge(self, session_id: str, engine) -> None:
         """给会话引擎装会话回调：服务桥（总是）+ 当前 UI 绑定会话的 UI 回调。
 
@@ -1985,6 +2062,8 @@ class ChatBackend:
         if not callable(set_cb):
             return
         names = self._service_bridge_events() | set(self._ui_callbacks_wrapped)
+        if getattr(self._history_manager, "writes_message_log", False) is True:
+            names |= {"tool_checkpoint"}
         for name in names:
             try:
                 set_cb(name, self._make_session_callback(name, session_id, engine))
@@ -1996,7 +2075,8 @@ class ChatBackend:
         runner = self._session_runners.get(session_id)
         gate = getattr(runner, "interjections", None)
         # 角色切换等会话级操作在回合结束后也必须可用。
-        request_id = gate.request_id if gate is not None and name in self._service_bridge_events() else ""
+        tracked = name == "tool_checkpoint" or name in self._service_bridge_events()
+        request_id = gate.request_id if gate is not None and tracked else ""
         bridge = self._make_service_bridge(name, session_id, request_id)
 
         def still_bound():
@@ -2014,6 +2094,8 @@ class ChatBackend:
                 return None
             if request_id and not self._service_instance().is_current_request(session_id, request_id):
                 return None
+            if name == "tool_checkpoint":
+                return self._checkpoint_runner_tools(session_id, *args)
             result = bridge(*args, **kwargs)
             # 同步订阅者可能已派发下一轮。正常结束的原轮已释放运行槽，仍需按绑定身份收尾。
             if not still_bound():
@@ -2128,6 +2210,28 @@ class ChatBackend:
         except Exception:  # noqa: BLE001 - a missing id makes the terminal event unsafe to publish
             return ""
 
+    def _checkpoint_runner_tools(self, session_id: str, messages: list, still_pending=None) -> None:
+        """在下一段流式回复写入前提交已配对的工具批次，不触发界面收尾。"""
+        if session_id not in self.__dict__.get("_logged_turns", ()):
+            return
+        runner = self._session_runners.get(session_id)
+        session = getattr(runner, "session", None)
+        if session is None or session.is_temp or not messages:
+            return
+        from .message_merge import merge_worker_messages
+
+        merged = merge_worker_messages(messages, session.messages)
+        if still_pending is not None:
+            # 仅写恢复副本，不让部分结果进入当前模型上下文、工具进度或界面收尾。
+            snapshot = _runner_snapshot(session, session_id, merged, self.get_session_project(session_id))
+            snapshot["_turn_write"] = self.__dict__.get("_turn_writers", {}).get(session_id)
+            if still_pending():
+                self._write_runner_session_snapshot(self._history_manager, snapshot)
+            return
+        session.set_messages(merged, preserve_compaction=False)
+        # 异步排队会把下一段正文追加到旧版上，随后本次快照提交会清掉这些新片段。
+        self._persist_runner_session(session)
+
     def _handle_runner_event(self, session_id: str, name: str, args: tuple, *, request_id: str = "") -> None:
         """会话 runner 引擎的无头收尾（后台会话不经过主窗口 UI 回调）。
 
@@ -2170,15 +2274,33 @@ class ChatBackend:
                             partial[field] = (partial.get(field) or "").removesuffix(suffix)
                     session.bump_messages_version()
             return
-        if name == "user_added":
-            if durable and not session.is_temp and session.messages:
-                # 引擎写入提问后立即建立日志基线。前端即使还没有收到通知，也能恢复本轮。
-                self._persist_runner_session(session)
+        if (
+            durable
+            and name in ("user_added", "messages_updated", "stream_started")
+            and not session.is_temp
+            and session.messages
+        ):
+            writers = self.__dict__.setdefault("_turn_writers", {})
+            # 空闲时收到的来信已预写。执行端复用该输入，不会再发 user_added。
+            last = session.messages[-1]
+            prewritten = (
+                request_id
+                and session_id not in writers
+                and isinstance(last, dict)
+                and (last.get("_delivery_id") or last.get("_team_mail"))
+            )
+            if name == "user_added" or prewritten:
+                begin = getattr(type(history), "begin_turn_write", None)
+                writers[session_id] = begin(history, session_id) if callable(begin) else None
+                if name == "user_added":
+                    self._persist_runner_session(session, from_turn=True)
                 self.__dict__.setdefault("_logged_turns", set()).add(session_id)
+        if name == "user_added":
             return
         if (
             name in ("content_received", "reasoning_content_received")
             and durable
+            and history is not None
             and session_id in self.__dict__.get("_logged_turns", ())
         ):
             piece = str(args[0] or "") if args else ""
@@ -2187,9 +2309,12 @@ class ChatBackend:
                 model = session.metadata.get("model") or {}
                 pending = tails.pop(session_id, None)
                 options = {"replace_tail": pending[1]} if pending and pending[0] == request_id else {}
-                history.append_stream_part(
-                    session_id, field, piece, model.get("model_name", ""), model.get("config_id", ""), **options
-                )
+                part = (session_id, field, piece, model.get("model_name", ""), model.get("config_id", ""))
+                writer = self.__dict__.get("_turn_writers", {}).get(session_id)
+                if writer is None:
+                    history.append_stream_part(*part, **options)
+                else:
+                    writer(history.append_stream_part, *part, **options)
             return
         if name in ("stream_finished", "error"):
             self.__dict__.setdefault("_logged_turns", set()).discard(session_id)
@@ -2250,7 +2375,7 @@ class ChatBackend:
             session.set_messages(self._stamp_runner_elapsed(runner, merged), preserve_compaction=False)
             if foreground:
                 if durable:
-                    self._persist_runner_session(session, asynchronous=True)
+                    self._persist_runner_session(session, asynchronous=True, from_turn=True)
                 return
         else:
             # 只有最终正文时仍需记录本轮耗时。
@@ -2261,12 +2386,25 @@ class ChatBackend:
         terminal_event = name if name in ("stream_finished", "error") else ""
         if terminal_event:
             self._runner_partial_persist_at.pop(session_id, None)
-        self._persist_runner_session(session, asynchronous=True, terminal_event=terminal_event, request_id=request_id)
-        if terminal_event:
+            # 同步收尾回调可以直接启动下一轮，先结束旧计时，避免回调返回后覆盖新起点。
             try:
                 runner._run_started_at = None
             except Exception:  # noqa: BLE001 - 测试替身可能不可写
                 pass
+        try:
+            self._persist_runner_session(
+                session, asynchronous=True, terminal_event=terminal_event, request_id=request_id, from_turn=True
+            )
+        except Exception:
+            # 扩展字段的复制或导出也可能失败。沿用写入失败时的收尾规则，等待已排队的进度写完。
+            if terminal_event:
+                if durable:
+                    self._queue_runner_session_persist(
+                        history, {"session_id": session_id, "ticket": None}, (terminal_event, request_id)
+                    )
+                else:
+                    self._runner_persistence_finished.emit(session_id, terminal_event, request_id)
+            raise
 
     @staticmethod
     def _stamp_runner_run_start(runner) -> None:
@@ -2315,7 +2453,13 @@ class ChatBackend:
         self._session_terminal_with_request = include_request_id
 
     def _persist_runner_session(
-        self, session, *, asynchronous: bool = False, terminal_event: str = "", request_id: str = "",
+        self,
+        session,
+        *,
+        asynchronous: bool = False,
+        terminal_event: str = "",
+        request_id: str = "",
+        from_turn: bool = False,
     ) -> None:
         """保存 runner 会话快照，SQLite 历史由单一后台队列串行落盘。"""
         hm = self._history_manager
@@ -2327,62 +2471,34 @@ class ChatBackend:
                 self._runner_persistence_finished.emit(sid, terminal_event, request_id)
             return
 
-        messages = list(getattr(session, "messages", None) or [])
-        if not messages:
-            if terminal_event:
-                self._runner_persistence_finished.emit(sid, terminal_event, request_id)
-            return
+        # 获取消息、用量和项目时都可能重入保存，必须在读取第一项之前确定快照顺序。
+        queued = asynchronous and getattr(hm, "writes_message_log", False) is True
+        staging = queued and callable(getattr(type(hm), "stage_snapshot", None))
+        # 收尾消息可能晚于 stream_finished。空闲时插件主动保存则已与上一轮无关。
+        writer = None
+        if from_turn or sid in self.__dict__.get("_logged_turns", ()):
+            writer = self.__dict__.get("_turn_writers", {}).get(sid)
+        with hm.stage_snapshot(sid) if staging else nullcontext() as activate:
+            messages = list(getattr(session, "messages", None) or [])
+            if not messages:
+                if terminal_event:
+                    self._runner_persistence_finished.emit(sid, terminal_event, request_id)
+                return
 
-        # 会话级元数据（模型选择等）随会话落盘；_ 前缀临时态不持久化。
-        raw_meta = getattr(session, "metadata", None)
-        metadata = (
-            {k: v for k, v in raw_meta.items() if isinstance(k, str) and not k.startswith("_")}
-            if isinstance(raw_meta, dict)
-            else {}
-        )
-        team_meta = {}
-        try:
-            from ...dependencies import tools_team_members
-
-            team_meta = tools_team_members.session_team_meta(session) or {}
-        except Exception:
-            team_meta = {}
-
-        export_usage = getattr(session, "api_usage_dict", None)
-        usage = export_usage() if callable(export_usage) else {}
-        snapshot = {
-            "session_id": sid,
-            "messages": messages,
-            "title": str(getattr(session, "topic_summary", "") or getattr(session, "name", "") or "历史对话"),
-            "compaction_state": getattr(session, "compaction_state", {}) or {},
-            "compaction_cache": getattr(session, "compaction_cache", {}) or {},
-            "system_prompt": getattr(session, "system_prompt", "") or "",
-            "metadata": metadata,
-            "team_meta": team_meta,
-            "pin_on_first_save": getattr(session, "pin_on_first_save", False) is True,
-            "user_edited_title": getattr(session, "user_edited_title", False) is True,
-            "api_usage": usage if isinstance(usage, dict) else {},
-            "project": self.get_session_project(sid),
-            "worktree_path": (
-                str(raw_meta.get("worktree_path") or "")
-                if isinstance(raw_meta, dict) and "worktree_path" in raw_meta
-                else None
-            ),
-        }
-
-        # 多会话的流式和终态回调都落在 主线程。SQLite 完整保存会遍历并
-        # 摘要整份消息历史，不能在回调中同步执行。后台队列按会话合并待写快照，
-        # 避免慢盘时积累过时的中间版本。非消息日志存储保留原调度语义。
-        if asynchronous and getattr(hm, "writes_message_log", False) is True:
-            if callable(getattr(type(hm), "reserve_snapshot", None)):
-                snapshot["ticket"] = hm.reserve_snapshot(sid)
-            snapshot["messages"] = _copy_message_data(messages, {})
-            snapshot["compaction_state"] = copy.deepcopy(snapshot["compaction_state"])
-            snapshot["compaction_cache"] = copy.deepcopy(snapshot["compaction_cache"])
-            snapshot["metadata"] = copy.deepcopy(metadata)
-            snapshot["team_meta"] = copy.deepcopy(team_meta)
-            self._queue_runner_session_persist(hm, snapshot, (terminal_event, request_id) if terminal_event else None)
-            return
+            snapshot = _runner_snapshot(session, sid, messages, self.get_session_project(sid))
+            snapshot["_turn_write"] = writer
+            if queued:
+                # 不在流式回调中同步写 SQLite。复制成功后再替换之前的完整快照。
+                snapshot["messages"] = _copy_message_data(messages, {})
+                for field in ("compaction_state", "compaction_cache", "metadata", "team_meta", "api_usage"):
+                    snapshot[field] = copy.deepcopy(snapshot[field])
+                if activate is not None:
+                    snapshot["_activate"] = activate
+                elif callable(getattr(type(hm), "reserve_snapshot", None)):
+                    snapshot["ticket"] = hm.reserve_snapshot(sid)
+                terminal = (terminal_event, request_id) if terminal_event else None
+                self._queue_runner_session_persist(hm, snapshot, terminal)
+                return
 
         self._write_runner_session_snapshot(hm, snapshot)
         if terminal_event:
@@ -2393,10 +2509,24 @@ class ChatBackend:
         start_worker = False
         save_inline = False
         with self._runner_persist_condition:
+            pending = self._runner_persist_pending.get(sid)
+            # 领取票据和替换同会话待写项必须有相同的顺序。被取代的快照只移交终态。
+            if activate := snapshot.pop("_activate", None):
+                snapshot["ticket"] = activate()
+                if snapshot["ticket"] is None:
+                    if not terminal_event:
+                        return
+                    if pending:
+                        pending[1].insert(0, terminal_event)
+                        return
+            elif pending and "ticket" in snapshot and snapshot["ticket"] is None:
+                # 当前复制失败时只追加通知，不覆盖上一次成功复制的消息。
+                if terminal_event:
+                    pending[1].append(terminal_event)
+                return
             if self._runner_persist_closing:
                 save_inline = True
             else:
-                pending = self._runner_persist_pending.get(sid)
                 terminal_events = list(pending[1]) if pending else []
                 if terminal_event:
                     terminal_events.append(terminal_event)
@@ -2438,6 +2568,9 @@ class ChatBackend:
                 self._runner_writing_sid = sid
             try:
                 self._write_runner_session_snapshot(history_manager, snapshot)
+            except Exception:
+                # 存储适配器在接收票据时也可能抛错，不能让其它会话永远等待已退出的写线程。
+                logger.exception(f"[ChatBackend] 后台会话快照提交失败 {sid[:8]}")
             finally:
                 with self._runner_persist_condition:
                     self._runner_writing_sid = ""
@@ -2449,13 +2582,40 @@ class ChatBackend:
                 except RuntimeError:
                     # Backend 已销毁，终态回调不再有 UI 宿主。
                     pass
+                except Exception:
+                    logger.exception(f"[ChatBackend] 会话终态通知失败 {sid[:8]}")
 
     def _write_runner_session_snapshot(self, hm, snapshot: dict) -> None:
         sid = snapshot["session_id"]
         if "ticket" in snapshot:
             ticket = snapshot.pop("ticket")
-            hm.commit_snapshot(sid, ticket, lambda: self._write_runner_session_snapshot(hm, snapshot))
+            if ticket is None:
+                return
+
+            def write():
+                self._write_runner_session_snapshot(hm, snapshot)
+
+            # 同一张票据最多领取一次。交接失败时只用原票据补交，不能重新排到较新版本之后。
+            for attempt in range(2):
+                try:
+                    hm.commit_snapshot(sid, ticket, write)
+                    return
+                except Exception as exc:
+                    if not callable(getattr(type(hm), "discard_snapshot", None)):
+                        raise
+                    if not attempt and isinstance(exc, OSError):
+                        continue
+                    hm.discard_snapshot(sid, ticket)
+                    raise
             return
+        writer = snapshot.get("_turn_write")
+        if writer is None:
+            self._apply_runner_session_snapshot(hm, snapshot)
+        else:
+            writer(self._apply_runner_session_snapshot, hm, snapshot)
+
+    def _apply_runner_session_snapshot(self, hm, snapshot: dict) -> None:
+        sid = snapshot["session_id"]
         project = snapshot["project"]
         worktree_path = snapshot["worktree_path"]
         raw_meta = snapshot["metadata"]
@@ -2872,21 +3032,34 @@ class ChatBackend:
         # 活动流按会话归属发布：后台会话也进全局总线，不依赖 UI 绑定与切会话。
         self._publish_conversation_activity(name, args, sid)
 
-    def _publish_service_decision(self, tool_call_id: str, approved: bool, session_id: str = "") -> None:
-        """权限决策回传后把 waiting_answer 恢复为 running。"""
+    def _deliver_permission_decision(self, tool_call_id: str, approved: bool, deliver: Callable, session_id="") -> bool:
+        """先固定交互归属。引擎被唤醒后，当前窗口、回合和审批计时器都可能已经换代。"""
+        sid = session_id or self._ui_session_id or self._service_session_id()
+        snapshot = self.session_snapshot(sid)
+        pending = snapshot.get("pending") or {}
+        if pending and (pending.get("type") != ev.PERMISSION_REQUESTED or pending.get("call_id") != tool_call_id):
+            return False
+        approval = getattr(self, "_session_approvals", {}).get(sid)
+        service = self._service_instance() if pending else None
+        if deliver() is False:
+            return False
         try:
-            # [并发] 审批发生在 UI 绑定会话上：优先用它（_service_session 可能被别的会话流覆盖）
-            sid = session_id or self._ui_session_id or self._service_session_id()
-            if not sid:
-                return
-            from .service import ConversationService
-
-            self._end_approval(sid)
-            ConversationService.get_instance().publish(
-                sid, ev.PERMISSION_DECIDED, {"call_id": str(tool_call_id or ""), "approved": bool(approved)}
-            )
+            if approval is not None and getattr(self, "_session_approvals", {}).get(sid) is approval:
+                self._end_approval(sid)
+            if service is not None:
+                service.publish(
+                    sid,
+                    ev.PERMISSION_DECIDED,
+                    {
+                        "call_id": tool_call_id,
+                        "approved": approved,
+                        "request_id": snapshot.get("request_id") or "",
+                        "interaction_seq": pending.get("seq"),
+                    },
+                )
         except Exception as exc:
             logger.debug(f"[ChatBackend] 权限决策事件发布失败: {exc}")
+        return True
 
     def _wrap_trace_callback(self, name: str, callback: Callable) -> Callable:
         """把引擎回调包一层：原回调照跑，之后把事件 emit 到同名 事件通道。"""
@@ -3166,6 +3339,7 @@ class ChatBackend:
         - 仅释放本窗口创建的实例和引用
         """
         self._initialized = False
+        self.__dict__.get("_retained_temp_sessions", {}).clear()
 
         for sid in tuple(getattr(self, "_session_approvals", {})):
             self._end_approval(sid)
@@ -3197,6 +3371,7 @@ class ChatBackend:
             except Exception as e:
                 logger.warning(f"[ChatBackend] cleanup session runner {str(sid)[:8]}: {e}")
         self._session_runners.clear()
+        self.__dict__.get("_turn_writers", {}).clear()
         self._background_session_pending.clear()
         self._owned_session_ids.clear()
         with self._runner_persist_condition:
@@ -3362,10 +3537,9 @@ class ChatBackend:
         if not engine:
             logger.warning(f"[Permission] 决策丢弃：engine 未就绪 id={tool_call_id}")
             return False
-        if engine.approve_tool_permission(tool_call_id, auto_allow, session_allow) is False:
-            return False
-        self._publish_service_decision(tool_call_id, True)
-        return True
+        return self._deliver_permission_decision(
+            tool_call_id, True, lambda: engine.approve_tool_permission(tool_call_id, auto_allow, session_allow)
+        )
 
     def deny_tool_permission(self, tool_call_id: str, reason: str = ""):
         """拒绝工具调用权限（reason 非空时回填给模型）"""
@@ -3373,10 +3547,9 @@ class ChatBackend:
         if not engine:
             logger.warning(f"[Permission] 拒绝被丢弃：engine 未就绪 id={tool_call_id}")
             return False
-        if engine.deny_tool_permission(tool_call_id, reason) is False:
-            return False
-        self._publish_service_decision(tool_call_id, False)
-        return True
+        return self._deliver_permission_decision(
+            tool_call_id, False, lambda: engine.deny_tool_permission(tool_call_id, reason)
+        )
 
     def decide_tool_permission(
         self, tool_call_id: str, decision: str, remember: str = "", reason: str = "", *, session_id: str = ""
@@ -3392,10 +3565,12 @@ class ChatBackend:
                 f"[Permission] 决策丢弃：engine 未就绪 id={tool_call_id} decision={decision}"
             )
             return False
-        if engine.decide_tool_permission(tool_call_id, decision, remember, reason) is False:
-            return False
-        self._publish_service_decision(tool_call_id, decision == "allow", session_id)
-        return True
+        return self._deliver_permission_decision(
+            tool_call_id,
+            decision == "allow",
+            lambda: engine.decide_tool_permission(tool_call_id, decision, remember, reason),
+            session_id,
+        )
 
     def _engine_for_session(self, session_id: str):
         """按会话取引擎：当前 UI 会话走 UI 目标引擎，其余（含后台会话）走 runner 引擎。"""
@@ -3422,14 +3597,21 @@ class ChatBackend:
         if engine is None:
             logger.debug(f"[Question] 答案未送达：会话引擎未就绪 session={sid[:8] or 'ui'}")
             return False
+        service = self._service_instance() if publish_sid and pending.get("type") == ev.QUESTION_REQUESTED else None
         if engine.provide_question_answer(answer) is False:
             return False
         try:
-            if publish_sid:
-                payload = {"answer": str(answer or "")}
-                if question:
-                    payload.update(call_id=question, request_id=snapshot.get("request_id") or "")
-                self._service_instance().publish(publish_sid, ev.QUESTION_ANSWERED, payload)
+            if service is not None:
+                service.publish(
+                    publish_sid,
+                    ev.QUESTION_ANSWERED,
+                    {
+                        "answer": str(answer or ""),
+                        "call_id": question or "",
+                        "request_id": snapshot.get("request_id") or "",
+                        "interaction_seq": pending.get("seq"),
+                    },
+                )
         except Exception as exc:
             logger.debug(f"[ChatBackend] 问答事件发布失败: {exc}")
         return True
@@ -3862,6 +4044,7 @@ class ChatBackend:
             source_meta = getattr(source, "metadata", None)
             if isinstance(source_meta, dict):
                 runtime = source_meta.get("agent_runtime")
+        self._retain_current_temp_session()
         session = self._session_manager.create_new_session()
         if isinstance(runtime, str) and runtime:
             session.metadata["agent_runtime"] = runtime
@@ -4069,18 +4252,22 @@ class ChatBackend:
             return self._session_by_id(str(session_id))
         return self._session_manager.get_current_session()
 
-    def switch_session(self, index: int):
-        """切换会话"""
-        self._session_manager.switch_to_session(index)
+    def switch_session(self, index: int, *, expected_session_id: str | None = None) -> bool:
+        """切换成功后才变更窗口订阅并通知活动栏。"""
+        self._retain_current_temp_session()
+        if not self._session_manager.switch_to_session(index, expected_session_id=expected_session_id):
+            return False
         session = self.get_current_session()
-        if session:
-            self._owned_session_ids.add(str(session.session_id or ""))
-            self._track_ui_session(session)
-            self.session_changed.emit(session.session_id)
-            self._publish_session_activity("changed", session)
+        if session is None:
+            return False
+        self._track_ui_session(session)
+        self.session_changed.emit(session.session_id)
+        self._publish_session_activity("changed", session)
+        return True
 
     def set_current_session(self, session: ChatSession):
         """设置当前会话"""
+        self._retain_current_temp_session()
         session = self.resolve_session_for_runner(session)
         self._session_manager.set_current_session(session)
         if session:

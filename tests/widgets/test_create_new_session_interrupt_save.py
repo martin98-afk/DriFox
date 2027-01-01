@@ -241,7 +241,10 @@ class TestStreamingInterruptBehavior:
     def test_no_streaming_skips_stop(self, _mock_isdeleted):
         """非 streaming 分支：不调用 stop_streaming / 不应用中断消息"""
         stub = _make_stub(streaming=False)
+        stub._batch_placeholders = {3: object()}
+        stub._batch_placeholder_overhead = {3: 42}
         stub._create_new_session()
+        assert stub._batch_placeholders == {} and stub._batch_placeholder_overhead == {}
         stub.backend.stop_streaming.assert_not_called()
         stub._apply_interrupted_messages_to_session.assert_not_called()
 

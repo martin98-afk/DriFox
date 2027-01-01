@@ -167,22 +167,25 @@ class ChatSession:
             return
         try:
             loaded = loader(self.session_id)
+            if loaded is None:
+                return
+            if not isinstance(loaded, list):
+                raise ValueError("重载器未返回消息列表")
+            # 整段解析成功后才替换。否则下一次追加或保存会永久丢掉坏行及其上下文。
+            self._messages = self._normalize_session_history(loaded, strict=True)
         except Exception as e:
             logger.warning(f"[ChatSession] 重载会话消息失败 {self.session_id[:8]}: {e}")
             return
-        if loaded is None:
-            # 重载器暂不可用（如 HistoryManager 尚未就绪）：保持已释放状态，
-            # 不写成空消息（空消息一旦被 save 覆盖 SQLite 就是丢历史）。
-            return
-        self._messages = self._normalize_session_history(loaded)
         self.message_count = len(self._messages)
         self._messages_released = False
         self.bump_messages_version()
 
-    def ensure_messages(self) -> None:
-        """确保消息体已加载（已释放则重载），幂等。"""
+    def ensure_messages(self, *, required: bool = False) -> None:
+        """读视图可等待下次重载，写入与发送不能把释放时的空列表当成真实历史。"""
         if self._messages_released:
             self._reload_messages()
+            if required and self._messages_released:
+                raise RuntimeError("暂时无法读取会话历史，请稍后重试")
 
     def _discard_message_caches(self) -> None:
         """完整替换或释放后，旧列表的增量游标和首问判断都已失效。"""
@@ -210,7 +213,7 @@ class ChatSession:
         self._messages_released = True
         return released
 
-    def _normalize_session_history(self, messages: list[dict]) -> list[dict]:
+    def _normalize_session_history(self, messages: list[dict], *, strict: bool = False) -> list[dict]:
         """会话可追加消息，不能直接持有规范化缓存的列表。读入时修复旧版重复的输入段。"""
         owned = []
         previous_user = None
@@ -221,6 +224,8 @@ class ChatSession:
         for raw in messages:
             msg = normalize_message(raw)
             if not msg:
+                if strict:
+                    raise ValueError("重载的会话包含无法识别的消息")
                 continue
             if msg["role"] == "tool":
                 text = msg["content"]
@@ -320,6 +325,7 @@ class ChatSession:
             msg["model_name"] = model_name
         if provider_name:
             msg["provider_name"] = provider_name
+        self.ensure_messages(required=True)
         self.messages.append(msg)
         # 追加操作不走全量 consolidate，由持久化层在 save 时统一做
         self.bump_messages_version()
@@ -369,6 +375,7 @@ class ChatSession:
         raw_text = kwargs.get("_raw_input_text")
         if isinstance(raw_text, str) and (raw_text or msg.get("_input_attachments")):
             msg["_raw_input_text"] = raw_text
+        self.ensure_messages(required=True)
         self.messages.append(msg)
         # 追加操作不走全量 consolidate，由持久化层在 save 时统一做
         self.bump_messages_version()
@@ -452,6 +459,8 @@ class ChatSession:
             consolidated: 是否在导出时调用 consolidate_messages。
                           save 路径传 True，临时读取传 False 以节省性能。
         """
+        if consolidated:
+            self.ensure_messages(required=True)
         # [B1] owner=self：save 路径投影同样挂探针
         msgs = consolidate_messages(self.messages, owner=self) if consolidated else self.messages
         return {
@@ -704,18 +713,22 @@ class SessionManager:
             if removed < to_remove and removed < len(candidates):
                 session_index = {s.session_id: i for i, s in enumerate(self.sessions)}
 
-
-    def switch_to_session(self, index: int):
-        if 0 <= index < len(self.sessions):
-            self.current_index = index
-            # 更新访问时间
-            session = self.sessions[index]
-            self._touch_session(session.session_id)
-            # 消息体可能已被释放，切换后立即重载（实测 22-56ms）
-            session.ensure_messages()
-            # 如果超过最大缓存数，淘汰最久未访问的非当前会话
-            self._evict_if_needed()
-            self._release_stale_messages()
+    def switch_to_session(self, index: int, *, expected_session_id: str | None = None) -> bool:
+        """目标仍在原位置、正文就绪后才交接当前会话。失败可原地重试。"""
+        if not 0 <= index < len(self.sessions):
+            return False
+        session = self.sessions[index]
+        if expected_session_id is not None and session.session_id != expected_session_id:
+            return False
+        session.ensure_messages()
+        # 重载期间可能发生删除、换位或同 ID 重建。不能把原索引上的另一个对象设为当前。
+        if session.messages_released or index >= len(self.sessions) or self.sessions[index] is not session:
+            return False
+        self.current_index = index
+        self._touch_session(session.session_id)
+        self._evict_if_needed()
+        self._release_stale_messages()
+        return True
 
     def get_session_names(self) -> List[str]:
         return [s.name for s in self.sessions]

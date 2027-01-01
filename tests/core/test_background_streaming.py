@@ -1,43 +1,59 @@
-# -*- coding: utf-8 -*-
-"""BackgroundWorkerManager 单例和基本单元测试
-
-⚠️ 遗留测试：引用的 plugins.model_backend.inference.background_worker_manager 模块
-从未存在于代码库（git 全历史无该模块文件，现有 9 个 worker 模块
-model_exchange/subagent_worker/auto_loop_worker 等均无对应 API）。
-T4-prep 已将其列为既有遗留 collection 错误（88F 基线之一）。
-无法映射到现有模块 → 标记 skip，保留测试意图供未来功能实现时恢复。
-"""
+"""后台流式会话的活动表与轮次隔离，无需绑定前台窗口。"""
 
 import pytest
 
-pytest.importorskip("plugins.model_backend.inference.background_worker_manager")
-
-from plugins.model_backend.inference.background_worker_manager import (  # noqa: E402,F401
-    BackgroundWorkerManager,
-    BackgroundWorkerRecord,
-)
+from plugins.session_backend.core.conversation.runtime import RuntimePolicy
+from plugins.session_backend.core.conversation.service import ConversationService
+from plugins.session_events import events as ev
+from plugins.session_events.activity import ActivityState
 
 
-class TestBackgroundWorkerManager:
-    """BackgroundWorkerManager 基本行为测试"""
+@pytest.fixture
+def service(monkeypatch):
+    monkeypatch.setattr(ConversationService, "_instance", None)
+    return ConversationService.get_instance()
 
-    def test_singleton(self):
-        """验证单例模式"""
-        m1 = BackgroundWorkerManager.get_instance()
-        m2 = BackgroundWorkerManager.get_instance()
-        assert m1 is m2
 
-    def test_no_active_workers_initially(self):
-        """初始状态无活跃后台 worker"""
-        m = BackgroundWorkerManager.get_instance()
-        assert not m.has_active_workers()
+def test_singleton(service):
+    assert ConversationService.get_instance() is service
 
-    def test_streaming_sessions_empty_initially(self):
-        """初始状态无流式会话"""
-        m = BackgroundWorkerManager.get_instance()
-        assert m.get_streaming_sessions() == []
 
-    def test_get_record_none_for_unknown(self):
-        """不存在的 session_id 返回 None"""
-        m = BackgroundWorkerManager.get_instance()
-        assert m.get_record("nonexistent") is None
+def test_empty_activity(service):
+    assert service.list_active() == []
+
+
+def test_unknown_session_has_no_stream_or_runner(service):
+    assert service.activity("missing") is None
+    assert service.runner_of("missing") is None
+    snapshot = service.snapshot("missing")
+    assert snapshot["running"] is False
+    assert snapshot["request_id"] == ""
+    assert snapshot["seq"] == 0
+    assert service.list_active() == []
+
+
+def test_background_streams_finish_independently():
+    started = []
+    service = ConversationService(
+        policy=RuntimePolicy(max_parallel_runs=2),
+        dispatcher=lambda sid, req: started.append((sid, req.request_id)),
+    )
+    first = service.send("a", "问题一")
+    second = service.send("b", "问题二")
+    assert started == [("a", first), ("b", second)]
+    for sid, request_id in started:
+        service.publish(sid, ev.STREAM_STARTED, {"request_id": request_id})
+        service.publish(sid, ev.STREAM_CHUNK, {"request_id": request_id, "text": sid})
+    rows = {row.session_id: row.request_id for row in service.list_active() if row.state is ActivityState.RUNNING}
+    assert rows == {"a": first, "b": second}
+
+    service.publish("a", ev.RUN_FINISHED, {"request_id": first, "ok": True})
+    assert service.activity("a") is None
+    assert [row.session_id for row in service.list_active()] == ["b"]
+    before = service.snapshot("b")
+    assert before["running"] and before["request_id"] == second
+    stale = service.publish("b", ev.RUN_FINISHED, {"request_id": first, "ok": True})
+    assert stale["stale"] and service.snapshot("b") == before
+    service.publish("b", ev.RUN_STOPPED, {"request_id": second})
+    assert service.list_active() == []
+    assert not service.snapshot("b")["running"]

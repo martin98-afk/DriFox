@@ -323,6 +323,7 @@ class _FakeManager(QObject):
 
     def __init__(self):
         super().__init__()
+        self.panel_events = importlib.import_module("plugins.system-subagent.manager").PanelEvents(self)
         self._task_thread_ids = {}
         self._running_tasks = {}
         self._finished_tasks = {}
@@ -1191,13 +1192,15 @@ def test_window_binding_tracks_retirement_and_service_replacement(fresh_registry
         get.assert_not_called()
 
         # 父会话关闭后窗口对象仍在，下一拍须取得同一窗口的新连接。
-        lifetime = object.__new__(services.Managers)
-        lifetime._holds = {}
+        lifetime = services.Managers(pool, Mock())
         lifetime.delivery = Mock()
+        lifetime.burst = Mock()
         lifetime.active = {"w1": (first, Mock())}
         first.cancel_all = Mock()
         get.return_value = second
         lifetime.drop("w1")
+        lifetime.delivery.stop.assert_called_once()
+        lifetime.burst.stop.assert_called_once()
         owner._sync_windows()
         assert owner.manager_for("w1") is second
         assert first.receivers(first.retired) == 0
@@ -1283,3 +1286,37 @@ def test_failed_window_probe_preserves_other_bindings_and_pending_rows(fresh_reg
         for widget in windows.values():
             widget.deleteLater()
         windows.clear()
+
+
+def test_history_rows_measure_once_and_duplicates_are_free(panel, monkeypatch):
+    from unittest.mock import Mock
+
+    # 首次 show/resize 也会报告高度，单独统计数据路径的批量提交。
+    sync = Mock(wraps=panel._sync_completed_rows)
+    monkeypatch.setattr(panel, "_sync_completed_rows", sync)
+    rows = [{"task_id": str(i)} for i in range(10)]
+    panel.restore_items(rows)
+    panel.restore_items(rows)
+    sync.assert_called_once_with()
+    assert len(panel.task_ids()) == 10
+
+
+def test_bridge_projection_yields_and_rechecks_session(bridge_env, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    bridge, _, host, _, _ = bridge_env
+    host._current_session_id = "s"
+    clock = iter([0.0, 0.006, 0.010])
+    monkeypatch.setattr(_run_bridge_mod, "time", SimpleNamespace(perf_counter=lambda: next(clock)))
+    project = Mock()
+    monkeypatch.setattr(bridge, "_panel_or_project", project)
+    bridge._tasks = {key: {"window_id": "w1", "session_id": "s"} for key in ("first", "second")}
+    bridge._flush_window_tasks()
+    project.assert_called_once_with("w1", "first")
+    assert bridge._projection_timer.isActive()
+    host._current_session_id = "other"
+    bridge._projection_timer.stop()
+    bridge._resume_projection()
+    assert not bridge._projection_tail
+    project.assert_called_once()

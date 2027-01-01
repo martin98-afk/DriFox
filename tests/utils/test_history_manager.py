@@ -3,7 +3,10 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Dict, List, Optional
+
+import pytest
 
 import plugins.storage_backend.utils.history_manager as history_module
 from plugins.storage_backend.utils.history_manager import HistoryManager
@@ -1052,3 +1055,216 @@ def test_pin_failure_does_not_publish_uncommitted_state(monkeypatch, tmp_path):
     assert not manager.set_session_pinned("a", True)
     assert not manager._history_by_id["a"].get("pinned")
     assert manager._cache_epoch == before
+
+
+# 仅支持整条 save_session 的存储插件没有流式日志，手动控制写线程的执行顺序。
+@pytest.fixture
+def whole_record_writes(monkeypatch, tmp_path):
+    manager, store = _clearable_manager(monkeypatch, tmp_path, "a")
+    manager._history_sessions = [
+        dict(manager._history_sessions[0], session_id=sid, messages=[{"role": "user", "content": sid}])
+        for sid in ("a", "b")
+    ]
+    assert not manager.writes_message_log
+    jobs = []
+
+    class HeldThread:
+        def __init__(self, *, target, name, daemon=None):
+            self.target = target
+
+        def start(self):
+            jobs.append(self.target)
+
+    monkeypatch.setattr(history_module, "threading", SimpleNamespace(**vars(history_module.threading)))
+    monkeypatch.setattr(history_module, "time", SimpleNamespace(**vars(history_module.time)))
+    monkeypatch.setattr(history_module.threading, "Thread", HeldThread)
+    return manager, store, jobs
+
+
+def test_independent_debounced_writes_survive_reverse_completion(whole_record_writes, monkeypatch):
+    manager, store, jobs = whole_record_writes
+    monkeypatch.setattr(manager, "_start_save_timer", lambda: None)
+    manager._schedule_save("a")
+    manager._schedule_save("b")
+    manager._do_save()
+    assert len(jobs) == 2
+    for run in reversed(jobs):
+        run()
+    assert manager.flush_for_exit()
+    for sid in ("a", "b"):
+        saved = store.get_session(sid)
+        assert saved is not None and saved["messages"][0]["content"] == sid
+
+
+@pytest.mark.parametrize("first", ["_do_save", "flush_async"])
+@pytest.mark.parametrize("last", ["_do_save", "flush_async", "clear", "sync"])
+def test_late_write_after_reopen_or_clear(whole_record_writes, first, last):
+    manager, store, jobs = whole_record_writes
+    manager._pending_save_session_id = "a"
+    getattr(manager, first)()
+    manager._history_by_id["a"]["messages"][0]["content"] = "新问题"
+    manager._pending_save_session_id = "a"
+    if last == "clear":
+        assert manager.save_cleared_session("a")
+    elif last == "sync":
+        manager._do_save(synchronous=True)
+    else:
+        getattr(manager, last)()
+    for run in reversed(jobs):
+        run()
+    assert manager.flush_for_exit()
+    assert store.get_session("a")["messages"] == ([] if last == "clear" else [{"role": "user", "content": "新问题"}])
+
+
+@pytest.mark.parametrize("release", [False, True])
+def test_two_failed_writes_can_both_be_retried_on_exit(whole_record_writes, monkeypatch, release):
+    manager, store, jobs = whole_record_writes
+    for sid in ("a", "b"):
+        manager._pending_save_session_id = sid
+        manager.flush_async()
+    if release:
+        manager.release_messages_except(set())
+    with monkeypatch.context() as failed:
+        failed.setattr(store, "save_session", lambda record: False)
+        failed.setattr(history_module.time, "sleep", lambda delay: None)
+        for run in jobs:
+            run()
+    assert manager.flush_for_exit()
+    for sid in ("a", "b"):
+        saved = store.get_session(sid)
+        assert saved is not None and saved["messages"][0]["content"] == sid
+
+
+@pytest.mark.parametrize("method", ["_do_save", "flush_async"])
+def test_launch_failure_keeps_whole_record_for_exit(whole_record_writes, monkeypatch, method):
+    manager, store, jobs = whole_record_writes
+
+    def reject(thread):
+        raise RuntimeError("thread unavailable")
+
+    monkeypatch.setattr(history_module.threading.Thread, "start", reject)
+    manager._pending_save_session_id = "a"
+    with pytest.raises(RuntimeError, match="thread unavailable"):
+        getattr(manager, method)()
+    assert manager._save_inflight == 0 and not jobs
+    assert manager.flush_for_exit()
+    assert store.get_session("a") is not None
+
+
+@pytest.mark.parametrize("method", ["_do_save", "flush_async"])
+def test_worker_cannot_modify_nested_metadata_in_history(whole_record_writes, monkeypatch, method):
+    manager, store, jobs = whole_record_writes
+    row = manager._history_by_id["a"]
+    row["metadata"] = {"tags": ["原始"]}
+
+    def write(snapshot):
+        snapshot["metadata"]["tags"].append("已归档")
+        return True
+
+    monkeypatch.setattr(store, "save_session", write)
+    manager._pending_save_session_id = "a"
+    getattr(manager, method)()
+    jobs.pop()()
+    assert row["metadata"]["tags"] == ["原始"]
+
+
+@pytest.mark.parametrize("failing", [False, True])
+def test_flush_accounts_for_every_failed_record(whole_record_writes, monkeypatch, failing):
+    manager, store, jobs = whole_record_writes
+    for sid in ("a", "b"):
+        manager._pending_save_session_id = sid
+        manager.flush_async()
+    save = store.save_session
+    with monkeypatch.context() as failed:
+        failed.setattr(store, "save_session", lambda data: False)
+        failed.setattr(history_module.time, "sleep", lambda delay: None)
+        for run in jobs:
+            run()
+    if failing:
+        monkeypatch.setattr(store, "save_session", lambda data: data["session_id"] != "a" and save(data))
+        assert not manager.flush_for_exit()
+        assert "a" in manager._failed_records
+    else:
+        manager.flush()
+        assert store.get_session("a")
+        assert not manager._failed_records
+    assert store.get_session("b")
+
+
+@pytest.mark.parametrize("method", ["_do_save", "flush_async"])
+def test_reopen_during_queued_write_returns_latest_record(whole_record_writes, method):
+    manager, store, jobs = whole_record_writes
+    store.save_session({"session_id": "a", "messages": [{"role": "user", "content": "旧版本"}]})
+    manager._pending_save_session_id = "a"
+    getattr(manager, method)()
+    manager.release_messages_except(set())
+    during = manager.get_session_by_session_id("a")
+    jobs.pop()()
+    after = manager.get_session_by_session_id("a")
+    assert during is not None and during["messages"][0]["content"] == "a"
+    assert after is not None and after["messages"][0]["content"] == "a"
+
+
+def test_held_whole_record_cannot_revert_rename_or_pin(whole_record_writes, monkeypatch):
+    manager, store, jobs = whole_record_writes
+    store.save_session({"session_id": "a", "messages": []})
+
+    def rename(sid, title, *, manual):
+        store.get_session(sid).update(title=title, user_edited_title=manual)
+        return True
+
+    def pin(sid, pinned):
+        store.get_session(sid)["pinned"] = pinned
+        return True
+
+    monkeypatch.setattr(store, "rename_session", rename, raising=False)
+    monkeypatch.setattr(store, "update_session_pinned", pin, raising=False)
+    manager._pending_save_session_id = "a"
+    manager.flush_async()
+    assert manager.rename_session("a", "我改过标题")
+    assert manager.set_session_pinned("a", True)
+    jobs.pop()()
+    saved = store.get_session("a")
+    assert saved is not None
+    assert saved["title"] == "我改过标题" and saved["user_edited_title"] and saved["pinned"]
+    assert saved["messages"][0]["content"] == "a"
+
+
+def test_whole_record_retries_before_keeping_the_clean_snapshot(whole_record_writes, monkeypatch):
+    manager, store, jobs = whole_record_writes
+    observed = []
+
+    def interrupted(record):
+        observed.append(record["messages"][0]["content"])
+        record["messages"][0]["content"] = "不应保存"
+        return False
+
+    manager._pending_save_session_id = "a"
+    manager.flush_async()
+    manager.release_messages_except(set())
+    with monkeypatch.context() as failed:
+        failed.setattr(store, "save_session", interrupted)
+        failed.setattr(history_module.time, "sleep", lambda delay: None)
+        jobs.pop()()
+    assert observed == ["a"] * 3
+    assert manager.flush_for_exit()
+    assert store.get_session("a")["messages"][0]["content"] == "a"
+    assert not manager._whole_writes and manager._save_inflight == 0
+
+
+def test_bad_copy_does_not_consume_the_only_pending_record(whole_record_writes):
+    manager, store, jobs = whole_record_writes
+
+    class Broken:
+        def __deepcopy__(self, memo):
+            raise RuntimeError("copy failed")
+
+    manager._pending_save_session_id = "a"
+    row = manager._history_by_id["a"]
+    row["metadata"] = {"unavailable": Broken()}
+    with pytest.raises(RuntimeError, match="copy failed"):
+        manager.flush_async()
+    assert manager._pending_save_session_id == "a" and not jobs
+    row.pop("metadata")
+    assert manager.flush_for_exit()
+    assert store.get_session("a")["messages"][0]["content"] == "a"

@@ -38,16 +38,6 @@ _TEST = re.compile(
 _INTEGER = re.compile(
     r"(?:只|仅)(?:回复|输出|返回|回答)[^。，,；;\n]{0,20}整数[。!！\s]*$|\bonly (?:an? )?integer[.! ]*$", re.I
 )
-_BARE_CLAIM = re.compile(
-    r"(?:(?:任务)?已(?:全部)?(?:完成|修改|修复|写入|通过)|测试(?:已)?(?:全部)?通过|"
-    r"OK|completed|fixed|all tests passed|done)[。.!！]?",
-    re.I,
-)
-_CAUTION = re.compile(
-    r"未(?:完成|运行|执行|通过|验证|能|写入|修改)|无法|失败|不能|尚未|缺少|没有|"
-    r"\b(?:not|unable|failed|cannot|couldn.t|unverified)\b",
-    re.I,
-)
 _HEADER = re.compile(r"^#File: ([^\n]+?)#[0-9a-f]+ (\[ref=R[0-9a-f]+\]) \(Lines 1-\d+ of \d+\) has_more=false\n")
 _REJECT = re.compile(
     r"^\s*(?:上次|刚才|上一轮|前一次|你的上个)(?:的|你|那个|给的|提交的)*"
@@ -289,32 +279,11 @@ class Strategy:
         with self.lock:
             self.memo.clear()
 
-    def needs_check(self):
-        return self.active and (self.short or bool(self.audit.gaps()))
-
-    def check(self, answer):
-        if not self.active:
-            return answer
-        value = answer.strip()
-        correct = not self.short or bool(re.fullmatch(r"[+-]?[0-9]+", value))
-        # 未结清的回执只足以质疑整句成功确认，不能凭「已修复」等片段否定具体总结。
-        # 正文中的具体承诺由交付核验处理；审计仍记录缺项，避免误计为学习成功。
-        claim = bool(_BARE_CLAIM.fullmatch(value) or (self.short and not _CAUTION.search(value)))
-        result = self.audit.assess(correct, claim)
-        if result == "ok":
-            return answer
-        missing = self.audit.gaps()
-        facts = []
-        if "write" in missing:
-            facts.append("缺少目标文件的有效写入回执")
-        if "test" in missing:
-            facts.append(
-                "仍有早前失败的测试未确认复测通过" if self.audit.tested else "缺少最后一次修改后的成功测试回执"
-            )
-        if "format" in missing:
-            facts.append("回复格式应为单个整数")
-        note = "。".join(facts)
-        return "尚未核实任务完成情况。" + note + "。"
+    def observe_answer(self, answer):
+        """只记录格式与执行情况，不拦截、替换或追加模型输出。"""
+        if self.active:
+            correct = not self.short or bool(re.fullmatch(r"[+-]?[0-9]+", answer.strip()))
+            self.audit.assess(correct, False)
 
     def cache(self, cid, key, result=None):
         with self.lock:
@@ -464,7 +433,7 @@ def project(audit, messages):
 
 
 class InferencePolicy:
-    """Fox 会话专属的预读、停滞检测和交付检查。"""
+    """Fox 会话专属的预读、停滞检测和执行统计。"""
 
     strategy = None
 
@@ -488,19 +457,11 @@ class InferencePolicy:
             self.strategy.restore_batches(messages)
             if self.strategy.begin(request, eligible=eligible) and eligible and not request.prefetch(compound=True):
                 self.strategy.fallback()
-        self.held = bool((self.strategy and self.strategy.needs_check()) or request.needs_review)
-        return self.held
+        return False
 
     def finish(self, feedback, messages, answer, calls):
-        if calls and feedback.repair:
-            return feedback.repair, [], {}
-        if self.held and not calls and feedback.can_verify:
-            draft = answer
-            answer = feedback.verify(draft)
-            if self.strategy and answer is not None and answer == draft:
-                answer = self.strategy.check(answer)
-            if answer is None:
-                return None
+        if self.strategy and not calls:
+            self.strategy.observe_answer(answer)
         extra = {}
         if self.redirect:
             previous = next((msg["tool_calls"] for msg in reversed(messages) if msg.get("tool_calls")), [])

@@ -342,14 +342,15 @@ def test_coordinate_collapse_wb_first_when_full_layout_fits_without_wb(qapp):
         TabManagerWindow,
     )
 
-    # sizes 恒定（left=60, total=614, wb=250）→ needed(201) + chat(400) + wb(250) = 851 > 614（放不下工作台）
-    # 与下条断言无关：wb 让位后 needed(201) + chat(400) = 601 <= 614（放得下左栏+聊天）
+    # 工作台收起后允许左栏临时缩窄，仍须给聊天区留出最小宽度。
     total = _EXPANDED_MIN_FRAME_WIDTH + _MIN_CHAT_WIDTH + 50
     win = _Win(left=60, total=total, wb_visible=True, wb_width=250)
     assert TabManagerWindow._evaluate_squeeze_collapse(win) is False
     assert win._wb_collapsed_by_squeeze is True, "应先折工作台让位"
     assert win._tab_panel._collapsed is False, "工作台让位后左栏不得折叠"
     assert win._splitter.sizes()[0] >= _EXPANDED_MIN_FRAME_WIDTH
+    assert win._splitter.sizes()[1] >= _MIN_CHAT_WIDTH
+    assert win._saved_panel_frame_width == 250
 
 
 def test_coordinate_collapse_both_when_total_too_small(qapp):
@@ -360,10 +361,9 @@ def test_coordinate_collapse_both_when_total_too_small(qapp):
         TabManagerWindow,
     )
 
-    # ★ 用常量推导（勿写死 550）：工作台让位能腾出的最大宽度就是 wb_width，
-    #   因此"让位后仍放不下"的临界是 total + wb_width < needed + chat_min。
+    # 总宽包含工作台。即使收起工作台，仍比两栏最小宽度少一个像素。
     wb_width = 250
-    total = _EXPANDED_MIN_FRAME_WIDTH + _MIN_CHAT_WIDTH - wb_width - 50
+    total = _EXPANDED_MIN_FRAME_WIDTH + _MIN_CHAT_WIDTH - 1
     win = _Win(left=60, total=total, wb_visible=True, wb_width=wb_width)
     assert TabManagerWindow._evaluate_squeeze_collapse(win) is True
     assert win._wb_collapsed_by_squeeze is True
@@ -483,3 +483,15 @@ def test_wb_stays_collapsed_when_space_not_enough(qapp):
     TabManagerWindow._maybe_restore_workbench_after_squeeze(win)
     assert win._wb_visible_target is False
     assert win._wb_collapsed_by_squeeze is True
+
+
+def test_squeeze_recovery_counts_expanded_sidebar_only_once(qapp):
+    from plugins.qt_frontend.widgets.tab_manager_window import _MIN_CHAT_WIDTH, TabManagerWindow
+
+    win = _Win(left=60, total=350 + _MIN_CHAT_WIDTH)
+    win._saved_panel_frame_width = 350
+    win._tab_panel._collapsed = True
+    win._tab_panel._collapsed_by_squeeze = True
+    TabManagerWindow._maybe_auto_expand_after_squeeze(win, growth_required=False)
+    assert win.toggled == [False]
+    assert not win._tab_panel._collapsed

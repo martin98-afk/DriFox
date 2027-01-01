@@ -226,3 +226,23 @@ def test_hydrate_survives_loader_exception(fresh_registry):
     fresh_registry.hydrate_inline_panels(card, [])
 
     assert card.ensured == ["good"]
+
+
+def test_delayed_history_ignores_replaced_batch_and_unloaded_plugin(fresh_registry):
+    callbacks = []
+    fresh_registry.register_card_inline_panel(
+        "demo", "panel", _FakePanel, history_loader=lambda batch, host: callbacks.append
+    )
+    panel = _RestorePanel()
+    card = _RestoreCard("card", panel)
+    for name in ("old", "new"):
+        fresh_registry.hydrate_inline_panels(card, [name])
+    assert not card.ensured
+    callbacks[1](["new"])
+    callbacks[0](["old"])
+    assert panel.items == ["new"]
+    fresh_registry._loaded_plugins.add("demo")
+    fresh_registry.hydrate_inline_panels(card, ["removed"])
+    fresh_registry.unload_plugin("demo")
+    callbacks[2](["removed"])
+    assert panel.items == ["new"]

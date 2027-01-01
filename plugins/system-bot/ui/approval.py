@@ -48,7 +48,7 @@ class EnableSkip(QFrame):
 
     def accept(self):
         pane = self.parentWidget()
-        if pane.skip_panel is not self or not self.isVisible():
+        if pane is None or pane.skip_panel is not self or not self.isVisible():
             return
         pane.close_skip()
         try:
@@ -145,7 +145,10 @@ class Approval(QWidget):
     def update_count(self, count):
         name = self.request.get("label") or self.request["name"]
         suffix = f"  ·  还有 {count - 1} 项" if count > 1 else ""
-        self.title.setText(f"{name}   ·   {self.request['bot']}{suffix}")
+        topic = self.request.get("activityTitle", "")
+        context = f"  ·  {topic}" if topic else ""
+        self.title.setText(f"{name}   ·   {self.request['bot']}{suffix}{context}")
+        self.title.setToolTip(topic)
 
     def recolor(self, appearance):
         p = appearance[appearance["base"]]
@@ -170,7 +173,7 @@ class Approval(QWidget):
         return (
             not self.c.closed
             and not self.c.fault
-            and self.c.current["id"] == self.key
+            and self.key in self.c.running(self.c.current["id"])
             and any(r is self.request for r in self.c.pending.get(self.key, ()))
         )
 

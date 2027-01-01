@@ -1077,7 +1077,7 @@ class Services:
             lastError="",
         )
 
-    def _schedule_save_locked(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def _schedule_save_locked(self, payload: dict[str, Any], *, save=True) -> dict[str, Any]:
         title = str(payload.get("title") or "").strip()[:200]
         prompt = str(payload.get("prompt") or "").strip()
         if not title:
@@ -1118,7 +1118,8 @@ class Services:
                 "error": "",
             }
         )
-        self._save_locked()
+        if save:
+            self._save_locked()
         return {"task": task}
 
     def _schedule_toggle_locked(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1697,10 +1698,14 @@ class Services:
         target_id = str(payload.get("id") or "")
         work_dir = ""
         try:
-            if kind == "room":
-                work_dir = str(self._room(target_id).get("workDir") or "")
-            else:
-                work_dir = str(self._bot(target_id).get("workDir") or "")
+            target = self._room(target_id) if kind == "room" else self._bot(target_id)
+            if line_id := payload.get("lineId"):
+                from .store import lines
+
+                row = next((r for r in lines(target) if r.get("id") == line_id), {})
+                if row.get("fileBase"):
+                    return str(row["fileBase"])
+            work_dir = str(target.get("workDir") or "")
         except ValueError:
             work_dir = ""
         if work_dir:
@@ -1713,20 +1718,32 @@ class Services:
             raise ValueError("没有可打开的文件链接。")
         from PyQt5.QtWidgets import QMessageBox
 
+        from .delivery import local_path
+
+        if payload.get("delivery"):
+            from .delivery import source
+
+            candidate, _ = source(self.c, {**payload, "path": href})
+        else:
+            path = local_path(href, allow_folder=True)
+            if not path:
+                raise ValueError("仅支持打开本地文件。")
+            candidate = Path(path)
+            if not candidate.is_absolute():
+                base = self._work_dir_for_line(payload)
+                if not base:
+                    raise ValueError("无法定位这个文件的位置。")
+                candidate = Path(base) / path
         if (
             QMessageBox.question(
-                None, "打开本地文件", "确认打开以下文件？\n" + href, defaultButton=QMessageBox.StandardButton.No
+                None,
+                "打开本地文件",
+                "确认打开以下文件？\n" + str(candidate),
+                defaultButton=QMessageBox.StandardButton.No,
             )
             != QMessageBox.StandardButton.Yes
         ):
             return {"cancelled": True}
-        path = href[7:] if href.startswith("file://") else href
-        candidate = Path(path).expanduser()
-        if not candidate.is_absolute():
-            base = self._work_dir_for_line(payload)
-            if not base:
-                raise ValueError("无法定位这个文件的位置。")
-            candidate = (Path(base) / path).resolve()
         try:
             candidate = candidate.resolve(strict=True)
         except OSError as error:

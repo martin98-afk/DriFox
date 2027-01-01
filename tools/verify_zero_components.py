@@ -59,13 +59,9 @@ def install_backend_probe():
             return {"generation": id(current), "closed": self.initial_scope.closed,
                     "revision": current._service_sources[source].hex()}
         if op == "verify_bridge":
-            import sys
-            from drifox_zero.loaders.live_source import reload_status
+            from tools.verify_zero_bridge import bridge_status
 
-            live = sys.modules["plugins.runtime_bridge.connection"]
-            if not hasattr(live, "VERSION_PROOF"):
-                live.VERSION_PROOF = set()
-            return dict(version=reload_status("runtime_bridge").get("generation", 0), proof=list(live.VERSION_PROOF))
+            return bridge_status()
         if op == "verify_studio_grants":
             from plugins.tool_backend.execution.workspace import executor_for
 

@@ -537,8 +537,8 @@ def test_followup_with_explicit_edits_replaces_readback(project):
     )
     events = TurnEvents(session.session_id)
     events.before_request(worker, [])
-    assert events.review is not None and events.review.readback
+    assert events.readback_only
     session.add_user_message("读取当前待办，然后创建一条新待办。")
     worker.session_messages = session.messages
     events.before_request(worker, [])
-    assert not getattr(events.review, "readback", False)
+    assert not events.readback_only

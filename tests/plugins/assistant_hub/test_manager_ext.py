@@ -14,6 +14,15 @@ sys.modules.setdefault("test_manager_ext_mod", m)
 spec.loader.exec_module(m)
 
 
+def test_timestamp_stays_in_utc_with_second_precision():
+    from datetime import UTC, datetime
+
+    before = datetime.now(UTC).replace(microsecond=0)
+    stamp = m._now_iso()
+    assert len(stamp) == 20 and stamp.endswith("Z") and stamp[10] == "T"
+    assert before <= datetime.fromisoformat(stamp) <= datetime.now(UTC)
+
+
 def _fresh_manager(tmp_path):
     m.AssistantManager.reset_instance()
     return m.AssistantManager.get_instance(root_dir=str(tmp_path / "hub"))

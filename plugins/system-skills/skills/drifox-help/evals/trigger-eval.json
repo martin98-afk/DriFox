@@ -71,7 +71,7 @@
       "id": "H12",
       "type": "positive",
       "query": "内置插件的代码能看吗，我想学它是怎么写的",
-      "expected_route": "drifox-help:system-dirs.md 第五节（_internal/plugins/ 是明文）+ 转 plugin-creator"
+      "expected_route": "drifox-help:system-dirs.md 第五节（核对本机随包内容）+ plugin_workspace 指南与模板"
     },
     {
       "id": "H13",
@@ -113,7 +113,7 @@
       "id": "H19",
       "type": "near-miss",
       "query": "内置的主题插件是怎么实现视频背景的",
-      "expected_route": "偏 drifox-help（指出 _internal/plugins/ 可读）+ plugin-creator 的 themes.md（要改的话）"
+      "expected_route": "偏 drifox-help（先核对插件和主题接口）+ plugin-creator 的 themes.md（要改的话）"
     },
     {
       "id": "H20",
@@ -125,13 +125,109 @@
       "id": "H21",
       "type": "ambiguous",
       "query": "想清一下磁盘但怕删错东西",
-      "expected_route": "drifox-help:system-dirs.md 第一节（目录全图，可删/不可删）+ 硬停止条款"
+      "expected_route": "drifox-help:system-dirs.md 第一节（目录全图，可删/不可删）+ 清理前核对范围并保留用户数据"
     },
     {
       "id": "H22",
       "type": "negative",
       "query": "帮我把这个插件的图标改成圆角的",
       "expected_route": "ui-plugin-creator（改现有插件样式）"
+    },
+    {
+      "id": "H23",
+      "type": "positive",
+      "query": "你现在能帮我做什么？",
+      "expected_route": "tool_search list，按当前可见入口回答"
+    },
+    {
+      "id": "H24",
+      "type": "positive",
+      "query": "不用看源码，怎么在原窗口给输入框描边？",
+      "expected_route": "drifox-help:ui.md，plugin_workspace guide ui=surface"
+    },
+    {
+      "id": "H25",
+      "type": "positive",
+      "query": "常用技能里有没有 diagnose？",
+      "expected_route": "drifox-help:skills.md，manage_capabilities list 按 name 查询"
+    },
+    {
+      "id": "H26",
+      "type": "positive",
+      "query": "把 diagnose 设成常用，本轮也用它排查卡顿",
+      "expected_route": "drifox-help:skills.md，pin 并核验，当前用 skill 读取 diagnose"
+    },
+    {
+      "id": "H27",
+      "type": "positive",
+      "query": "把你之前加的常用技能移除，不要删文件",
+      "expected_route": "drifox-help:skills.md，核对归属再 unpin"
+    },
+    {
+      "id": "H28",
+      "type": "positive",
+      "query": "临时用项目里的 MCP，办完就关",
+      "expected_route": "drifox-help:mcp.md，先 list，只回收本次临时开启的服务"
+    },
+    {
+      "id": "H29",
+      "type": "positive",
+      "query": "这个 MCP 还在启动，要再启用一次吗？",
+      "expected_route": "drifox-help:mcp.md，复查状态，不重复连接"
+    },
+    {
+      "id": "H30",
+      "type": "near-miss",
+      "query": "把这套工作流程做成技能",
+      "expected_route": "skill-creator，manage_skill create 后实际写入并核验"
+    },
+    {
+      "id": "H31",
+      "type": "positive",
+      "query": "我现在打开的是哪个设置页？",
+      "expected_route": "drifox_ui 只读当前可见界面"
+    },
+    {
+      "id": "H32",
+      "type": "positive",
+      "query": "把正在看的插件动画频率改成 24 帧",
+      "expected_route": "drifox_ui 查看选中插件，drifox_settings 查字段，manage_settings 写入并回读"
+    },
+    {
+      "id": "H33",
+      "type": "positive",
+      "query": "回车换行，Ctrl+Enter 发送，直接设置好",
+      "expected_route": "drifox_settings 查询 ctrl_enter_send，manage_settings 按当前值修改并核验"
+    },
+    {
+      "id": "H34",
+      "type": "positive",
+      "query": "列出这个插件有哪些工具，别执行",
+      "expected_route": "tool_search mode=list namespace=plugin:插件名，不执行成员"
+    },
+    {
+      "id": "H35",
+      "type": "ambiguous",
+      "query": "设置刚被我自己改过，你能覆盖吗？",
+      "expected_route": "只解释 expected 的冲突保护，不写入"
+    },
+    {
+      "id": "H36",
+      "type": "positive",
+      "query": "找出所有需要配置供应商以及模型的配置",
+      "expected_route": "drifox_settings scope=models 列出已注册模型选择器和跟随规则，不读本地文件"
+    },
+    {
+      "id": "H37",
+      "type": "positive",
+      "query": "刚才列的插件模型全部统一为同一家供应商的 Flash",
+      "expected_route": "drifox_settings 查 models 和 model_options，明确候选后用 manage_settings 的 plugin_models 批改并核验"
+    },
+    {
+      "id": "H38",
+      "type": "positive",
+      "query": "给子代理增加一个编码等级，先保持分级关闭",
+      "expected_route": "按 system-subagent 查询模型清单，用 add_model_profile 新增并核对，不改分级开关"
     }
   ]
 }

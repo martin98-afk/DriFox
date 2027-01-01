@@ -82,3 +82,43 @@ def test_table_handles_theme_font_and_caller_edits(qapp, qtbot, monkeypatch):
     qtbot.addWidget(reference)
     actual, expected = _render(qapp, 490, table, reference)
     assert actual == expected
+
+
+def test_unchanged_table_reacts_to_theme_and_font(qapp, qtbot, monkeypatch):
+    header = ["名称", "值"]
+    rows = [["一", "二"]]
+    table = viewer.TableBlockWidget(header, rows)
+    qtbot.addWidget(table)
+    (before,) = _render(qapp, 360, table)
+    first = _cell(table, 1, 0)
+    table.update_content({"header": header, "rows": rows})
+    assert _cell(table, 1, 0) is first
+
+    theme = {**viewer._qt_theme(), "border": "#23945c", "row_header": "#315881"}
+    monkeypatch.setattr(viewer, "_qt_theme", lambda: theme)
+    monkeypatch.setattr(viewer, "scale_font_size", lambda _: 20)
+    table.update_content({"header": header, "rows": rows})
+    reference = viewer.TableBlockWidget(header, rows)
+    qtbot.addWidget(reference)
+    actual, expected = _render(qapp, 360, table, reference)
+    assert actual != before
+    assert actual == expected
+    assert table.heightForWidth(360) == reference.heightForWidth(360)
+
+
+def test_empty_last_row_always_has_visible_column_divider(qapp, qtbot, monkeypatch):
+    from PyQt5.QtGui import QColor
+
+    theme = {**viewer._qt_theme(), "border": "#238e56"}
+    monkeypatch.setattr(viewer, "_qt_theme", lambda: theme)
+    table = viewer.TableBlockWidget(["名称", "值"], [["", ""], ["x", "y"]])
+    qtbot.addWidget(table)
+    _render(qapp, 420, table)
+    for width, rows in [(360, [["", ""]]), (395, [["一", "二"]]), (374, [["", ""]])]:
+        table.update_content({"header": ["名称", "值"], "rows": rows})
+        (actual,) = _render(qapp, width, table)
+        bounds = _cell(table, 1, 0).geometry()
+        ratio = actual.devicePixelRatio()
+        x = int((bounds.right() + 0.5) * ratio)
+        for y in range(bounds.top(), bounds.bottom() + 1):
+            assert actual.pixelColor(x, int((y + 0.5) * ratio)) == QColor(theme["border"])

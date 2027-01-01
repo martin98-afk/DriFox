@@ -618,7 +618,9 @@ def test_above_batches_decrement_on_recycle(monkeypatch):
     )
     win.chat_layout = MagicMock()
     win.chat_layout.indexOf.return_value = 0
-    win._try_detach_card_viewer = lambda c, *, distance_h: True
+    # 硬配额的第二阶段也必须运行真实卸载逻辑，不能使用 _make_window 的空操作桩。
+    win._unload_batch = OpenAIChatToolWindow._unload_batch.__get__(win)
+    win._try_detach_card_viewer = lambda c, **kwargs: True
 
     win._recycle_out_of_view_batches()
 
@@ -638,9 +640,9 @@ def test_restore_step_counts_new_cards(monkeypatch):
     """[MEM] 重建路径记账：原位重建的新卡必须累加计数。
 
     回归「重建渲染 6 张只记 3 张」（evidence-scout 实测）：缺口全部来自
-    「第 1.5 步原位重建」——\`_render_message_to_card\` 新建卡片写回
-    \`_batch_cards\`，但没有任何计数更新 → 计数低估 → 配额恒判「未超限」。
-    修复在重建成功后按实况对账（\`_recount_rendered_cards\`）。
+    「第 1.5 步原位重建」——`_render_message_to_card` 新建卡片写回
+    `_batch_cards`，但没有任何计数更新 → 计数低估 → 配额恒判「未超限」。
+    修复在重建成功后按实况对账（`_recount_rendered_cards`）。
     计数流验证：初始 3（上方 3 批）→ 重建 +1 = 4 → 上方批次卸载 -3 = 1。
     pre/post 自检：卸载后 recount，计数与实况一致。
     """
@@ -689,7 +691,7 @@ def test_restore_step_counts_new_cards(monkeypatch):
     win._batch_placeholders = {3: ph}
 
     def _fake_render(batch, batch_offset, anchor_layout_index):
-        # 模拟 \`_render_message_to_card\` 的产物：新卡片写回批次（已渲染态）
+        # 模拟 `_render_message_to_card` 的产物：新卡片写回批次（已渲染态）
         win._batch_cards[batch_offset] = [_FakeLazyCard(idx=batch_offset)]
 
     win.chat_layout.indexOf.return_value = 0
@@ -944,6 +946,33 @@ def test_restore_margins_budget_each_side_independently(heights, expected):
     assert win._restore_batch_margins(visible, visible) == expected
 
 
+@pytest.mark.parametrize("paused,streaming,shared,remote,start", [
+    (True, False, True, False, 2), (False, False, True, False, 0), (True, True, True, False, 0),
+    (False, False, False, False, 2), (False, False, False, True, 0), (False, True, False, False, 0),
+])
+def test_idle_tail_reclaims_only_distant_chat_documents(paused, streaming, shared, remote, start):
+    cards = [[_card(idx=i)] for i in range(5)]
+    cards[1][0].viewer._frames_paused = paused
+    cards[1][0].viewer._canvas_candidate = True
+    cards[1][0].viewer._shared_canvas = shared
+    cards[1][0].viewer._remote = remote
+    cards[2][0].viewer._frames_paused = True  # 邻近一屏仍预建
+    win = _make_window(
+        _batch_cards=cards,
+        _rendered_card_count=1,
+        _batch_height_estimate=lambda idx: 700,
+        _resolve_viewport_range=lambda: (3, 4),
+        _incremental_visible_batch_count=8,
+        _virtual_scroll_buffer=1,
+        _is_streaming=streaming,
+        _recycle_outside_buffer=MagicMock(return_value=0),
+    )
+    win._recycle_out_of_view_batches()
+    assert win._recycle_outside_buffer.call_args.args[0] == start
+    if start:
+        assert win._rendered_card_count == 5
+
+
 def test_idle_tail_prebuilds_nearby_reply_for_short_drag():
     win = _make_window(
         _batch_cards=[None, [_card(idx=1)]],
@@ -990,3 +1019,54 @@ def test_small_session_protection_band_respects_card_quota():
     assert 3 not in unloaded, "视口批次不得卸载"
     assert sorted(unloaded) == [0, 1, 2], f"视口外批次必须按配额卸载，实际 {unloaded}"
     assert win._rendered_card_count == 7, "只剩视口批次的 7 张卡"
+
+
+def test_tall_subagent_mail_not_prebuilt_again_after_reclaim():
+    messages = [[{"_subagent_quote": True}], [{"role": "assistant", "content": "总结"}]]
+    win = _make_window(
+        _batch_cards=[None, [_card()]], _message_batch=messages,
+        _batch_height_estimate=lambda idx: 750, _incremental_visible_batch_count=8, _virtual_scroll_buffer=1,
+    )
+    assert win._restore_batch_margins(1, 1) == (0, 0)
+    win._batch_height_estimate = lambda idx: 200
+    assert win._restore_batch_margins(1, 1) == (1, 0)
+    win._batch_height_estimate = lambda idx: 750
+    messages[0] = [{"role": "assistant", "content": "普通回复"}]
+    assert win._restore_batch_margins(1, 1) == (1, 0)
+
+
+@pytest.mark.parametrize("reason", ["reading", "jump", "loading", "hidden", "pool", "active", "reuse"])
+def test_internal_reply_only_borrows_offscreen_page_when_needed(monkeypatch, reason):
+    from plugins.qt_frontend.widgets import servo_view, webview_pool
+
+    pool = MagicMock(enabled=True)
+    pool.can_reuse_chat.return_value = reason == "pool"
+    monkeypatch.setattr(webview_pool.WebViewPool, "get_instance", lambda: pool)
+    monkeypatch.setattr(servo_view, "chat_servo_owner", lambda host: object())
+    win = _make_window(
+        _batch_cards=[[_card(idx=i)] for i in range(3)],
+        _is_loading_history_batches=reason == "loading",
+        _is_jump_in_flight=lambda: reason == "jump",
+        _chat_page_hidden=reason == "hidden",
+        _is_view_at_bottom=lambda: reason != "reading",
+        _should_follow_bottom=lambda: True,
+        _resolve_viewport_range=lambda: (0 if reason == "active" else 1, 2),
+        _recycle_outside_buffer=MagicMock(), _recount_rendered_cards=MagicMock(),
+        chat_container=MagicMock(),
+    )
+    win._reuse_before_internal_reply()
+    assert not win._is_virtual_recycling
+    if reason == "reuse":
+        win._recycle_outside_buffer.assert_called_once_with(1, 3, (1, 2), reuse=True)
+    else:
+        win._recycle_outside_buffer.assert_not_called()
+
+
+def test_adjacent_subagent_batches_share_one_viewport_budget():
+    messages = [[{"_subagent_quote": True}], [{"_subagent_quote": True}], [{"role": "assistant"}]]
+    win = _make_window(
+        _batch_cards=[None, None, [_card()]], _message_batch=messages,
+        _batch_height_estimate=lambda idx: 400, _incremental_visible_batch_count=8, _virtual_scroll_buffer=1,
+    )
+    assert win._restore_batch_margins(2, 2) == (0, 0)
+    assert win._restore_batch_margins(1, 1)[0] == 1

@@ -43,6 +43,12 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
   layout.rel = "stylesheet";
   layout.href = new URL("layout.css",document.baseURI).href;
   shadow.append(css,layout);
+  if (!side) {
+    const activity = document.createElement("link");
+    activity.rel = "stylesheet";
+    activity.href = new URL("activity.css",document.baseURI).href;
+    shadow.append(activity);
+  }
   app.dataset.dri = side ? "list" : "chat";
   const on = (name, handler) => window.pluginBridge.on(name, handler);
   on("visible", value => window.driVisible = value);
@@ -53,6 +59,7 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
     window.driRecolor?.();
   });
   on("error", notice);
+  on("saved", message => notice(message, message.startsWith("已保存") ? 3400 : 8000));
   let revealFrame;
   function revealSelected() {
     // Switching between avatar and text rows changes the height of every preceding row.
@@ -121,7 +128,8 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
       skip.setAttribute("aria-checked", String(enabled));
       skip.title = enabled ? "已开启免授权，点击恢复逐次确认" : "开启免授权，适用于本机所有 Bot 私聊和群聊的手动任务";
     }
-    const review = !!getState().waiting?.includes(s.id);
+    const review = s.activityId ? !!getState().reviewActivities?.includes(s.activityId) :
+      !!getState().waiting?.includes(s.id);
     if (!side && app.hasAttribute("data-review") !== review) app.toggleAttribute("data-review",review);
     if (selected === s.id) return;
     selected = s.id;
@@ -190,6 +198,7 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
       }
       if (Boolean(current.progress) !== Boolean(row.progress) ||
           current.toolStop !== row.toolStop ||
+          current.updates?.length !== row.updates?.length ||
           JSON.stringify(current.assignments) !== JSON.stringify(row.assignments) ||
           Boolean(current.thinking) !== Boolean(row.thinking) ||
           JSON.stringify(current.toolEvents) !== JSON.stringify(row.toolEvents)) structural = true;
@@ -199,11 +208,15 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
     if (structural) return render();
     if (!patches.length) return;
     for (const row of patches) {
+      if (getSelection()?.activityId && row.activityId !== getSelection().activityId) continue;
+      if (!getSelection()?.activityId && (row.temporary || row.delegated)) continue;
       const wrap = byId("transcript").querySelector('[data-line-id="' + row.id.replace(/[^a-zA-Z0-9_-]/g, "") + '"]');
+      if (!wrap && byId("dri-later")) continue; // 正在翻阅早期消息，当前页没有此回复。
       const bubble = wrap?.querySelector(".bt-bubble");
       const body = bubble?.firstElementChild;
       if (!body) return render();
       const text = readable(row.text);
+      if (text && bubble.parentElement.hidden) bubble.parentElement.hidden = false;
       if (bubble._driText !== text) {
         const open = href => invoke("team.file.open", {kind:getSelection().kind, id, lineId:row.id, href}).catch(e => notice(e.message));
         window.driMarkdown(body, markdown(text, mentionMarkup, open));
@@ -325,7 +338,11 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
         if (!ready() || seq !== revision) return;
       }
       dismissPanels();
-      if (p.button==="resume") {
+      if (p.button==="main") {
+        select("bot", getState().primaryId, null, "");
+        byId("dri-activity-toggle")?.getAttribute("aria-expanded") === "true" && byId("dri-activity-toggle").click();
+        focusChat();
+      } else if (p.button==="resume") {
         transcriptNavigation.latest();
         focusChat();
       } else if (p.button==="history-search") chatSearch.open(p.query || "");

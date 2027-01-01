@@ -206,3 +206,22 @@ def test_load_history_items_merges_thread_followups_into_one_row(monkeypatch):
     assert items[0]["task_id"] == "t1"
     assert items[0]["current_task_id"] == "t2"
     assert items[0]["description"] == "追问一轮"
+
+
+def test_managed_history_query_defers_task_lookup_and_honors_cancel(monkeypatch):
+    from types import SimpleNamespace
+
+    manager = _FakeManager({"t1": {"found": True, "status": "finished", "summary": {}}})
+    _patch_manager(monkeypatch, manager)
+    jobs = []
+    rows = []
+    load = _mod.load_history_items(
+        [_tool_msg('{"task_ids": ["t1"]}')], _FakeHost(),
+        background=lambda work, **kw: jobs.append((work, kw["on_done"])),
+    )
+    load(rows.extend)
+    assert not manager.calls and len(jobs) == 1
+    work, done = jobs.pop()
+    assert work(SimpleNamespace(cancelled=lambda: True)) == [] and not manager.calls
+    done(work(SimpleNamespace(cancelled=lambda: False)))
+    assert [row["task_id"] for row in rows] == ["t1"]

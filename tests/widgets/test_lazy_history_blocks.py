@@ -67,17 +67,23 @@ def test_lazy_mixed_history_prepares_each_result_once(qtbot, monkeypatch):
 
 
 def test_lazy_reasoning_only_reaches_first_mount(qtbot, monkeypatch):
-    from plugins.qt_frontend.widgets import message_card
+    frames = []
+
+    class View(QLabel):
+        def render_message(self, snapshot):
+            frames.append(snapshot)
 
     card = MessageCard(role="assistant")
     qtbot.addWidget(card)
+    card._output_mode = OutputMode("test", "测试", "", view_factory=View)
     monkeypatch.setattr(card, "_is_effectively_visible", lambda: True)
-    monkeypatch.setattr(message_card, "_should_use_qt_renderer", lambda *args, **kwargs: True)
     render_batch_to_assistant_card(
         card, [{"role": "assistant", "reasoning_content": "检查过程", "content": ""}], immediate_render=False
     )
     card.ensure_rendered()
-    assert "检查过程" in card.viewer._markdown_text
+    assert frames[-1]["history"] and not frames[-1]["streaming"]
+    reasoning = [b for b in frames[-1]["blocks"] if b["type"] == "reasoning"]
+    assert reasoning and reasoning[0]["content"] == "检查过程"
 
 
 def test_lazy_plain_history_avoids_rescanning_earlier_blocks(qtbot):

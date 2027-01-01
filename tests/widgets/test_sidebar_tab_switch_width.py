@@ -342,6 +342,20 @@ def test_frame_target_with_workbench_enough(qapp):
     assert TabManagerWindow._left_card_frame_target(win, 360) == _BASE_FRAME_W + 360
 
 
+def test_fullscreen_left_card_uses_same_width_on_chat_and_workbench(qapp):
+    """全屏主页面可以随左卡缩放，无需再为第二个页面预留宽度。"""
+    for total in (720, 880, 1400):
+        for on_chat in (True, False):
+            main = total - _BASE_FRAME_W
+            sizes = [_BASE_FRAME_W, main, 0] if on_chat else [_BASE_FRAME_W, 0, main]
+            win = _StubTargetWindow(sizes)
+            win._wb_fullscreen = True
+            win._workbench_frame = _StubWBFrame(visible=not on_chat)
+            target = TabManagerWindow._left_card_frame_target(win, 360)
+            expected = max(_BASE_FRAME_W + _LEFT_CARD_MIN_VISIBLE_WIDTH, total - _MIN_CHAT_WIDTH)
+            assert target == min(_BASE_FRAME_W + 360, expected)
+
+
 def test_frame_target_keeps_card_usable_when_tight(qapp):
     """让位后（wb=0）仍偏窄（总宽 800）：聊天区保 450，卡片区仍可用"""
     win = _StubTargetWindow([60, 740, 0])

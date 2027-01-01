@@ -175,3 +175,21 @@ def test_leader_succession_never_crosses_runs(team_env):
     tm.leave_team("worker")
     assert not tm.get_leader_window_id(run_id="b")
     assert tm.get_leader_window_id(run_id=team_env["run_id"]) == "win_91"
+
+
+
+def test_restored_acting_leader_survives_other_team_entry(team_env):
+    tm = team_env["tm"]
+    original_run = team_env["run_id"]
+    # 模拟 leader 已离队、冷恢复后只剩不同角色的成员。
+    tm.leave_team("win_90")
+    tm.set_leader_window_id("win_91")
+    tm.join_team("second-team-leader", "leader", run_id="second-run")
+    tm.set_leader_window_id("second-team-leader")
+    assert tm.get_leader_window_id(run_id=original_run) == "win_91"
+    assert tm.get_leader_window_id(run_id="second-run") == "second-team-leader"
+    # 显式同 run 交接后，旧接任者不能继续持有该 run 的队长身份。
+    tm.set_leader_window_id("win_92")
+    tm.set_leader_window_id("second-team-leader")
+    assert tm.get_leader_window_id(run_id=original_run) == "win_92"
+    assert [m["window_id"] for m in tm.get_members(run_id=original_run) if m.get("acting_leader")] == ["win_92"]

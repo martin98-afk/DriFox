@@ -15,7 +15,6 @@ def complete(owner, client, messages, tools, policy):
     if policy is None:
         return client.complete(prepared)
 
-    events = client._session_events
     history = client.session_messages
     cfg = client.llm_config or {}
     owner._read_batch = None
@@ -44,11 +43,6 @@ def complete(owner, client, messages, tools, policy):
             return role, root
         return None
 
-    def verify(text):
-        if events.evidence:
-            return events.evidence.check(events, text)
-        return events.review.check(text) if events.review else text
-
     facts = SimpleNamespace(
         isolated=client.runtime_isolated,
         round_count=owner._loop_round_count,
@@ -67,28 +61,19 @@ def complete(owner, client, messages, tools, policy):
             compound_paths=explicit_reads.compound_paths, test_invocation=explicit_reads.test_invocation
         ),
         prefetch=prefetch,
-        needs_review=bool(
-            (events.review and events.review.needs_proof()) or (events.evidence and events.evidence.needs_check())
-        ),
     )
     hold = policy.prepare(facts, prepared)
     owner._runtime_strategy = client._runtime_strategy = getattr(policy, "strategy", None)
     result = client.complete(prepared, hold=hold)
     if result.get("interjected"):
-        # 没有完整模型结果，不能交给验收策略或当作空回复完成。
+        # 没有完整模型结果，不能当作空回复完成。
         return result
     feedback = SimpleNamespace(
-        repair=getattr(events.evidence, "repair", None),
-        verify=verify,
-        can_verify=events.allowed_tools is None and not events.closed,
         parse=tool_call_parser.smart_parse_arguments,
     )
     outcome = policy.finish(feedback, prepared, result["text"], result["calls"])
     if outcome is None:
         client._continuation_count += 1
         return dict(retry=True)
-    if hold and not result["calls"] and feedback.can_verify and events.evidence and events.evidence.activity:
-        result["activity"].append(events.evidence.activity)
-        client.context_activity.emit(events.evidence.activity)
     answer, calls, extra = outcome
     return dict(result, text=answer, calls=calls, **extra)

@@ -25,7 +25,8 @@ def update_mail_custom_block(card: Any, delivery_id: str, meta: dict) -> bool:
         return False
     if block["data"] != meta:
         block["data"] = dict(meta)
-        _refresh_mail(card, getattr(card, "_content_data", None) or card._pending_content, True)
+        # 同一轮可能连续答复多封提问。立即更新引用数据，按现有流式节拍合并重绘。
+        _refresh_mail(card, getattr(card, "_content_data", None) or card._pending_content, False)
     return True
 
 
@@ -58,14 +59,35 @@ def append_mail_custom_block(
     与 MessageCard.append_text 原地追加块同理：不调用 set_content / ensure_content_blocks
     重建字典列表，保住流式期间 ``_tool_anchor_refs`` 对既有块对象的引用身份。
     """
-    if not isinstance(meta, dict) or not meta.get("body"):
-        return False
-    delivery_id = str(delivery_id or meta.get("event_id") or "")
-    if delivery_id and _mail_block(card, delivery_id, kind) is not None:
-        return False
+    return _append_mail_blocks(card, [(meta, delivery_id)], kind, immediate_end)
 
-    if hasattr(card, "_solidify_text_blocks"):
-        card._solidify_text_blocks()
+
+def append_reply_quotes(card, quotes):
+    """连续引用属于同一个新回复，完成去重和追加后只通知一次布局。"""
+    # 密集来信先完成数据提交，渲染交给现有流式定时器，与紧随的正文合并。
+    return _append_mail_blocks(card, quotes, "subagent_mail", len(quotes) == 1)
+
+
+def _append_mail_blocks(card, quotes, kind, immediate_end):
+    changed = False
+    for meta, delivery_id in quotes:
+        if not isinstance(meta, dict) or not meta.get("body"):
+            continue
+        delivery_id = str(delivery_id or meta.get("event_id") or "")
+        if delivery_id and _mail_block(card, delivery_id, kind) is not None:
+            continue
+        if not changed and hasattr(card, "_solidify_text_blocks"):
+            card._solidify_text_blocks()
+        _append_block(card, meta, delivery_id, kind)
+        changed = True
+    if changed:
+        if hasattr(card, "_dismiss_waiting_indicator"):
+            card._dismiss_waiting_indicator()
+        _refresh_mail(card, card._content_data, immediate_end)
+    return changed
+
+
+def _append_block(card, meta, delivery_id, kind):
     cd = getattr(card, "_content_data", None)
     block: Dict[str, Any] = {
         "type": "custom",
@@ -83,11 +105,6 @@ def append_mail_custom_block(
             cd.extend(dict(x) if isinstance(x, dict) else x for x in pc)
             card._pending_content = pc
     cd.append(block)
-
-    if hasattr(card, "_dismiss_waiting_indicator"):
-        card._dismiss_waiting_indicator()
-    _refresh_mail(card, cd, immediate_end)
-    return True
 
 
 def _refresh_mail(card, cd, immediate_end):

@@ -202,9 +202,14 @@ def test_mac_sidebar_button_reverses_in_place(ui_app, qtbot, monkeypatch):
             assert project_left >= sidebar_right, (fraction, project_left, sidebar_right)
         qtbot.waitUntil(lambda: not panel._animating)
         assert tm._splitter.sizes()[0] == compact_width and not bar._titlebar_brand.isVisible()
-        assert button.isVisible() and button.mapTo(tm, button.rect().center()).y() == center.y()
+        assert button.isVisible() and button.parentWidget() is bar
         assert button.mapTo(bar, QPoint()).x() == bar.MAC_TRAFFIC_LIGHT_PAD
-        assert button.geometry().right() < bar.width(), "折叠态侧栏按钮不能被标题栏边界裁掉"
+        assert button.geometry().right() < bar.width()
+        left = button.mapTo(tm, button.rect().center())
+        right = bar._workbench_btn
+        assert left.y() == center.y() == right.mapTo(tm, right.rect().center()).y()
+        assert button.iconSize() == right.iconSize() and button.size() == right.size()
+        assert tm.childAt(left) is button
         assert tm._tab_panel._collapsed_min_width <= 56
         assert sum(page.isVisible() for page in bar._tabs.values()) == 3
         assert bar._page_menu_btn.isVisible()

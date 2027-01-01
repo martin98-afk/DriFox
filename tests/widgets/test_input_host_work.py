@@ -104,3 +104,28 @@ def test_sdk_preload_once_on_first_active_edit(qtbot, monkeypatch):
     qtbot.keyClicks(editor, "abc")
     qtbot.waitUntil(lambda: bool(calls))
     assert len(calls) == 1 and calls[0] != threading.get_ident()
+
+
+def test_draft_warmup_forwards_only_selection_once_on_real_edit(qtbot, monkeypatch):
+    import threading
+
+    from plugins.qt_frontend import dependencies
+
+    calls = []
+    monkeypatch.setattr(dependencies, "prepare_draft", lambda *args: calls.append((args, threading.get_ident())))
+    editor = SendableTextEdit()
+    qtbot.addWidget(editor)
+    host = SimpleNamespace(_current_provider_name="provider", _current_model_name="flash")
+    editor._draft_model_owner = lambda: host
+    monkeypatch.setattr(editor, "hasFocus", lambda: False)
+    editor.setPlainText("restored")
+    assert not calls
+    monkeypatch.setattr(editor, "hasFocus", lambda: True)
+    qtbot.keyClicks(editor, "abcd")
+    qtbot.waitUntil(lambda: bool(calls))
+    assert len(calls) == 1 and calls[0][0] == ("provider", "flash")
+    assert calls[0][1] != threading.get_ident()
+    host._current_model_name = "second"
+    qtbot.keyClicks(editor, "x")
+    qtbot.waitUntil(lambda: len(calls) == 2)
+    assert calls[1][0] == ("provider", "second")

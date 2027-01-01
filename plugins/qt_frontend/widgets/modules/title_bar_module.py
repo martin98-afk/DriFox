@@ -108,6 +108,7 @@ class SessionBar(QWidget):
     """会话标题始终由页面布局定位。正式会话在下层铺满消息，首页只留拖拽带。"""
 
     viewport_item = None
+    _title_in_tab = False
 
     #: 标题行下方呼吸留白。行内控件高度是对齐契约的一部分（28px 时图标
     #: 中线落在 18~19，与右上 36×38 窗口按钮同带），不能再放大；标题条
@@ -326,11 +327,17 @@ class SessionBar(QWidget):
     @property
     def message_overlap(self) -> int:
         """让主动跳转的消息落在标题渐变结束处。"""
-        if self.viewport_item is None or self._welcome_active:
+        if self.viewport_item is None or self._welcome_active or not self.viewport_item.top:
             return 0
         return self.viewport_item.top + self.viewport_item.TOP_FADE
 
     # ── 显隐 / 平台 ───────────────────────────────────────
+
+    def set_title_in_tab(self, active: bool) -> None:
+        """全屏标签已显示会话名，撤下重复的标题行。欢迎页沿用原有布局。"""
+        if self._title_in_tab != active:
+            self._title_in_tab = active
+            self.setVisible(self._welcome_active or not active)
 
     def set_welcome_mode(self, active: bool) -> None:
         self._welcome_active = active
@@ -347,7 +354,7 @@ class SessionBar(QWidget):
             # 16777215 = QWIDGETSIZE_MAX：清掉 setFixedHeight 留下的上下限
             self.setMinimumHeight(0)
             self.setMaximumHeight(16777215)
-        self.setVisible(True)
+        self.setVisible(active or not self._title_in_tab)
         self.updateGeometry()
 
     def _sync_message_inset(self) -> None:

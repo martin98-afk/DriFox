@@ -15,7 +15,10 @@ import json
 import re
 from typing import Any, Dict, List, Optional
 
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal
+from weakref import WeakSet
+
+from PyQt5 import sip
+from PyQt5.QtCore import QSignalBlocker, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QScrollArea, QVBoxLayout, QWidget
 from drifox_zero.sdk import (
@@ -369,6 +372,8 @@ class _ProfileRow(QWidget):
 class ModelProfilesCard(QWidget):
     """统一模型、分级开关与可增删模型档案（插件详情页配置面）。"""
 
+    _cards = WeakSet()
+
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._read = caps_for("plugin.config.read", plugin=_PLUGIN_NAME, surface="ui")
@@ -378,6 +383,7 @@ class ModelProfilesCard(QWidget):
         self._editor: Optional[_ProfileRow] = None
         self._build()
         self._load()
+        self._cards.add(self)
 
     # ── UI ──────────────────────────────────────────────
 
@@ -498,6 +504,38 @@ class ModelProfilesCard(QWidget):
         self._unified.blockSignals(False)
         self._render()
 
+    @classmethod
+    def sync_assistant_changes(cls, event):
+        if event.get("plugin_name") != _PLUGIN_NAME or event.get("source") != "assistant":
+            return
+        for card in tuple(cls._cards):
+            if not sip.isdeleted(card):
+                card._sync_models()
+
+    def _sync_models(self):
+        # 不重建编辑行，不覆盖正在编辑的名称、说明或新建档案。
+        with QSignalBlocker(self._enabled):
+            self._enabled.setChecked(bool(self._read_value("tiered_models", False)))
+        with QSignalBlocker(self._unified):
+            self._unified.setCurrentData(self._read_value("subagent_model", ""))
+        legacy = {tier: self._read_value(f"model_{tier}", "") for tier in MODEL_TIERS}
+        fresh = normalize_model_profiles(self._read_value("model_profiles", ""), legacy)
+        existing = {p["id"] for p in self._profiles}
+        for item in fresh:
+            if item["id"] not in existing:
+                self._profiles.append(item)
+                self._insert_profile(item)
+        models = {item["id"]: item["model"] for item in fresh}
+        for item in self._profiles:
+            if item["id"] in models:
+                item["model"] = models[item["id"]]
+        for row in self._rows_host.findChildren(_ProfileRow):
+            if row._is_new or row._profile["id"] not in models:
+                continue
+            row._profile["model"] = models[row._profile["id"]]
+            with QSignalBlocker(row._model):
+                row._model.setCurrentData(row._profile["model"])
+
     def _save_general(self) -> None:
         if not callable(self._write):
             return
@@ -543,11 +581,14 @@ class ModelProfilesCard(QWidget):
         self._error.hide()
         self._add_button.show()
         for profile in self._profiles:
-            row = _ProfileRow(profile, self._tree, parent=self._rows_host)
-            row.changed.connect(self._on_row_changed)
-            row.removed.connect(self._remove_profile)
-            self._rows_layout.addWidget(row)
+            self._insert_profile(profile)
         self._empty.setVisible(not self._profiles)
+
+    def _insert_profile(self, profile):
+        row = _ProfileRow(profile, self._tree, parent=self._rows_host)
+        row.changed.connect(self._on_row_changed)
+        row.removed.connect(self._remove_profile)
+        self._rows_layout.insertWidget(self._rows_layout.count() - int(self._editor is not None), row)
 
     def _on_row_changed(self, data: Dict[str, str]) -> None:
         for index, profile in enumerate(self._profiles):

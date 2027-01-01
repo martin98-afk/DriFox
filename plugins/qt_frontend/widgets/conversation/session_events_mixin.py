@@ -13,6 +13,7 @@ from PyQt5.QtCore import QTimer
 
 from ...dependencies import base_tokens, engine_messages, event_bus
 from ...qt.info_bar import InfoBar, InfoBarPosition
+from ...session_client import SessionClient, display_state
 from ...utils import memory_governor
 from ..message_card import MessageCard
 from ..tab_manager_window import TabManagerWindow, _waiting_for_submit
@@ -282,7 +283,7 @@ class SessionEventsMixin(ConversationHost):
         )
         if not meta:
             return False
-        if payload.get("pending") or meta.get("starts_reply"):
+        if payload.get("pending") or meta.get("starts_reply") or meta.get("reply_group"):
             # 收信事件先于 run_started，不要把新来信粘在上一张已结束的卡尾。
             return False
         target = None
@@ -300,7 +301,10 @@ class SessionEventsMixin(ConversationHost):
             # 当前还没有助手卡（如空闲先收到提示，随后服务续轮创建回复卡）：等待下一轮再重建
             return False
         kind = "team_mail" if team else "subagent_mail"
-        return bool(append_mail_custom_block(target, meta, delivery_id, kind=kind))
+        # 执行期的回执可能在同一帧到达。按现有正文节拍派发补丁，结束时仍同步收尾。
+        viewer = getattr(target, "viewer", None)
+        merge = not team and getattr(viewer, "_streaming", False) and getattr(viewer, "_render_v2", False)
+        return bool(append_mail_custom_block(target, meta, delivery_id, kind=kind, immediate_end=not merge))
 
     def _bind_resumed_question(self, *, sync: bool = False) -> None:
         """接回后台续发的提问，保留已经开始显示的流式回复。"""
@@ -614,6 +618,10 @@ class SessionEventsMixin(ConversationHost):
                     continue
                 if message.get("role") == "tool_running":
                     self._tool_card_map[cid] = card
+                    # 切回时补水可能走差量捷径或卡上原本就没画出运行框（离开期间才开始
+                    # 的工具 / 事件丢失）：补齐运行框本身，不能只记页脚计时。
+                    if isinstance(card, MessageCard) and card._find_tool_progress(cid) is None:
+                        card.update_tool_streaming(cid, message["name"], message["arguments"])
                     card.mark_tool_started(cid, message["name"], message["arguments"], started_at=message["started_at"])
             if sys.platform == "win32" and pending_kept and isinstance(card, MessageCard):
                 from ..card_viewers import CodeWebViewer
@@ -706,7 +714,12 @@ class SessionEventsMixin(ConversationHost):
                     kept["stream_snapshot"] = round_messages
                     return
             has_rich = any(
-                isinstance(m, dict) and (m.get("role") == "tool" or m.get("reasoning_content") or m.get("tool_calls"))
+                isinstance(m, dict)
+                and (
+                    m.get("role") in ("tool", "tool_running")
+                    or m.get("reasoning_content")
+                    or m.get("tool_calls")
+                )
                 for m in round_messages
             )
             if has_rich or has_quotes:
@@ -847,7 +860,8 @@ class SessionEventsMixin(ConversationHost):
             return
         if etype == "run_started" and (event.get("followup") or event.get("delivery_id")):
             # 热切换回来时旧轮的开始通知也可能晚到，不能给新请求另建一张回复卡。
-            snapshot = self.backend.session_snapshot(session_id) or {}
+            display = display_state(self.backend, session_id)
+            snapshot = display["run"] if "run" in display else self.backend.session_snapshot(session_id) or {}
             active = snapshot.get("request_id")
             if (active and active != event.get("request_id")) or (not active and snapshot.get("queued")):
                 return
@@ -895,12 +909,22 @@ class SessionEventsMixin(ConversationHost):
             except Exception as exc:  # noqa: BLE001 - 重建失败不拦事件循环
                 logger.debug(f"[UnifiedSession] UI 事件重建浮层失败: {exc}")
         elif etype in (run_events.PERMISSION_DECIDED, run_events.QUESTION_ANSWERED):
-            if etype == run_events.QUESTION_ANSWERED and event.get("call_id") and (
-                event["call_id"] != self._question_tool_call_id
-            ):
+            current = (
+                self._question_tool_call_id if etype == run_events.QUESTION_ANSWERED else self._pending_permission_id
+            )
+            if not current or (event.get("call_id") and event["call_id"] != current):
                 return
             try:
+                # 旧回执可能比下一张卡的引擎回调更晚到达，编号也可能复用。
+                if event.get("seq"):
+                    pending = (self.backend.session_snapshot(session_id) or {}).get("pending") or {}
+                    if pending.get("seq", 0) > event["seq"]:
+                        return
                 self._dismiss_pending_overlay_cards()
+                # 其他客户端也能回答或审批，此时本地不会再收到按钮的关闭回调。
+                if self.__dict__.get("_ai_state") == "question":
+                    self._set_ai_state("streaming")
+                    self._restore_after_question_close()
             except Exception as exc:  # noqa: BLE001 - 收卡失败不拦事件循环
                 logger.debug(f"[UnifiedSession] UI 事件收起浮层失败: {exc}")
         elif etype in (run_events.ERROR, run_events.RUN_FINISHED, run_events.RUN_STOPPED):
@@ -925,16 +949,32 @@ class SessionEventsMixin(ConversationHost):
         session = self.session_manager.get_current_session()
         if session is None or session.session_id != self._current_session_id:
             return
-        message = next((m for m in reversed(session.messages) if m.get("_delivery_id") == delivery_id), None)
-        if message is None:
+        messages = session.messages
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if message.get("_delivery_id") == delivery_id:
+                break
+        else:
             return
         # 已由本会话的新请求唤醒。切换哨兵只拦旧请求，不能再吞掉这次回复。
         self._session_switched = False
+        if message.get("_subagent_mail"):
+            self._reuse_before_internal_reply()
         card = self._append_assistant_message(model_name=model, config_id=config_id)
         card._turn_id = delivery_id
         meta = engine_messages.extract_subagent_quote_meta(message)
         if meta and meta.get("starts_reply"):
-            card.append_subagent_mail(meta, delivery_id)
+            from ..subagent_mail import append_reply_quotes
+
+            # 只接本次预写的连续引用，不能跨过工具或把流式中途才到的信移到回复开头。
+            quotes = [(meta, delivery_id)]
+            for pos in range(index + 1, len(messages)):
+                following = messages[pos]
+                if (following.get("_subagent_mail") or {}).get("reply_group") != delivery_id:
+                    break
+                if quote := engine_messages.extract_subagent_quote_meta(following):
+                    quotes.append((quote, following["_delivery_id"]))
+            append_reply_quotes(card, quotes)
         self._reply_token = object()
         self._current_assistant_card = card
         self._response_start_time = time.time()
@@ -1258,6 +1298,9 @@ class SessionEventsMixin(ConversationHost):
             # 错误文本不再追加到正文，改由独立错误卡片展示（带重试按钮）。
             card.finish_streaming(force_dock_off=True)
             card.set_error_state(True, error_message=error)
+            if self.__dict__.get("_submitting_reply_token") is not None:
+                # 尚未确认接收时，拒绝回执可能会移除这张占位卡。保留简短的失败原因。
+                card._submission_error = str(error or "").partition("\n")[0][:160]
 
         self._is_streaming = False
         # 这里已经是最终失败，但 runner 可能要到本次事件分发结束才解除 pin。
@@ -1761,16 +1804,28 @@ class SessionEventsMixin(ConversationHost):
         # 关闭通知的监听者可以同步切换会话。先固定提问归属，通知后不能再清理新会话的卡片。
         call_id = self._question_tool_call_id
         sid = self._question_session_id()
-        if not sid or self.__dict__.get("_question_owner", (sid, call_id)) != (sid, call_id):
+        owner = self.__dict__.get("_question_owner")
+        if not sid or (owner is not None and owner != (sid, call_id)):
             return False
         if not self.backend.provide_question_answer(answer, session_id=sid, call_id=call_id):
             return False
-        if self._question_session_id() != sid or self._question_tool_call_id not in (call_id, None):
+        # 每次展示都会重新创建归属元组。即使两题编号相同，也只关闭原来的那一张。
+        new_owner = self.__dict__.get("_question_owner")
+        if (
+            self._question_session_id() != sid
+            or self._question_tool_call_id not in (call_id, None)
+            or (new_owner is not None and new_owner is not owner)
+        ):
             return True
         self._question_tool_call_id = None
         self.__dict__.pop("_question_owner", None)
-        self._set_ai_state("idle" if cancelled else "streaming")
         self._card_manager.hide_card("question", self._window_id)
+        if self.__dict__.get("_pending_permission_id"):
+            return True
+        # 回传时引擎可能已同步结束或报错。收卡不能覆盖此时的终态。
+        state = self.__dict__.get("_ai_state", "question")
+        if state == "question" or (cancelled and state == "streaming"):
+            self._set_ai_state("idle" if cancelled else "streaming")
         self._set_bottom_input_visible(True)
         self._restore_after_question_close()
         self._focus_input_if_active()
@@ -1898,8 +1953,11 @@ class SessionEventsMixin(ConversationHost):
             self._permission_floating_widget.clear()
 
     def _restore_after_permission_close(self) -> None:
-        """审批结束统一收尾：切回 streaming 态 + 恢复输入区（对齐提问卡收尾顺序）"""
-        self._set_ai_state("streaming")
+        """只在引擎尚未打开下一张交互卡时恢复输入区。"""
+        if self._pending_permission_id or self._question_tool_call_id:
+            return
+        if self.__dict__.get("_ai_state", "question") == "question":
+            self._set_ai_state("streaming")
         self._set_bottom_input_visible(True)
         self._restore_after_question_close()
         self._focus_input_if_active()
@@ -2137,6 +2195,21 @@ class SessionEventsMixin(ConversationHost):
             return
         window_id = str(getattr(self, "_window_id", "") or "")
         if attachment_only or len(title_source) <= 10:
+            backend = getattr(self, "backend", None)
+            if isinstance(backend, SessionClient) and display_state(backend, sid):
+                # 短标题在执行端一次校验、落盘和改名。迟到的回执不得覆盖手改标题或切换后的窗口。
+                def applied(ok, error=None, queued=False):
+                    if error:
+                        logger.warning(f"[Title] 自动标题提交失败: {error}")
+                    if not ok or getattr(self, "_is_destroyed", False):
+                        return
+                    if sid == self._current_session_id and not session.user_edited_title:
+                        self.title_edit.setText(self._get_session_display_title(session))
+                        self._sync_dialog_title()
+                    self._notify_history_data_changed()
+
+                backend.commit_generated_title(sid, title_source, applied)
+                return
             from ...dependencies import extensions_capabilities
 
             pool = extensions_capabilities.pool_for("qt_frontend", surface="ui", host=self)

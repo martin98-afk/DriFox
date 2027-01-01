@@ -25,6 +25,21 @@ def test_references_consume_duplicates_keep_paths_and_handle_folders():
     assert host._build_user_text_with_attachments("[[正文.md]]", [path]) == path
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("  请看这里 ", "请看这里"),
+        ("    a = 1\n    b = 2\n", "    a = 1\n    b = 2\n"),
+        (" \n ", ""),
+        ("  请看 [[A  B.txt]] ", "请看 资料/A  B.txt"),
+    ],
+)
+def test_attachment_prompt_normalizes_editor_text_before_appending_paths(raw, expected):
+    host = AttachmentInputMixin()
+    host._attachments = (["资料/A  B.txt"] if "[[" in raw else []) + ["目录/标注 图.png"]
+    assert host._build_user_text_with_attachments(raw) == (expected + "\n" if expected else "") + "目录/标注 图.png"
+
+
 def test_revisit_uses_current_thumbnail_and_can_force_a_refresh(qtbot, tmp_path, monkeypatch):
     photo = tmp_path / "照片.png"
     source = QImage(512, 96, QImage.Format_RGB32)

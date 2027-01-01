@@ -289,17 +289,19 @@ class AttachmentInputMixin:
 
     def _on_files_dropped(self, paths: list[str]):
         """输入框内部动作已完成排版；外部拖放及插件引用在这里补一次插入。"""
-        start = len(self._attachments)
-        if not self._add_attachments(paths):
+        seen = set(self._attachments)
+        added = list(dict.fromkeys(path for path in paths if path and path not in seen))
+        if not added:
             return
+        self._attachments.extend(added)
         edit = self.__dict__.get("input_area")
         if edit is not None and not edit._registering_files:
             present = set(edit.inline_file_paths())
-            fresh = [p for p in self._attachments[start:] if p not in present]
+            fresh = [p for p in added if p not in present]
             if fresh:
                 edit.insert_attachments(fresh, notify=False)
-                # 外部拖放先登记再插入，插入后才能确定同名胶囊的顺序。
-                self._sync_input_draft_attachments()
+        # 外部拖放先登记再插入，同名胶囊位置确定后只保存一次草稿。
+        self._sync_input_draft_attachments()
         self._rebuild_attachment_chips()
 
     def _refresh_attachment_presentation(self):
@@ -409,21 +411,6 @@ class AttachmentInputMixin:
         if not path or path in self._attachments:
             return False
         self._attachments.append(path)
-        self._sync_input_draft_attachments()
-        return True
-
-    def _add_attachments(self, paths: list[str]) -> bool:
-        """保留首次出现的顺序，整批只向会话草稿复制一次路径列表。"""
-        if len(paths) == 1:
-            return self._add_attachment(paths[0])
-        seen = set(self._attachments)
-        before = len(seen)
-        for path in paths:
-            if path and path not in seen:
-                self._attachments.append(path)
-                seen.add(path)
-        if len(seen) == before:
-            return False
         self._sync_input_draft_attachments()
         return True
 
@@ -684,7 +671,11 @@ class AttachmentInputMixin:
         self, user_text: str, attachments=None, *, embedded=(), session_refs=None
     ) -> str:
         """原位展开文件路径，未使用的路径逐行附在末尾。媒体及文本引用已有独立内容。"""
-        attachments = self._attachments if attachments is None else attachments
+        if attachments is None:
+            # 直接从编辑器预览时尚未经过发送入口。只处理草稿，不裁剪展开后的路径或引用正文。
+            attachments = self._attachments
+            if not session_refs:
+                user_text = _history_text(user_text)
         # 引用正文最后拼入，避免网页里的 [[...]]、代码缩进被占位符清理误改。
         from ...utils.input_context import read_context
 

@@ -13,6 +13,9 @@ def register_system(services):
 
     if services.surface == "ui":
         from ..capabilities import net_sync, platform
+        from ..capabilities.github_review import github_review
+
+        services.register("service.integrations:github_review", github_review)
 
         services.register("sync.register", net_sync.sync_register)
         platform.register_ui(services)

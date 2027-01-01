@@ -15,10 +15,13 @@
 - LockWorkStation() 立即锁屏（可选）。
 - 使用回退方案时定期刷新空闲计时器，已有电源请求不重复计数。
 
-非 Windows 平台：记录警告并提供 no-op 占位（可后续接入 caffeinate / systemd-inhibit）。
+macOS 使用 IOKit 电源断言，Linux 通过 systemd-inhibit 申请休眠抑制。
 """
+
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 import threading
 from typing import Dict, Optional
@@ -153,17 +156,131 @@ class _WindowsPower:
             return False
 
 
+class _MacPower:
+    """IOKit 断言属于当前进程，退出后系统也会自动释放。"""
+
+    def __init__(self):
+        self._ids = []
+
+    def acquire(self, display: bool) -> bool:
+        import ctypes as ct
+
+        cf = ct.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        io = ct.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+        string = cf.CFStringCreateWithCString
+        string.argtypes = [ct.c_void_p, ct.c_char_p, ct.c_uint32]
+        string.restype = ct.c_void_p
+        cf.CFRelease.argtypes = [ct.c_void_p]
+        cf.CFRelease.restype = None
+        create = io.IOPMAssertionCreateWithName
+        create.argtypes = [ct.c_void_p, ct.c_uint32, ct.c_void_p, ct.POINTER(ct.c_uint32)]
+        self._release = io.IOPMAssertionRelease
+        self._release.argtypes = [ct.c_uint32]
+        kinds = [b"PreventUserIdleSystemSleep"]
+        if display:
+            kinds.append(b"PreventUserIdleDisplaySleep")
+        reason = string(None, b"DriFox Lock Screen Remote", 0x08000100)  # UTF-8
+        if not reason:
+            return False
+        try:
+            for kind in kinds:
+                name = string(None, kind, 0x08000100)
+                if not name:
+                    return False
+                try:
+                    assertion = ct.c_uint32()
+                    if create(name, 255, reason, ct.byref(assertion)) != 0:  # kIOPMAssertionLevelOn
+                        return False
+                    self._ids.append(assertion.value)
+                finally:
+                    cf.CFRelease(name)
+            return True
+        finally:
+            cf.CFRelease(reason)
+            if len(self._ids) != len(kinds):
+                self.release()
+
+    def release(self) -> None:
+        while self._ids:
+            self._release(self._ids.pop())
+
+    def active(self) -> bool:
+        return bool(self._ids)
+
+    def lock_workstation(self) -> bool:
+        import ctypes
+
+        # 系统私有接口仅在 API 明确请求立即锁屏时探测，缺失时向调用方报告失败。
+        login = ctypes.CDLL("/System/Library/PrivateFrameworks/login.framework/login")
+        return login.SACLockScreenImmediate() == 0
+
+
+class _LinuxPower:
+    """让子命令在获得抑制锁后回报就绪。管道在应用崩溃时也会自动关闭。"""
+
+    def __init__(self):
+        self._process = None
+
+    def acquire(self, display: bool) -> bool:
+        import select
+
+        command = [
+            "systemd-inhibit",
+            "--who=DriFox",
+            "--why=DriFox Lock Screen Remote",
+            "--what=sleep:idle" if display else "--what=sleep",
+            "--mode=block",
+            "/bin/sh",
+            "-c",
+            "echo ready && exec /bin/cat >/dev/null",
+        ]
+        self._process = proc = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        with proc.stdout as stream:
+            if select.select([stream], [], [], 1)[0] and stream.readline() == b"ready\n" and self.active():
+                return True
+        self.release()
+        return False
+
+    def release(self) -> None:
+        proc, self._process = self._process, None
+        if proc is not None:
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+    def active(self) -> bool:
+        return self._process is not None and self._process.poll() is None
+
+    def lock_workstation(self) -> bool:
+        session = os.environ.get("XDG_SESSION_ID")
+        args = ["loginctl", "lock-session"]
+        if session:
+            args.append(session)
+        return subprocess.run(args, timeout=3, capture_output=True).returncode == 0
+
+
 class LockScreenRemoteManager:
     """锁屏远程管理器（进程内单例）。"""
 
     def __init__(self):
         self._win = _WindowsPower()
+        backend = {"darwin": _MacPower, "linux": _LinuxPower}.get(sys.platform)
+        self._power = backend() if backend else None
+        self._lock_requested = None
         self._enabled = False
-        self._lock_now = True
+        self._lock_now = False
         self._keep_display_on = True
         self._reassert_timer: Optional[threading.Timer] = None
         self._reassert_interval = 30  # 秒
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     # ---- 公共接口 ----
     def enable(self, lock_now: bool = False, keep_display_on: bool = True) -> Dict[str, object]:
@@ -174,22 +291,28 @@ class LockScreenRemoteManager:
             keep_display_on: 是否保持显示器常亮（否则仅阻止系统休眠）
         """
         with self._lock:
-            first_time = not self._enabled
+            first_time = not self.is_enabled()
             if self._enabled and self._keep_display_on != keep_display_on:
                 self._apply_power(False)
                 self._enabled = False
             self._lock_now = lock_now
+            self._lock_requested = None
             self._keep_display_on = keep_display_on
             if not self._enabled:
                 applied = self._apply_power(True)
-                if sys.platform == "win32" and not applied:
+                if not applied:
                     self._stop_reassert()
                     logger.warning("[LockScreenRemote] 系统未接受电源请求")
                     return self.status()
                 self._enabled = True
             if lock_now:
-                self._win.lock_workstation()
-            self._start_reassert()
+                try:
+                    self._lock_requested = (self._win if self._win.available else self._power).lock_workstation()
+                except (OSError, AttributeError, subprocess.SubprocessError) as exc:
+                    logger.warning(f"[LockScreenRemote] 无法请求锁屏: {exc}")
+                    self._lock_requested = False
+            if self._win.available:
+                self._start_reassert()
             if first_time:
                 logger.info("[LockScreenRemote] 已启用")
             return self.status()
@@ -207,28 +330,41 @@ class LockScreenRemoteManager:
 
     def toggle(self) -> Dict[str, object]:
         """切换开关状态。"""
-        return self.disable() if self._enabled else self.enable()
+        return self.disable() if self.is_enabled() else self.enable()
 
     def is_enabled(self) -> bool:
-        return self._enabled
+        with self._lock:
+            if self._enabled and not self._win.available and not self._power.active():
+                self._power.release()
+                self._enabled = False
+            return self._enabled
 
     def status(self) -> Dict[str, object]:
-        return {
-            "enabled": self._enabled,
-            "platform_windows": self._win.available,
-            "lock_now": self._lock_now,
-            "keep_display_on": self._keep_display_on,
-            "power_request_active": (
-                self._win._power_handle is not None if self._win.available else False
-            ),
-        }
+        with self._lock:
+            enabled = self.is_enabled()
+            return {
+                "enabled": enabled,
+                "platform_windows": self._win.available,
+                "lock_now": self._lock_now,
+                "lock_requested": self._lock_requested,
+                "keep_display_on": self._keep_display_on,
+                "power_request_active": self._win._power_handle is not None if self._win.available else enabled,
+            }
 
-    # ---- 内部实现 ----
     def _apply_power(self, on: bool) -> bool:
-        """开启 / 关闭电源抑制。优先 Power* API，失败回退 SetThreadExecutionState。"""
+        """开启 / 关闭电源抑制。Windows 优先 Power* API，失败回退 SetThreadExecutionState。"""
         if not self._win.available:
-            logger.warning("[LockScreenRemote] 非 Windows 平台或 API 不可用，仅切换内存状态")
-            return False
+            if self._power is None:
+                return False
+            if not on:
+                self._power.release()
+                return True
+            try:
+                return self._power.acquire(self._keep_display_on)
+            except (OSError, AttributeError, subprocess.SubprocessError) as exc:
+                logger.warning(f"[LockScreenRemote] 申请电源抑制失败: {exc}")
+                self._power.release()
+                return False
         if on:
             if self._win.create_request():
                 ok_sys = self._win.set_request(_POWER_REQUEST_SYSTEM_REQUIRED)

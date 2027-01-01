@@ -141,6 +141,24 @@ def test_reselect_preserves_highlight_and_notification(panel, qtbot):
     restyle.assert_not_called()
 
 
+def test_compact_selection_tracks_session_without_hover_trail(panel):
+    from plugins.qt_frontend.widgets.tab_panel import UIPluginRow
+
+    panel.add_tab("任务")
+    panel.add_tab("笔记")
+    panel.set_collapsed(True)
+    plugin = UIPluginRow("插件", parent=panel)
+    plugin.set_compact(True)
+    plugin.show()
+    for index in (0, 1, 0):
+        panel.set_active_index(index)
+        plugin.set_docked(index == 0)
+        current, previous = panel._items[index], panel._items[1 - index]
+        assert current._tint_alpha == current._SELECTED_ALPHA
+        assert previous._tint_alpha <= previous._HOVER_ALPHA
+        assert plugin._tint_alpha == (plugin._SELECTED_ALPHA if index == 0 else 0)
+
+
 def test_hover_hidden_midway_does_not_resume_on_show(panel, qtbot):
     panel.add_tab("任务")
     panel.add_tab("笔记")

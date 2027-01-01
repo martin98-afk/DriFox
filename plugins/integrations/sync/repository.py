@@ -100,6 +100,14 @@ def _check(cancel):
 
 
 def _github(client, identifier, cancel, progress):
+    def notify(code):
+        progress(f"在 github.com/login/device 输入一次性验证码：{code}")
+
+    return github_device_grant(client, identifier, cancel, notify)
+
+
+def github_device_grant(client, identifier, cancel, on_code):
+    """共用 GitHub 设备授权，仅在宿主内返回结果，由调用方决定是否绑定同步。"""
     headers = {"Accept": "application/json"}
     response = client.post("https://github.com/login/device/code", headers=headers,
                            data={"client_id": identifier, "scope": "repo"})
@@ -107,7 +115,8 @@ def _github(client, identifier, cancel, progress):
         raise SyncError("GitHub 设备授权不可用，请发布方检查 OAuth 应用的设备流设置。")
     data = response.json()
     _check(cancel)
-    progress(f"在 github.com/login/device 输入一次性验证码：{data['user_code']}")
+    on_code(data["user_code"])
+    _check(cancel)
     webbrowser.open("https://github.com/login/device?" + urlencode({"user_code": data["user_code"]}))
     interval = max(5, int(data.get("interval", 5)))
     end = time.monotonic() + min(int(data["expires_in"]), 900)
@@ -116,10 +125,11 @@ def _github(client, identifier, cancel, progress):
             "client_id": identifier, "device_code": data["device_code"],
             "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
         }).json()
+        _check(cancel)
         if grant.get("access_token"):
             return grant
         if grant.get("error") == "slow_down":
-            interval += 5
+            interval = max(interval + 5, int(grant.get("interval", 0)))
         elif grant.get("error") != "authorization_pending":
             break
     _check(cancel)

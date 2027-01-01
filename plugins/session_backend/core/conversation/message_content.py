@@ -279,7 +279,7 @@ def _set_consolidate_cache(
 
 # ==========
 
-VALID_MESSAGE_ROLES = {"system", "user", "assistant", "tool"}
+VALID_MESSAGE_ROLES = frozenset({"system", "user", "assistant", "tool"})
 
 # 渲染敏感标记（按长度降序排列，避免部分匹配）
 # ⚠️ 表内**不得出现空串**：空分支会被 join 成正则 `|</think>|...` 的首个
@@ -936,7 +936,7 @@ def normalize_tool_call(tool_call: Any) -> Optional[Dict[str, Any]]:
     # 🔧 透传 Gemini thought_signature（历史存档/加载也走 normalize_message，必须保留）
     sig = tool_call.get("thought_signature")
     if sig:
-        normalized["thought_signature"] = sig
+        normalized["thought_signature"] = deepcopy(sig)
     return normalized
 
 
@@ -1044,6 +1044,9 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
     # 只共享白名单中的固定标识，用户正文和自定义模型名不进入全局字符串表。
     normalized: Dict[str, Any] = {"role": intern(role) if type(role) is str else role}
     hook_event = message.get("_hook_event")
+    if not isinstance(hook_event, str):
+        # 旧记录中损坏的可选标记不应阻止整段历史打开。
+        hook_event = None
     turn_id = user_turn_id(message) if role == "user" else None
     # 子代理完成/进展事件本身就代表内部投递。旧版不同版本的文案前缀并不
     # 稳定，因此迁移依据事件身份，避免依赖正文格式再次漏判。
@@ -1193,8 +1196,8 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
         if isinstance(transport := message.get("_model_transport"), dict):
             normalized["_model_transport"] = deepcopy(transport)
         # 保留 _hook_event 标记，确保能通过 save/load 持久化
-        if "_hook_event" in message:
-            normalized["_hook_event"] = message["_hook_event"]
+        if hook_event is not None:
+            normalized["_hook_event"] = hook_event
         else:
             # 迁移旧数据：无 _hook_event 但内容格式匹配的 → 自动补上标记
             _restore_legacy_hook(message, normalized, include_team_mail=False)
@@ -1293,9 +1296,9 @@ def normalize_message(message: Any) -> Optional[Dict[str, Any]]:
     if message.get("model_name"):
         normalized["model_name"] = str(message.get("model_name"))
     # 保留 _hook_event 标记，确保能通过 save/load 持久化
-    if "_hook_event" in message:
-        normalized["_hook_event"] = message["_hook_event"]
-        if message["_hook_event"] == "SessionStart" and message.get("_handoff_received") is True:
+    if hook_event is not None:
+        normalized["_hook_event"] = hook_event
+        if hook_event == "SessionStart" and message.get("_handoff_received") is True:
             normalized["_handoff_received"] = True
             handoff_content = message.get("_handoff_content")
             if isinstance(handoff_content, str) and handoff_content.strip():

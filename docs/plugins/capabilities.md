@@ -191,6 +191,29 @@ UI 插件显式声明高风险能力 `session.background` 后，在主线程调�
 
 平台插件只需注入 `service.system-im:register_platform` 即可交付适配器。平台本身无需申请后台会话权限。跨插件服务见[平台接入示例](gateway-platforms.md)和[IM 服务列表](../../plugins/system-im/README.md)。
 
+### 复用 GitHub 登录和独立设备授权
+
+`service.integrations:github_review` 是外部集成插件提供的桌面 UI 服务。消费插件必须在清单中精确声明并获得授权。它可以使用当前 GitHub 账号查看私有代码、提交审查、应用修改建议和合并 PR。接入方应在写入前显示账号和目标并让用户明确操作。
+
+```python
+key = "service.integrations:github_review"
+review = pool[key] if key in pool else None
+identity = review() if review else None
+if identity:
+    # 在后台线程中执行网络请求。整个审查页复用同一份身份快照。
+    result = review("/repos/owner/project/pulls/42", identity=identity)
+```
+
+- 无参调用只返回 `login` 和 `generation`。没有绑定 GitHub 账号时返回空值。宿主负责个人账号的登录、凭据和请求认证。接口不接受域名、自定义请求头或访问令牌。
+- 通过 `method`、`params`、`body` 指定方法、查询参数和 JSON 请求体。支持当前用户、PR 搜索、差异与活动、检查、版本文件、审查评论、标签、审查人、合并及限定的 GraphQL 审查操作。具体路径见 [GitHub 审查接口](../../plugins/integrations/capabilities/github_review.py)。
+- 响应包括 `status`，成功时包含 `text`，正文超过 16 MiB 时仅标记 `truncated`。登录变化后旧身份失效，应刷新列表并切换到对应账号的草稿。不要通过其他账号重试写入。
+
+独立授权由审查页的用户操作触发。以下操作在后台线程运行。系统密钥库按数据目录和插件名分开保存授权，不绑定个人信息、创建同步仓库或返回访问令牌。
+
+- `review(action="login", cancel=event, progress=on_code)` 打开 GitHub 设备授权页，回调只收到一次性用户验证码。登录完成后返回含 `login` 和本机绑定标识的身份快照。使用 `threading.Event` 取消等待，关闭页面时调用 `event.set()`。
+- `review(action="saved")` 返回本插件的独立登录快照或空值。后续请求用 `identity` 传回快照，不能混用个人账号和独立授权。
+- `review(action="logout", identity=snapshot)` 删除本机该插件的独立登录。不会撤销 GitHub 上的应用授权或断开个人同步。
+
 ### 跨插件服务的发布、重绑与排障
 
 一个插件可以发布一个可调用操作，另一个插件用现有的能力池接入。服务可以晚于使用方加载。上游退出时，使用方只停止依赖它的功能。若整个插件都必须等待另一个插件安装且版本合适，仍应使用清单的 `dependencies.plugins`。
@@ -409,6 +432,8 @@ drifox_zero.capabilities.pool.CapabilityDenied:
 > `model.complete` 是插件「要一段模型输出、不需要完整对话栈」的唯一正确入口：请求头由宿主 `resolve_extra_headers` 统一组装（OpenCode 的 `x-opencode-session`、服务商伪装头）。插件自建 client 会漏掉这层，OpenCode 网关直接 400 `MissingSessionID`。
 
 可选参数 `history` 接受由调用方提供的纯文本用户和助手消息，只保留 `role` 与 `content`，插入在系统提示和本次 `prompt` 之间。`cancelled` 接受线程安全的无参回调，返回真时中止请求。可选参数 `retry_transient=True` 允许在同一超时预算内对可重试的临时故障再尝试一次，默认仅尝试一次。插件补全沿用目标模型的协议选择。普通 Chat 使用兼容接口，Anthropic Messages、Responses 等使用对应的隔离传输和动态认证头。轻量补全不主动开启深度思考，不改变会话的思考设置。指定追问生成模型时，按该模型自己的服务商和协议发送。
+
+可选的 `on_progress(event)` 在调用线程上提供预览。传入时优先使用宿主已注册的协议传输，与最终回复共用一次请求。正文片段为 `{"delta": "…"}`，独立的思考事件只报告 `{"phase": "reasoning"}`。收到 `{"reset": true}` 表示重试，应清空当前预览。失败时可收到 `{"error": "billing"}` 等固定分类，不传递原始异常。回调异常不触发重新计费。调用方自行节流、跨线程投递并避免阻塞。只有最终返回的非空字符串可用作完整回答。取消、截断或失败时丢弃预览。旧宿主可先用 `inspect.signature` 检查是否支持此参数。
 
 ### 服务商
 

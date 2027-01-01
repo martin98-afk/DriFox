@@ -50,7 +50,7 @@ ChatSession = chat_session.ChatSession
 # 每次完成至少一批离屏卸载，给 Qt 留出绘制与处理下一次输入的时间。
 _QUOTA_UNLOAD_BUDGET_S = 0.006
 _IDLE_RECYCLE_CARD_LIMIT = 6
-_IDLE_RENDER_BUDGET_S = 0.007
+_IDLE_RENDER_BUDGET_S = 0.004
 _SCROLL_RENDER_BUDGET_S = 0.004
 
 # 自适应高度的历史卡没有固定正文上限，限制冷加载时按字符数推算的占位。
@@ -1125,6 +1125,30 @@ class MessageBatchMixin(ConversationHost):
                     f"cost={(time.perf_counter() - _restore_t0) * 1000:.1f}ms"
                 )
 
+                # 恢复已消耗本拍的布局预算，回收推到下一拍，重新读取视口。
+                if restored and time.perf_counter() >= deadline:
+                    self._schedule_restore_continuation()
+                    return
+
+            # 跟随到底时，远处的聊天页无需等到填满 8 批。非共享画布没有暂停帧的信号。
+            # 沿用预建边界，防止停滚后的下一拍又重建同一页。
+            if vp_end == len(self._batch_cards) - 1 and not self.__dict__.get("_is_streaming"):
+                above, _ = self._restore_batch_margins(vp_start, vp_end)
+                for idx in range(vp_start - above - 1, active_start - 1, -1):
+                    if any(
+                        getattr(viewer, "_frames_paused", False) is True
+                        or (
+                            getattr(viewer, "_canvas_candidate", False) is True
+                            and (above == 0 or getattr(viewer, "_shared_canvas", None) is False)
+                            and getattr(viewer, "_remote", None) is False
+                        )
+                        for card in self._batch_cards[idx] or ()
+                        if (viewer := getattr(card, "viewer", None)) is not None
+                    ):
+                        active_start = idx + 1
+                        # 流式新卡可能尚未计入配额，卸下旧页之前按实况校准。
+                        self._recount_rendered_cards()
+                        break
             recycled_count = self._recycle_outside_buffer(active_start, active_end, (vp_start, vp_end))
             if recycled_count or lazy_render_count:
                 logger.debug(
@@ -1137,7 +1161,40 @@ class MessageBatchMixin(ConversationHost):
         if self._rendered_card_count > self._effective_max_rendered_cards():
             self._recycle_lru_batches()
 
-    def _recycle_outside_buffer(self, active_start: int, active_end: int, vp_range: tuple[int, int]) -> int:
+    def _reuse_before_internal_reply(self):
+        """连续来信建页前先腾出已滚离视口的旧页，避免先创建整批文档再被动淘汰。"""
+        batches = self.__dict__.get("_batch_cards")
+        if not batches or len(batches) < 3 or self.__dict__.get("_is_virtual_recycling"):
+            return
+        if (
+            self.__dict__.get("_is_destroyed")
+            or self.__dict__.get("_chat_page_hidden")
+            or self._is_loading_history_batches
+            or self._is_jump_in_flight()
+            or not self._should_follow_bottom()
+            or not self._is_view_at_bottom()
+        ):
+            return
+        from ..servo_view import chat_servo_owner
+        from ..webview_pool import WebViewPool
+
+        pool = WebViewPool.get_instance()
+        owner = chat_servo_owner(self.chat_container)
+        if owner is None or not pool.enabled or pool.can_reuse_chat(owner):
+            return
+        start, end = self._resolve_viewport_range()
+        if start <= 0 or end != len(batches) - 1:
+            return
+        self._is_virtual_recycling = True
+        try:
+            self._recount_rendered_cards()
+            self._recycle_outside_buffer(start, len(batches), (start, end), reuse=True)
+        finally:
+            self._is_virtual_recycling = False
+
+    def _recycle_outside_buffer(
+        self, active_start: int, active_end: int, vp_range: tuple[int, int], *, reuse: bool = False
+    ) -> int:
         """同一轮回收共用替换前的视口范围，避免按新旧控件共存时的临时高度计算距离。"""
         with _defer_placeholder_layout(self):
             recycled_count = 0
@@ -1155,7 +1212,7 @@ class MessageBatchMixin(ConversationHost):
                 if more or stale:
                     break
                 indices = (
-                    range(min(active_start, len(batches)))
+                    range(max(0, active_start - 6) if reuse else 0, min(active_start, len(batches)))
                     if above
                     else range(len(batches) - 1, max(0, active_end) - 1, -1)
                 )
@@ -1175,11 +1232,18 @@ class MessageBatchMixin(ConversationHost):
                     ):
                         more = True
                         break
+                    if reuse and not any(
+                        getattr(getattr(card, "viewer", None), "_canvas_candidate", False) is True for card in cards
+                    ):
+                        continue
                     alive, height, first, overhead = _measure_recycled_batch(self, cards)
                     if alive:
                         if self._install_batch_placeholder(batch_idx, height, first, overhead):
                             if self.chat_container.__dict__.get("_servo_history_frames"):
                                 self._retain_history_frame(batch_idx, alive)
+                        elif reuse:
+                            # 续轮同步借页必须高度守恒，不能摘下无法占位的卡片。
+                            continue
                         elif above:
                             above_removed_height += height
                         widgets.extend(alive)
@@ -1195,6 +1259,8 @@ class MessageBatchMixin(ConversationHost):
                         stale = True
                         break
                     batches[batch_idx] = None
+                    if reuse:
+                        break
 
             # ── 执行回收（从布局移除 + deleteLater）──
             if above_widgets:
@@ -1550,7 +1616,7 @@ class MessageBatchMixin(ConversationHost):
         return max(*self._restore_batch_margins(*self._resolve_viewport_range()))
 
     def _restore_batch_margins(self, vp_start: int, vp_end: int) -> tuple[int, int]:
-        """分别覆盖视口上下各 1.5 屏，同时在回收缓冲区内留出淘汰余量。"""
+        """翻阅时上下各预建 1.5 屏，停在末尾时保留上方一屏。"""
         limit = max(1, self._virtual_buffer_batches())
         # ⚠️ 必须严格小于保留圈：窗口 == 保留圈会重启 T42 对拆自激
         # （第二步卸载圈外 → 第 1.5 步重建圈内 → 圈内圈外边界每 0.5s 互殴）。
@@ -1563,7 +1629,27 @@ class MessageBatchMixin(ConversationHost):
         if viewport_h <= 0:
             span_up = span_down = max(1, limit // 2)
         else:
-            need_px = int(viewport_h * 1.5)
+            at_tail = vp_end == len(self.__dict__.get("_batch_cards") or ()) - 1
+            need_px = viewport_h if at_tail else int(viewport_h * 1.5)
+            # 密集来信整页高于视口时，留等高占位，避免同一离屏文档在空闲拍反复加载。
+            batches = self.__dict__.get("_message_batch") or ()
+            if (
+                at_tail
+                and 0 < vp_start <= len(batches)
+                and any(isinstance(msg, dict) and msg.get("_subagent_quote") for msg in batches[vp_start - 1] or ())
+                and (
+                    self._batch_height_estimate(vp_start - 1) >= viewport_h
+                    or (
+                        vp_start >= 2
+                        and any(
+                            isinstance(msg, dict) and msg.get("_subagent_quote") for msg in batches[vp_start - 2] or ()
+                        )
+                        and self._batch_height_estimate(vp_start - 2) + self._batch_height_estimate(vp_start - 1)
+                        >= viewport_h
+                    )
+                )
+            ):
+                need_px = 0
             # 上方：从 vp_start 向上累加
             span_up = 0
             acc = 0
@@ -2425,7 +2511,7 @@ class MessageBatchMixin(ConversationHost):
                     continue
         return total
 
-    def _remember_session_card_cache_meta(self, session_id: str, has_widgets: bool) -> None:
+    def _remember_session_card_cache_meta(self, session_id: str, has_widgets: bool, *, known_ids=None) -> None:
         cache = self.__dict__.get("_session_card_cache")
         if cache is None or not session_id:
             return
@@ -2437,7 +2523,7 @@ class MessageBatchMixin(ConversationHost):
             "cached_at": time.time(),
         }
         try:
-            self._cleanup_session_card_cache()
+            self._cleanup_session_card_cache(known_ids=known_ids) if known_ids is not None else self._cleanup_session_card_cache()
         except Exception:  # noqa: BLE001
             pass
 
@@ -2479,6 +2565,7 @@ class MessageBatchMixin(ConversationHost):
         entry = (self.__dict__.get("_kept_session_tabs") or {}).get(sid)
         if entry is None or not entry.get("running"):
             return
+        entry["activity_revision"] = entry.get("activity_revision", 0) + 1
         # 推迟一拍：行移除后宿主还会尝试排队续发（新 run 可能立刻开始）。
         try:
             QTimer.singleShot(
@@ -2488,11 +2575,42 @@ class MessageBatchMixin(ConversationHost):
         except Exception:  # noqa: BLE001
             pass
 
-    def _retire_kept_running_if_idle(self, session_id: str) -> None:
+    def _retire_kept_running_if_idle(self, session_id: str, *, pinned_hint=None) -> None:
         entry = (self.__dict__.get("_kept_session_tabs") or {}).get(session_id)
         if entry is None or not entry.get("running"):
             return
-        if self._session_is_running(session_id):
+        if pinned_hint is None:
+            backend = self.__dict__.get("backend")
+            query = getattr(backend, "query_history_pinned", None)
+            if callable(query):
+                if entry.get("retire_pending"):
+                    return
+                entry["retire_pending"] = True
+                revision = entry.get("activity_revision", 0)
+                from weakref import ref
+
+                owner = ref(self)
+
+                def settled(pinned, error):
+                    host = owner()
+                    if host is None or host.__dict__.get("_is_destroyed"):
+                        return
+                    if (host.__dict__.get("_kept_session_tabs") or {}).get(session_id) is not entry:
+                        return
+                    entry.pop("retire_pending", None)
+                    if entry.get("activity_revision", 0) != revision:
+                        host._retire_kept_running_if_idle(session_id)
+                    elif error is None and pinned is False:
+                        host._retire_kept_running_if_idle(session_id, pinned_hint=False)
+
+                try:
+                    query(session_id, settled)
+                except Exception:  # noqa: BLE001
+                    entry.pop("retire_pending", None)
+                return
+            if self._session_is_running(session_id):
+                return
+        elif pinned_hint:
             return
         keep = self._load_tab_keep_secs()
         if keep <= 0:
@@ -2515,7 +2633,7 @@ class MessageBatchMixin(ConversationHost):
         timer.start(keep * 1000)
         entry["timer"] = timer
 
-    def _keep_previous_session_tab(self) -> bool:
+    def _keep_previous_session_tab(self, *, running_hint=None, stream_snapshot=None, known_ids=None) -> bool:
         """切走时保留当前会话的卡片 widget（多槽）。
 
         - 运行中会话（_session_is_running）：常驻，不设过期，可同时驻留多个。
@@ -2525,7 +2643,7 @@ class MessageBatchMixin(ConversationHost):
         if not self._displayed_session_id or not self.chat_layout.count():
             return False
         sid = self._displayed_session_id  # _take_chat_widgets 会置空它，先取
-        running = self._session_is_running(sid)
+        running = self._session_is_running(sid) if running_hint is None else running_hint
         if not running and keep <= 0:
             return False
         self._hook_kept_activity()
@@ -2570,14 +2688,17 @@ class MessageBatchMixin(ConversationHost):
             "full_range": self.__dict__.get("_history_drag_full", False),
             "window": (self._visible_batch_start, self._visible_batch_end),
             "running": running,
-            "stream_snapshot": self._capture_kept_stream_snapshot(sid) if running else None,
+            "stream_snapshot": (self._capture_kept_stream_snapshot(sid) if running_hint is None else stream_snapshot) if running else None,
             "active_card": active_card,
             "pending_lazy_cards": tuple(self._pending_lazy_cards),
         }
         # 占位登记随驻留树归档：当前会话上下文已不复用这些占位控件
         self._batch_placeholders = {}
         self._batch_placeholder_overhead = {}
-        self._remember_session_card_cache_meta(sid, has_widgets=True)
+        if known_ids is None:
+            self._remember_session_card_cache_meta(sid, has_widgets=True)
+        else:
+            self._remember_session_card_cache_meta(sid, has_widgets=True, known_ids=known_ids)
         # 状态重置段：与 _clear_chat_area 头部语义保持同步（widget 已由
         # _take_chat_widgets 摘出，这里只复位窗口状态，供新会话干净重建）
         self._visible_batch_start = 0
@@ -2901,7 +3022,7 @@ class MessageBatchMixin(ConversationHost):
         self.__dict__.pop("_history_prefetch_top", None)
         return widgets
 
-    def _cache_current_session_cards(self):
+    def _cache_current_session_cards(self, *, previous_session=None, known_ids=None):
         """
         切换会话时彻底清理当前会话的卡片，释放内存。
 
@@ -2916,7 +3037,7 @@ class MessageBatchMixin(ConversationHost):
         _clear_lazy_queue(self)
         self._prepared_history = None
 
-        current_session = self.session_manager.get_current_session()
+        current_session = previous_session if previous_session is not None else self.session_manager.get_current_session()
         if current_session:
             self._session_card_cache[current_session.session_id] = {
                 "batch_count": len(self._message_batch),
@@ -2929,7 +3050,7 @@ class MessageBatchMixin(ConversationHost):
         # 缓存淘汰：写入后立即按 MAX_SESSION_CARD_CACHE_SIZE 淘汰过期条目，
         # 防止 _session_card_cache 随会话切换无限增长（复活 _cleanup_session_card_cache）。
         try:
-            self._cleanup_session_card_cache()
+            self._cleanup_session_card_cache(known_ids=known_ids) if known_ids is not None else self._cleanup_session_card_cache()
         except Exception:
             pass
 
@@ -2962,9 +3083,9 @@ class MessageBatchMixin(ConversationHost):
         base_tokens.clear_session_token_caches(keep_text_estimates=True)
         QTimer.singleShot(0, self._flush_deleted_chat_widgets)
 
-    def _cleanup_session_card_cache(self):
+    def _cleanup_session_card_cache(self, *, known_ids=None):
 
-        all_session_ids = set(session_ids(self.session_manager))
+        all_session_ids = set(session_ids(self.session_manager)) if known_ids is None else set(known_ids)
         cleanup_stale_card_cache(self._session_card_cache, all_session_ids, constants.MAX_SESSION_CARD_CACHE_SIZE)
 
     def _is_widget_alive(self, widget: Optional[QWidget]) -> bool:
@@ -4067,13 +4188,12 @@ class MessageBatchMixin(ConversationHost):
 
     def _reuse_distant_history_page(self, card):
         """拖到历史远端时，将保留区外已落定的网页交给即将显示的回复。"""
-        from ..card_render_core import _qt_renderer_enabled
         from ..webview_pool import WebViewPool
 
         pool = WebViewPool.get_instance()
         from ..servo_view import chat_servo_owner
 
-        if not pool.enabled or _qt_renderer_enabled() or card.role != "assistant":
+        if not pool.enabled or card.role != "assistant":
             return
         from ..history_scene import raster_history
 

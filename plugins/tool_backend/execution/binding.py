@@ -128,8 +128,15 @@ def _call_provider(resources, tool_name, args, local_call_id, hook_context, loca
             if value is None or not isinstance(spec, dict):
                 return False
             # 仅显式允许零长度时承认空串。缺省字符串仍要求有内容。
-            empty_string = spec.get("type") == "string" and value == "" and spec.get("minLength") == 0
-            if not empty_string and spec.get("type") not in ("array", "boolean", "integer", "number"):
+            variants = spec.get("anyOf")
+            fields = variants if isinstance(variants, list) else [spec]
+            if not any(
+                isinstance(field, dict) and (
+                    field.get("type") in ("array", "boolean", "integer", "number") and value != ""
+                    or field.get("type") == "string" and value == "" and field.get("minLength") == 0
+                )
+                for field in fields
+            ):
                 return False
             # 只在确有空值时检查该字段，遵守 minItems、minimum 和 enum 等约束。
             from jsonschema import Draft7Validator

@@ -29,6 +29,7 @@ class _FakeRunner:
     def __init__(self) -> None:
         self.started: list[tuple[str, str, str, dict]] = []
         self.stopped: list[str] = []
+        self.exclusive_request_id = ""
         self.start_result = True
         self.start_error: Exception | None = None
 
@@ -75,6 +76,78 @@ def test_send_prefers_runner_over_fallback_dispatcher():
     row = svc.activity("s1")
     assert row is not None and row.state is ActivityState.RUNNING
     assert row.request_id == rid
+
+
+@pytest.mark.parametrize("kind", ["runner", "dispatcher", "rejected", "detached"])
+def test_synchronous_queue_drain_does_not_reenter_or_strand_requests(kind):
+    """同步完成或拒绝会立即腾出执行槽，大量积压不能按队长消耗 Python 栈。"""
+    service = ConversationService(policy=RuntimePolicy(max_parallel_runs=1))
+    started, ended = [], []
+    depth = peak = 0
+
+    def start(request):
+        nonlocal depth, peak
+        depth += 1
+        peak = max(peak, depth)
+        try:
+            started.append(request.request_id)
+            if request.request_id == "head":
+                return True
+            if kind == "rejected":
+                return False
+            service.publish("s", ev.RUN_FINISHED, {"request_id": request.request_id})
+            return True
+        finally:
+            depth -= 1
+
+    def receive(sid, event):
+        if event["type"] == ev.RUN_FINISHED:
+            ended.append((event["request_id"], event.get("ok", True)))
+
+    if kind == "dispatcher":
+
+        def dispatch(sid, request):
+            start(request)
+
+        service.dispatcher = dispatch
+    else:
+
+        class SynchronousRunner(_FakeRunner):
+            def start(self, req):
+                return start(req)
+
+        service.attach_runner("s", SynchronousRunner())
+    service.subscribe("s", receive)
+    try:
+        service.send("s", "等待", request_id="head")
+        ids = [str(index) for index in range(600)]
+        for rid in ids:
+            service.send("s", rid, request_id=rid)
+        if kind == "detached":
+            service.detach_runner("s")
+        service.publish("s", ev.RUN_FINISHED, {"request_id": "head"})
+        assert service.pending_count("s") == 0 and not service.snapshot("s")["running"]
+        assert started == (["head"] if kind == "detached" else ["head", *ids])
+        assert ended == [("head", True), *((rid, kind in ("runner", "dispatcher")) for rid in ids)]
+        assert peak == 1
+    finally:
+        service.forget_session("s")
+
+
+def test_runner_can_start_an_independent_session_before_returning():
+    service = ConversationService()
+    order = []
+
+    def dispatch(sid, request):
+        order.append(sid)
+        if sid == "parent":
+            service.send("child", "独立会话")
+            order.append("return")
+        service.publish(sid, ev.RUN_FINISHED, {"request_id": request.request_id})
+
+    service.dispatcher = dispatch
+    service.send("parent", "主会话")
+    assert order == ["parent", "child", "return"]
 
 
 def test_runner_start_false_marks_error_and_frees_slot():
@@ -210,15 +283,32 @@ def test_api_runner_rejects_competing_sources_until_own_terminal():
     assert not ui.stopped and not other.stopped
 
 
-def test_api_runner_releases_exclusivity_on_queued_cancel():
+@pytest.mark.parametrize("operation", ["cancel", "withdraw", "drop", "stop"])
+def test_api_runner_releases_exclusivity_on_queued_cancel(operation):
     svc, _, _ = _make_service(policy=RuntimePolicy(max_parallel_runs=1))
     api, ui = _FakeRunner(), _FakeRunner()
     api.exclusive_request_id = "api"
     assert svc.attach_runner("first", ui)
     svc.send("first", "busy")
     assert svc.attach_runner("second", api)
-    svc.send("second", "queued", request_id="api", expected_runner=api)
+    svc.send("second", "queued", request_id="api", expected_runner=api, followup=operation == "withdraw")
     assert svc.pending_count("second") == 1 and not api.started
-    assert svc.cancel_request("second", "api")
+    if operation == "withdraw":
+        assert svc.edit_followup("second", "api", "修改内容")
+        assert api.exclusive_request_id == "api"
+        assert svc.edit_followup("second", "api")
+    elif operation == "drop":
+        assert svc.drop_pending("second") == 1
+    elif operation == "stop":
+        assert svc.stop("second")
+    else:
+        assert svc.cancel_request("second", "api")
     assert not api.exclusive_request_id
-    assert svc.attach_runner("second", _FakeRunner())
+    assert not svc.is_pending("second", "api")
+    next_runner = _FakeRunner()
+    assert svc.attach_runner("second", next_runner)
+    assert svc.send("second", "下一条", request_id="next", expected_runner=next_runner)
+    svc.publish("first", ev.RUN_FINISHED, {"ok": True})
+    assert not api.started
+    assert next_runner.started[0][1:3] == ("next", "下一条")
+    svc.publish("second", ev.RUN_FINISHED, {"ok": True, "request_id": "next"})

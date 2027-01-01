@@ -21,6 +21,9 @@
 from __future__ import annotations
 
 from typing import Dict, Tuple
+from weakref import WeakSet
+
+from PyQt5 import sip
 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
@@ -170,6 +173,25 @@ def evaluate_config_status(plugin_name: str, schema=None) -> Tuple[str, list]:
     return ("ok", [])
 
 
+_forms = WeakSet()
+
+
+def refresh_config_field(plugin, field, value):
+    """同步已打开表单的单个控件，不重填其他编辑中的字段。"""
+    for form in tuple(_forms):
+        if sip.isdeleted(form) or form._plugin_name != plugin or field not in form._form_fields:
+            continue
+        control = form._rows.get(field.key)
+        if control is None or (field.type == "text" and control.isModified()):
+            continue
+        form._echoing = True
+        try:
+            form._apply_value(control, field, value)
+        finally:
+            form._echoing = False
+        form.valueChanged.emit(field.key)
+
+
 class PluginConfigForm(QWidget):
     """schema 驱动的配置表单：字段控件 + 回显 + 即时保存 + 状态判定。"""
 
@@ -198,6 +220,7 @@ class PluginConfigForm(QWidget):
         for f in self._form_fields:
             self._build_field(f)
         self.echo()
+        _forms.add(self)
 
     def _group_layout(self, title: str) -> QVBoxLayout:
         if not title:
@@ -395,6 +418,7 @@ class PluginConfigForm(QWidget):
 
     def detach(self) -> None:
         """实例已卸载，先解绑编辑器再触发失焦，避免旧值写入同名新插件。"""
+        _forms.discard(self)
         self._rows.clear()
         self.setEnabled(False)
 

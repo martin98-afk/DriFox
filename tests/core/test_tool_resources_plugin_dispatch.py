@@ -261,6 +261,15 @@ class TestErrorPaths:
         assert executor.bind("t_array")({"items": []}).success is allowed
         assert not executor.bind("t_array")({}).success
 
+    @pytest.mark.parametrize("value,allowed", [(False, True), (0, True), ("", False), (None, False), ([], False)])
+    def test_required_union_preserves_zero_and_false(self, value, allowed):
+        schema = _schema("t_union", required=["value"])
+        schema["function"]["parameters"]["properties"]["value"] = {
+            "anyOf": [{"type": "boolean"}, {"type": "integer"}, {"type": "string"}]
+        }
+        _register("t_union", schema, lambda **kwargs: "ok")
+        assert _new_resources().bind("t_union")({"value": value}).success is allowed
+
     def test_required_satisfied_passes(self):
         """required 参数齐全 → 正常执行（不误报缺失）"""
         def impl(tool_ctx, **kwargs):

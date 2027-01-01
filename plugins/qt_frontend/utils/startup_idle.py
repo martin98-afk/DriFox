@@ -120,7 +120,9 @@ class StartupFreezeTimer(QTimer):
         wait = min(self.QUIET_MS - (elapsed - self._last_input), self.INPUT_MAX_WAIT_MS - elapsed)
         remaining = self.MAX_WAIT_MS - elapsed
         if remaining > 0:
-            if getattr(window, "_is_streaming", False):
+            # 多轮工具/子代理之间流式标志会短暂清零。已有消息时本来就不会冻结，
+            # 保留启动期的老年代阈值直到同一有界期限，避免下一批回执触发全量扫描。
+            if getattr(window, "_is_streaming", False) or getattr(window, "_message_batch", None):
                 wait = max(wait, min(self.QUIET_MS, remaining))
             if self._reload_idle_ms is not None:
                 idle = self._reload_idle_ms()

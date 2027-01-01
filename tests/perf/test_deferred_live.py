@@ -251,9 +251,9 @@ def send_model():
     headers = {"x-api-key": os.environ["ANTHROPIC_API_KEY"], "anthropic-version": "2023-06-01"}
     with httpx.Client(base_url=base, headers=headers, timeout=45, follow_redirects=False) as client:
 
-        def send(history, schemas, system):
+        def send(history, schemas, system, *, max_tokens=800):
             result = client.post(
-                "messages", json=dict(model=model, system=system, messages=history, tools=schemas, max_tokens=800)
+                "messages", json=dict(model=model, system=system, messages=history, tools=schemas, max_tokens=max_tokens)
             )
             result.raise_for_status()
             data = result.json()

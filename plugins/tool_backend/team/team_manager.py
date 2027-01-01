@@ -496,10 +496,12 @@ class TeamManager:
             for member in members:
                 if member["window_id"] == legacy:
                     return legacy
-            for member in members:
-                if member.get("agent_name") == "leader":
-                    return member["window_id"]
-            return next((m["window_id"] for m in members if m.get("acting_leader")), "")
+            # 另一团队创建/进入后，顶层兼容指针可能已指向别的 run。
+            # 本 run 显式登记的接任队长仍然优先于角色名称。
+            acting = next((m["window_id"] for m in members if m.get("acting_leader")), "")
+            if acting:
+                return acting
+            return next((m["window_id"] for m in members if m.get("agent_name") == "leader"), "")
 
     def set_leader_window_id(self, window_id: str, team_name: str = DEFAULT_TEAM) -> bool:
         """登记团队 leader 窗口（create 流程：leader 是新开窗，非调用方窗口）。
@@ -512,6 +514,16 @@ class TeamManager:
         with self._data_lock:
             data = self._get_team_data(team_name)
             data["leader_window_id"] = window_id
+            members = data.get("members", {})
+            target = members.get(window_id)
+            if target:
+                run = target.get("run_id", "")
+                # 显式登记接任者后保存 run 内唯一的 leader 投影，避免其他
+                # 团队改变顶层兼容指针后，恢复的非 leader 角色再度丢失队长身份。
+                for member in members.values():
+                    if member.get("run_id", "") == run:
+                        member.pop("acting_leader", None)
+                target["acting_leader"] = True
             self.permissions.invalidate_changed()
             self._save_team_data(team_name)
         return bool(window_id)

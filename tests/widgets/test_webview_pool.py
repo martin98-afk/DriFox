@@ -313,7 +313,6 @@ def test_preview_image_signal_connected_after_ensure_rendered(qapp):
         with (
             # 桩的 _view_id=0，属于独立进程池。共享聊天宿主不能借用它。
             patch("plugins.qt_frontend.widgets.message_card.chat_servo_owner", return_value=None),
-            patch("plugins.qt_frontend.widgets.message_card._should_use_qt_renderer", return_value=False),
             patch.object(MessageCard, "_is_effectively_visible", lambda self: True),
             patch.object(MessageCard, "_on_preview_image", side_effect=calls.append),
         ):

@@ -499,7 +499,7 @@ def main(*, runtime, instance="Drifox"):
         _setup_early_forensics()
         _mark("early_forensics(fallback)")
 
-        # 同步开机自启注册表状态
+        # 同步本机登录启动项状态
         try:
             from .dependencies import startup_manager
 
@@ -508,7 +508,7 @@ def main(*, runtime, instance="Drifox"):
             logger.exception("[DeferredStartup] sync_auto_start_from_config 失败")
 
         # 电源请求属于整个进程。重启恢复偏好，关单个会话窗口不解除其他会话的请求。
-        if sys.platform == "win32":
+        if sys.platform in ("win32", "darwin", "linux"):
             try:
                 from .dependencies import lock_screen_remote
                 from .dependencies import base_settings
@@ -558,22 +558,13 @@ def main(*, runtime, instance="Drifox"):
         diagnostics = perf_jsonl.env_flag("DRIFOX_HANDLE_TRACE") or perf_jsonl.env_flag("DRIFOX_GOVERNOR_TRACE")
         _rss_sampler_service.rss_sampler.ensure_started(interval_s=3 if diagnostics else 15)
 
-        # 预热纯 Qt 块级渲染器（仅灰度开启时）。
-        # [PERF] markdown_block_viewer 已从启动关键路径移除（延迟导入），
-        # 开启灰度的实例在这里补热，避免首张 assistant 卡片渲染时抖动 ~340ms。
         try:
-            from .dependencies import base_settings
-
             from .contracts.message_layout import selected_mode
 
             # 首次解析可能迁移旧版布局配置，避免在点击发送时同步落盘。
             selected_mode()
-            if base_settings().qt_message_renderer.value:
-                from .widgets.message_card import prewarm_markdown_block_viewer
-
-                prewarm_markdown_block_viewer()
         except Exception:
-            logger.exception("[DeferredStartup] prewarm_markdown_block_viewer 失败")
+            logger.exception("[DeferredStartup] selected_mode 预热失败")
 
         # 后台同步 models.dev 最新模型元数据（不阻塞 UI）
         def _log_models_dev(result):
@@ -765,6 +756,7 @@ def main(*, runtime, instance="Drifox"):
 
     def _construct_popup(TabManagerWindow, _apply_window_topmost):
         tm = TabManagerWindow.create_instance()
+        tm.enable_desktop_state()
         _smark("tab_manager_create")
         # [体验] 置顶 hint 必须在首次 show 之前应用：setWindowFlags 在窗口已可见时
         # 会销毁并重建 native 窗口，表现为「窗口出现后闪一下（消失又出现）」。
@@ -827,7 +819,7 @@ def main(*, runtime, instance="Drifox"):
         # [T29 C1] 关键分界点：壳可见 + 日志/崩溃捕获已就绪（import 盲窗已消除）。
         # info 级别：普通用户日志即可看到「壳可见 → 首窗就绪」的耗时分布。
         _smark("shell_visible_after_logging" if tm.isVisible() else "shell_prepared_after_logging", level="info")
-        from .utils.preheat import open_session_store_async, run_startup_io, warm_render_imports
+        from .utils.preheat import open_session_store_async, prepare_window_modules
 
         store_ready = StartupReady(tm)
 
@@ -866,18 +858,13 @@ def main(*, runtime, instance="Drifox"):
 
         # 扫描与渲染准备可与存储并行。数据库重试只放行同一条启动序列。
         _smark("import_services", level="info")
-        render_ready = StartupReady(tm)
-        run_startup_io(tm, warm_render_imports, render_ready.set, render_ready.set, name="render-imports")
-        run_startup_steps(tm, _prepare_shell_modules(render_ready, store_ready), lambda: _complete_shell(tm))
+        modules = prepare_window_modules(tm, _prepare_window_modules)
+        run_startup_steps(tm, _prepare_shell_modules(modules, store_ready), lambda: _complete_shell(tm))
 
-    def _prepare_shell_modules(render_ready, store_ready):
-        yield from runtime.steps(store_ready)
-        if not store_ready():
-            yield store_ready.when_ready
-        _smark("app_services_start")
-        # 慢磁盘下继续派发事件，不在 GUI 线程等待另一个线程的导入锁。
-        if not render_ready():
-            yield render_ready.when_ready
+    def _prepare_window_modules():
+        # 后台打开会话库、发现插件时，GUI 线程分批导入内置控件。此处不创建窗口或注册组件。
+        if not chat_bytecode():
+            yield chat_bytecode.when_ready
         # 保持消息卡和侧栏的加载次序，在每个耗时模块之后检查同一时间片。
         yield None
         from .widgets import card_render_core  # noqa: F401
@@ -894,26 +881,6 @@ def main(*, runtime, instance="Drifox"):
         yield None
         from .widgets import workbench_panel  # noqa: F401
 
-        # 字体度量必须在 GUI 线程进行。给冷启动单独的时间片，侧栏构造时复用缓存。
-        yield None
-        from .widgets.cards.settings.personal_account_row import warmup_avatar_text
-
-        warmup_avatar_text()
-
-    def _complete_shell(tm):
-        if not tm._opening_database:
-            return
-        tm.complete_construction()
-        _smark("tab_manager_complete")
-        run_startup_steps(tm, _prepare_chat_widgets(), lambda: _import_chat(tm))
-
-    def _prepare_chat_widgets():
-        if not chat_bytecode():
-            yield chat_bytecode.when_ready
-        from .utils.preheat import preheat_process_level
-
-        preheat_process_level(store_ready=True)
-        _smark("preheat_process")
         yield None
         # 首窗必经的控件按原导入顺序分批加载，类定义和后续构造都留在 GUI 线程。
         from .widgets import bottom_input_area  # noqa: F401
@@ -932,6 +899,33 @@ def main(*, runtime, instance="Drifox"):
 
         yield None
         from .widgets.cards.floating import undo_delete_store  # noqa: F401
+
+    def _prepare_shell_modules(modules, store_ready):
+        yield from runtime.steps(store_ready)
+        if not store_ready():
+            yield store_ready.when_ready
+        _smark("app_services_start")
+        # 服务、存储和控件定义均已就绪后才开始装配窗口。
+        yield from modules
+        # 字体度量必须在 GUI 线程进行。给冷启动单独的时间片，侧栏构造时复用缓存。
+        yield None
+        from .widgets.cards.settings.personal_account_row import warmup_avatar_text
+
+        warmup_avatar_text()
+
+    def _complete_shell(tm):
+        if not tm._opening_database:
+            return
+        tm.complete_construction()
+        _smark("tab_manager_complete")
+        run_startup_steps(tm, _prepare_chat_widgets(), lambda: _import_chat(tm))
+
+    def _prepare_chat_widgets():
+        from .utils.preheat import preheat_process_level
+
+        preheat_process_level(store_ready=True)
+        _smark("preheat_process")
+        yield None
 
     def _import_chat(tm):
         if not tm._opening_database:
@@ -963,6 +957,11 @@ def main(*, runtime, instance="Drifox"):
 
             yield None
             from .widgets import live_row  # noqa: F401
+
+            yield None
+            from .widgets.card_skeleton import preheat_code_icons
+
+            preheat_code_icons()
         except Exception:
             # 插件可以覆盖默认布局。可选模块异常时仍由实际装配路径决定是否需要它。
             logger.debug("[Preheat] 内置布局预热失败，沿用窗口装配路径", exc_info=True)
@@ -970,6 +969,9 @@ def main(*, runtime, instance="Drifox"):
     def _create_chat(tm, window_class):
         if not tm._opening_database:
             return
+        # 壳已首绘、常驻模块已加载，尚未创建聊天窗口。在这条边界做一次全代
+        # 扫描，避免首轮立即发送跳过空闲冻结，随后在回执高峰反复扫描启动对象。
+        _freeze_startup_objects()
         tm._opening_database = False
 
         chat_window = window_class(tm)
@@ -977,7 +979,7 @@ def main(*, runtime, instance="Drifox"):
         app.aboutToQuit.connect(_teardown_tab_windows)
         chat_window.enable_first_run_guide(_FRESH_INSTALL)
         _smark("first_chat_window", level="info")
-        # 启动首窗挂为唯一新建页草稿：左侧标签列表先空着，发送首条消息才生成标签页
+        # 先挂首窗草稿，延迟初始化时恢复历史会话或保留新建页。
         tm.adopt_draft_window(chat_window)
         tm.remove_boot_placeholder()
         tm._mark_first_window_ready()
@@ -1084,8 +1086,7 @@ def main(*, runtime, instance="Drifox"):
     # 成正比，本仓启动后 13 万对象全代 10.8ms，用户长时间使用后对象图上
     # 百万级，实测主线程阻塞 524ms（2026-12-13 03:00:15 watchdog，栈顶
     # gc.collect()）。freeze 后同样规模的运行期对象全代 10.8ms → 0.8ms。
-    # 延迟 8s 是安全边界：必须晚于首帧与一次全代回收，否则启动期临时对象
-    # 会被冻进永久代变成真泄漏。见 plugins/qt_frontend/utils/memory_governor.py。
+    # 壳首帧后、聊天窗口装配前尝试一次。保留空闲定时器作为后备，已有永久代时跳过。
     def _freeze_startup_objects() -> None:
         try:
             from drifox_zero import turns

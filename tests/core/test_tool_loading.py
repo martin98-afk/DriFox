@@ -125,6 +125,17 @@ def test_search_schema_does_not_include_deferred_descriptions():
     assert desc == "原文"
 
 
+def test_settings_are_direct_by_default_without_changing_other_schemas():
+    schemas = _schemas("tool_search", "tool_execute", "read", "drifox_settings", "manage_settings", "drifox_ui")
+    before = deepcopy(schemas)
+    cfg = _config()
+    cfg.ai_capability_management = SimpleNamespace(value=True)
+    assert project_tools(schemas, cfg) == schemas[:4]
+    assert project_tools(schemas[:3], cfg) == schemas[:3]
+    assert project_tools(schemas, cfg, direct_names={"tool_search", "tool_execute"}) == schemas[:2]
+    assert schemas == before
+
+
 def test_large_catalog_keeps_the_same_initial_snapshot():
     def snapshot(count):
         schemas = _schemas("tool_search", "tool_execute", "mcp_manage", *(f"extra{i:06d}" for i in range(count)))

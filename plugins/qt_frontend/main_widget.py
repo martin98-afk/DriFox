@@ -392,9 +392,8 @@ def _ensure_pressure_timer():
     app._drifox_pressure_timer = timer
 
 
-def _warmup_qt_renderer_if_enabled() -> None:
-    """启动空闲预热：头像字体（所有通道）+ 纯 Qt 渲染器控件（仅该通道，WebEngine 不建）。"""
-    # 个人账号行字母头像的字体/度量缓存与渲染通道无关，启动空闲期统一预热一次
+def _warmup_avatar_text_cache() -> None:
+    """启动空闲预热个人账号行字母头像的字体/度量缓存。"""
     # （构造期已预热；此处覆盖未构造侧栏或字号变化后的场景，命中缓存几乎零成本）
     try:
         from .widgets.cards.settings.personal_account_row import warmup_avatar_text
@@ -402,16 +401,6 @@ def _warmup_qt_renderer_if_enabled() -> None:
         warmup_avatar_text()
     except Exception:  # noqa: BLE001 - 预热失败不影响功能
         logger.debug("[MainWidget] 头像字体预热失败", exc_info=True)
-    try:
-        from .widgets.card_render_core import _qt_renderer_enabled
-
-        if not _qt_renderer_enabled():
-            return
-        from .widgets.markdown_block_viewer import warmup_qt_renderer
-
-        warmup_qt_renderer()
-    except Exception:  # noqa: BLE001 - 预热失败不影响功能
-        logger.debug("[MainWidget] Qt 渲染器预热失败", exc_info=True)
 
 
 # ── 临时页归属：psutil 首次调用后台预热 ─────────────────────────
@@ -1459,21 +1448,12 @@ class OpenAIChatToolWindow(
         return svc.card if svc is not None else None
 
     def _ensure_share_card(self):
-        """首次分享时创建框架和内容，之后仅替换消息。"""
-        if self._share_card is not None:
-            return
-        from .widgets.cards.floating.share_card import ShareCardContent
+        """首次打开时创建分享浮层，复用同一窗口的发布状态。"""
+        if self._share_card is None:
+            from .widgets.cards.floating.share_card import ShareCardContent
 
-        self._share_card = BaseSettingsCard("分享当前对话", icon_svg="邮件-发送", parent=self)
-        self._share_card.set_height_mode("content")
-        self._share_card.setVisible(False)
-        self._share_card_content = ShareCardContent(self, header_label=self._share_card.title_label)
-        self._share_card.content_layout.addWidget(self._share_card_content)
-        self._share_card.closed.connect(lambda: self._card_manager.hide_card("share", self._window_id))
-        self._card_manager.register_card(
-            self._window_id, ContainerType.TOP, "share", self._share_card, system_card=True
-        )
-        self._top_card_container.add_card("share", self._share_card)
+            self._share_card = self._share_card_content = ShareCardContent(self.window())
+            self.destroyed.connect(self._share_card.deleteLater)
 
     def _ensure_tool_control_card(self):
         if getattr(self, "_tool_control_card", None) is not None:
@@ -1913,10 +1893,10 @@ class OpenAIChatToolWindow(
             # 信号兜底（批4 附言：与 N21 双通道，sync 幂等无害）
             self.backend.tool_resources_ready.connect(self._on_tool_resources_ready_for_sync)
 
-        # 独立分支与历史切换由标签管理器绑定。窗口启动只需创建初始会话。
+        # 工作目录同步完成后再恢复现场，避免迟到的新建任务覆盖已恢复的对话。
         q.register(
             "create_new_session",
-            lambda: self._safe_timer_call(lambda: self._create_new_session(defer_session_start_hook=True)),
+            lambda: self._safe_timer_call(self._open_initial_session),
             priority="critical",
             delay_ms=0,
         )
@@ -1962,11 +1942,10 @@ class OpenAIChatToolWindow(
         # ── 批4：保序约束（O1/O5）+ 屏障（O7）+ 启动（幂等）──
         q.add_order_constraint("sync_working_directory", "create_new_session")  # O1
         q.add_order_constraint("models_dev_sync", "load_model_configs")  # O5
-        # Qt 渲染器冷启动预热：首个代码块/正文标签的 pygments/QTextEdit/图标
-        # 首次构造 ~53ms（实测），放启动空闲期做，避免首帧计入长任务。
+        # 头像字体缓存冷启动预热：放启动空闲期做，避免首帧计入长任务。
         q.register(
-            "qt_renderer_warmup",
-            lambda: self._safe_timer_call(_warmup_qt_renderer_if_enabled),
+            "avatar_text_warmup",
+            lambda: self._safe_timer_call(_warmup_avatar_text_cache),
             priority="idle",
             delay_ms=1500,
         )
@@ -1984,6 +1963,14 @@ class OpenAIChatToolWindow(
         receiver=self，窗口销毁时 Qt 自动断开连接。
         """
         QTimer.singleShot(0, lambda: self._safe_timer_call(self._sync_working_directory))
+
+    def _open_initial_session(self):
+        window = TabManagerWindow.get_instance()
+        state = getattr(window, "_desktop_state", None)
+        if state is not None and window.get_current_window() is self:
+            state.open_initial_session(self)
+        else:
+            self._create_new_session(defer_session_start_hook=True)
 
     def _on_initialization_complete(self):
         """初始化完成后调用，解除保护标志"""
@@ -5938,7 +5925,10 @@ class OpenAIChatToolWindow(
             if result.get("ui") or result.get("_plugin_name") == "qt_frontend":
                 from .live_ui import schedule_input_check
 
-                schedule_input_check(TabManagerWindow.get_instance(), result.get("_plugin_name") or "ui")
+                window = TabManagerWindow.get_instance()
+                if window is not None and result.get("_plugin_name") == "qt_frontend":
+                    window.enable_desktop_state()
+                schedule_input_check(window, result.get("_plugin_name") or "ui")
 
         # 窗口级去重：plugin_changed 广播到全部 backend 实例（多窗口各一个 backend），
         # 同一事件每个窗口各执行一遍。类级指纹 + 10s 短窗抑制：只让首个窗口
@@ -6304,6 +6294,8 @@ class OpenAIChatToolWindow(
             # 直接作为工具/子进程 cwd，相对路径依赖进程 cwd，换启动目录即失效
             temp_dir = os.path.abspath(str(base_paths.get_app_data_dir() / "tmp-sessions" / window_id))
             os.makedirs(temp_dir, exist_ok=True)
+            self._has_temp_workspace = True
+            self._projected_temp_workdir = temp_dir
             self._write_temp_owner(window_id)
             if self.backend and self.backend.tool_resources:
                 self.backend.tool_resources.set_workdir(temp_dir)
@@ -6781,7 +6773,7 @@ class OpenAIChatToolWindow(
             # ★ 必须在 cancel_streaming 之后：流式中关页时 worker 还持有 tmp 目录内
             # 文件句柄，先删会因 Windows 句柄锁基本失败（review m3）
             # 保留的临时会话（_temp_sessions）同样用这份目录，关窗一并清掉
-            if self.__dict__.get("_is_temp_scope", False) or self.__dict__.get("_temp_sessions"):
+            if self.__dict__.get("_is_temp_scope", False) or self.__dict__.get("_temp_sessions") or self.__dict__.get("_has_temp_workspace"):
                 try:
                     import shutil
 

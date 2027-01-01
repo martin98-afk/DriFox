@@ -8,6 +8,8 @@ import ast
 import time
 import uuid
 from concurrent.futures import Future
+from contextlib import ExitStack
+from weakref import proxy
 from functools import partial, wraps
 from typing import Any, Callable, Dict, List, Optional
 
@@ -484,6 +486,61 @@ def _inject_subagent_result(
     return bool(send(content, **send_kwargs))
 
 
+class PanelEvents:
+    """按窗口订阅一次。快照和执行器信号在服务端合并，只投递面板需要的字段。"""
+
+    def __init__(self, manager):
+        self.manager = proxy(manager)
+        self.subscriptions = {}
+
+    def connect(self, notify):
+        manager = self.manager
+        releases = {}
+
+        def started(tid, agent, description, *, restore=False):
+            if tid in releases:
+                return
+            task = manager.task_snapshot(tid, progress=restore)
+            if task is None:
+                if restore:
+                    return
+                task = {"agent": agent, "description": description}
+            else:
+                release = manager.subscribe_task(
+                    tid,
+                    tool_call_started=lambda key, name, args: notify("tool", key, None),
+                    token_usage_updated=lambda key, pt, ct, total: notify("tokens", key, total),
+                    retry_status=lambda key, msg: notify("retry", key, msg),
+                    activity_updated=lambda key, phase, detail: notify("activity", key, (phase, detail)),
+                )
+                if release:
+                    releases[tid] = release
+            notify("restore" if restore else "start", tid, task)
+
+        def finished(tid, result):
+            if release := releases.pop(tid, None):
+                release()
+            notify("finish", tid, not manager.task_failed(tid))
+
+        def stop():
+            while releases:
+                releases.popitem()[1]()
+
+        with ExitStack() as cleanup:
+            cleanup.callback(stop)
+            for signal, callback in ((manager.task_started, started), (manager.task_finished, finished)):
+                signal.connect(callback)
+                cleanup.callback(signal.disconnect, callback)
+            # 先接线，热重载补快照期间启动的任务按 ID 去重。
+            for tid in tuple(manager._running_tasks):
+                started(tid, "", "", restore=True)
+            self.subscriptions.setdefault(notify, []).append(cleanup.pop_all())
+
+    def disconnect(self, notify):
+        for cleanup in self.subscriptions.pop(notify, ()):
+            cleanup.close()
+
+
 class SubAgentManager:
     """子智能体管理器 - 管理子智能体任务分发"""
 
@@ -517,6 +574,7 @@ class SubAgentManager:
         self._get_llm_config = get_llm_config
         self._running_tasks: Dict[str, SubAgentExecutor] = {}
         self.task_finished.connect(self._archive_task)
+        self.panel_events = PanelEvents(self)
         # H1：有界字典，防止 _finished_tasks 无限增长（进程生命周期内巨漏）；上限 200，超出弹最旧
         self._finished_tasks = _BoundedTaskDict(
             maxlen=200
@@ -882,18 +940,20 @@ class SubAgentManager:
             live_ts = self._last_activity_ts(current.messages)
             if live_ts is not None and (activity_ts is None or live_ts > activity_ts):
                 activity_ts = live_ts
+        acknowledge = set()
+        hold = set()
+        batch = []
+        size = 0
         for event in pending:
             key = event["event_id"]
-            label = self._preset_label(event["agent"])
-            envelope, text, hook_event = build_subagent_inbox_delivery(event, label=label)
             if key in saved:
-                store.acknowledge(key)
+                acknowledge.add(key)
                 continue
             if key in live:
                 if getattr(current, "is_temp", False) is True:
-                    store.acknowledge(key)
+                    acknowledge.add(key)
                 else:
-                    store.hold_live(key)
+                    hold.add(key)
                     # 繁忙时由工作线程保存。空闲时若仍只有内存记录，补存一次整个会话，
                     # 后续心跳以实际读回的投递号确认。查询工具读到的最终结果不重复发送。
                     if callable(persist) and not self._engine_busy(sid):
@@ -902,14 +962,13 @@ class SubAgentManager:
                 continue
             if key in deferred:
                 # 用户停止或策略限额留下的信仍有效，等下次真实请求读取，避免反复抢租约。
-                store.hold_live(key)
+                hold.add(key)
                 continue
             if key in waiting:
                 # 预写占位不是 worker 的阅读回执。忙时继续等，空闲时可立即重新调度。
                 if self._engine_busy(sid):
-                    store.hold_live(key)
+                    hold.add(key)
                     continue
-                store.release(key)
             elif self._suppress_delivery(event, activity_ts, sid):
                 # 历史/失败终态不作为新消息补发：开新轮会打断用户且浪费模型调用。
                 # 结果仍可在子代理面板与会话卡查看，收件箱只需标记已读。
@@ -917,30 +976,53 @@ class SubAgentManager:
                     f"[SubAgentManager] 跳过终态补投 {key} terminal={event.get('terminal')} "
                     f"created_ts={event.get('created_ts')} activity_ts={activity_ts}"
                 )
+                acknowledge.add(key)
+                continue
+            # 同一父会话的一批来信只唤醒一次。限制单次主循环工作量，超长单封仍完整投递。
+            envelope, text, hook_event = build_subagent_inbox_delivery(event, label=self._preset_label(event["agent"]))
+            if batch and size + len(text) > 65536:
+                break
+            batch.append(dict(text=text, event_id=key, hook_event=hook_event, subagent_mail=envelope))
+            size += len(text)
+            if len(batch) >= 16:
+                break
+
+        keys = [item["event_id"] for item in batch]
+        if hasattr(store, "update_deliveries"):
+            selected = acknowledge | hold | set(keys)
+            changed = store.update_deliveries(
+                [row for row in pending if row["event_id"] in selected],
+                acknowledge=acknowledge, hold=hold, retry=waiting - hold,
+            )
+        else:
+            # 热重载期间旧服务仍可能持有单条投递接口。
+            for key in acknowledge:
                 store.acknowledge(key)
-                continue
-            if not store.claim(key):
-                continue
+            for key in hold:
+                store.hold_live(key)
+            for key in waiting.intersection(keys):
+                store.release(key)
+            changed = {key for key in keys if store.claim(key)}
+        batch = [item for item in batch if item["event_id"] in changed]
+        if batch:
             send = self._get_session_send()
             accepted = False
             if send:
                 try:
-                    accepted = bool(
-                        send(
-                            text,
-                            expected_session_id=sid,
-                            event_id=key,
-                            hook_event=hook_event,
-                            **({"subagent_mail": envelope} if envelope else {}),
-                        )
-                    )
+                    first, *rest = batch
+                    accepted = bool(send(
+                        first["text"], expected_session_id=sid, event_id=first["event_id"],
+                        hook_event=first["hook_event"], subagent_mail=first["subagent_mail"],
+                        **({"subagent_batch": rest} if rest else {}),
+                    ))
                 except Exception as exc:  # noqa: BLE001 - 通知留在收件箱重试
-                    logger.warning(f"[SubAgentManager] 父会话通知入队失败，保留待重试 {key}: {exc}")
-            if not accepted:
-                store.release(key)
+                    logger.warning(f"[SubAgentManager] 父会话通知入队失败，保留待重试 {sid}: {exc}")
+            if hasattr(store, "settle_delivery_leases"):
+                store.settle_delivery_leases([item["event_id"] for item in batch], accepted=accepted)
             else:
-                store.extend_lease(key)
-            break
+                settle = store.extend_lease if accepted else store.release
+                for item in batch:
+                    settle(item["event_id"])
         # 本轮刚确认的记录下一轮自然消失。只要还在投递或等保存，就保留当前服务实例。
         return any(event["event_id"] not in deferred for event in pending)
 

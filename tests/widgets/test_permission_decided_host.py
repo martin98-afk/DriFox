@@ -150,6 +150,78 @@ def _patch_infobar(monkeypatch, host):
 # ── 一、决策回传（要求 1：id 自持）──
 
 
+@pytest.mark.parametrize("next_kind", ["permission", "question"])
+def test_late_permission_event_preserves_next_card(next_kind):
+    host = _make_host()
+    host._current_session_id = "a"
+    if next_kind == "permission":
+        host._pending_permission_id = "new"
+        host._permission_floating_widget = _FakeWidget()
+    else:
+        host._question_tool_call_id = "new"
+        host._question_floating_widget = _FakeWidget()
+    host._on_ui_service_event("a", {"type": "permission_decided", "call_id": "old"})
+    assert (host._pending_permission_id or host._question_tool_call_id) == "new"
+    assert not host.input_visible_log
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_next_card_opened_inside_permission_callback_stays_visible(cancel, monkeypatch):
+    host = _make_host()
+    host._pending_permission_id = "first"
+
+    def decide(*_args):
+        host._pending_permission_id = "next"
+        host._permission_floating_widget = _FakeWidget()
+        return True
+
+    monkeypatch.setattr(host.backend, "decide_tool_permission", decide)
+    if cancel:
+        host._on_permission_cancelled()
+    else:
+        host._on_permission_decided("deny", "", "")
+    assert not host.input_visible_log and not host.ai_state_log
+    assert host._pending_permission_id == "next"
+
+
+def test_older_receipt_for_reused_call_id_does_not_close_current_card(monkeypatch):
+    host = _make_host()
+    host._current_session_id = "a"
+    host._pending_permission_id = "shared"
+    host._permission_floating_widget = _FakeWidget()
+    snapshot = {"pending": {"call_id": "shared", "seq": 7}}
+    monkeypatch.setattr(host.backend, "session_snapshot", lambda sid: snapshot, raising=False)
+    host._on_ui_service_event("a", {"type": "permission_decided", "call_id": "shared", "seq": 6})
+    assert host._pending_permission_id == "shared"
+    snapshot = {"pending": None}
+    host._on_ui_service_event("a", {"type": "permission_decided", "call_id": "shared", "seq": 8})
+    assert host._pending_permission_id is None and host.input_visible_log == [True]
+
+
+@pytest.mark.parametrize("kind", ["permission", "question"])
+def test_question_answer_reenters_another_interaction(kind, monkeypatch):
+    host = _make_host()
+    host._question_session_id = lambda: "a"
+    host._question_tool_call_id = "same"
+    host._question_owner = ("a", "same")
+    monkeypatch.setattr(host, "_notify_question_event", lambda *args: None)
+
+    def advance(answer, *, session_id, call_id):
+        if kind == "permission":
+            host._pending_permission_id = "second"
+        else:
+            host._question_owner = (session_id, call_id)
+        return True
+
+    monkeypatch.setattr(host.backend, "provide_question_answer", advance, raising=False)
+    assert host._on_question_answered("继续")
+    assert not host.input_visible_log and not host.ai_state_log
+    if kind == "question":
+        assert host._question_tool_call_id == "same"
+    else:
+        assert host._question_tool_call_id is None and host._pending_permission_id == "second"
+
+
 def test_decided_allow_calls_backend(monkeypatch):
     """allow 携带全部字段回传，并消费掉待决 id"""
     host = _make_host()

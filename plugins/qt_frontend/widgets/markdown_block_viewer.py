@@ -1477,6 +1477,8 @@ class TableBlockWidget(QFrame):
         style = f"QWidget {{ background:{bg}; border-right:1px solid {theme['border']};{bottom} }}"
         for c in range(cols):
             cell = QWidget(self)
+            # 透明末行也要由单元格自身绘制分隔线，不能依赖子标签的样式继承。
+            cell.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
             cell.setStyleSheet(style)
             lay = QVBoxLayout(cell)
             lay.setContentsMargins(0, 0, 0, 0)
@@ -1487,6 +1489,8 @@ class TableBlockWidget(QFrame):
         header = b.get("header") or []
         rows = b.get("rows") or []
         if header == self._header and rows == self._rows:
+            if self._style_key[1:] != (_qt_theme(), scale_font_size(14)):
+                self._build()
             return
         keep = 0
         same_header = header == self._header
@@ -1718,7 +1722,9 @@ class CodeBlockWidget(QFrame):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        self._height_timer.start()
+        # 正文不自动折行。仅外层高度变化时，重复测量会在分片布局中反复排队。
+        if event.oldSize().width() != event.size().width():
+            self._height_timer.start()
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -3103,35 +3109,8 @@ def _chart_fence_notice(lang: str):
     safe = _html_mod.escape(key)
     return RichTextLabel(
         "<table cellspacing='0' cellpadding='6' width='100%'>"
-        f"<tr><td><b>{safe}</b> 需要 WebEngine 渲染，当前 Qt 灰度渲染器不渲染图表。"
-        "在设置中关闭「Qt 灰度渲染器」后重开会话即可查看；下方为原始源码。</td></tr></table>"
+        f"<tr><td><b>{safe}</b> 需要 WebEngine 渲染，当前原生消息视图不渲染图表；下方为原始源码。</td></tr></table>"
     )
-
-
-_WARMUP_DONE = False
-
-
-def warmup_qt_renderer() -> None:
-    """预建一块代码块与正文标签，把 pygments/QTextEdit/图标/字体的首次冷启动
-    从首帧挪到启动空闲期。
-
-    实测：首个 CodeBlockWidget 构造 53ms（含 pygments 高亮编译、QTextEdit
-    首次创建、SVG 图标渲染），不预热时会在首帧计入一次 >50ms 长任务；预热
-    （238ms，idle 执行不阻塞可见首屏）后同一流式场景长任务 0。失败静默：
-    预热只是性能优化，不能影响功能。
-    """
-    global _WARMUP_DONE
-    if _WARMUP_DONE:
-        return
-    _WARMUP_DONE = True
-    try:
-        code = CodeBlockWidget("def warm(x):\n    return x + 1\n", "python")
-        text = RichTextLabel("<p>预热正文标签</p>")
-        QApplication.processEvents()
-        code.deleteLater()
-        text.deleteLater()
-    except Exception:  # noqa: BLE001 — 预热失败不影响渲染
-        pass
 
 
 class MarkdownBlockViewer(QWidget):
@@ -3654,7 +3633,16 @@ class MarkdownBlockViewer(QWidget):
         while cursor < len(items):
             slot, block = items[cursor]
             w = self._build_block_widget(block)
+            # 构造和挂载控件均可同步触发切换或回收。旧批次不能改写新文档的游标、定时器或布局。
+            if self._page_items is not items:
+                w.deleteLater()
+                return
             lay.insertWidget(len(widgets), w)
+            if self._page_items is not items:
+                lay.removeWidget(w)
+                w.hide()
+                w.deleteLater()
+                return
             widgets.append(w)
             keys.append((slot, _block_key(block)))
             cursor += 1

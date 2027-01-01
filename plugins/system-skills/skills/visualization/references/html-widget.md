@@ -101,6 +101,3 @@
 
 - SVG 用 `role="img"`，首子元素 `<title>` + `<desc>`。
 
-## 纯 Qt 通道降级（灰度渲染器）
-
-`MarkdownBlockViewer`（QTextEdit 富文本）通道下：echarts/mermaid 不渲染、CSS 变量/flex/grid 不可用、仅 HTML4 子集。该通道只输出纯 markdown + 代码块，不产可视化。

@@ -398,3 +398,52 @@ def test_repeated_keys_use_best_score_within_each_concept(monkeypatch):
         order = local.rank("alpha beta", other, relevance=scores, use_dense=False)
         assert order == [("tool", "desk"), ("tool", "peer")]
         assert scores[order[0]] == scores[order[1]]
+
+
+def test_namespace_catalog_preserves_sources_and_rechecks_access(catalog):
+    catalog.add("docs", "查询文档", group="资料")
+    catalog.add("hidden", "敏感内容", group="内部")
+    catalog.add("team_task", "团队内部", group="团队", team_only=True)
+    mcp = Mock()
+    mcp.get_tool_schemas.return_value = [schema("mcp__office__docs", "在线文档")]
+    ctx = {"services": {"mcp": mcp}, "denied_tools": ["hidden"]}
+
+    def listing(namespace, **kw):
+        return search._search_impl(ctx, mode="list", namespace=namespace, **kw).content
+
+    summary = listing("*")
+    assert "plugin:test（1 个）" in summary and "mcp:office（1 个）" in summary
+    assert "hidden" not in summary and "内部" not in summary and "private_schema" not in summary
+    assert "mcp:office" not in listing("*", queries=["资料"])
+    assert "在线文档" in listing("mcp:office") and "mcp__office__docs" not in listing("plugin:test")
+    assert "mcp:office" not in listing("*", group="资料")
+    ctx["allow_deferred"] = lambda name: name != "docs"
+    ctx["denied_tools"].append("mcp")
+    assert "共 0 个" in listing("*")
+    mcp.connect.assert_not_called()
+
+
+def test_current_catalog_hints_follow_visibility(catalog):
+    for name in ("manage_skill", "skill", "manage_capabilities", "mcp_manage", "plugin_workspace"):
+        catalog.add(name, group="local")
+    for n in range(search._LIST_GROUP_THRESHOLD):
+        catalog.add(f"other_{n}", group="extra")
+    visible = search._search_impl({}, mode="list").content
+    assert "当前会话入口" in visible and "常用技能" in visible and "mcp_manage" in visible
+    ctx = {"denied_tools": ["mcp", "manage_capabilities"], "allow_deferred": lambda n: n != "plugin_workspace"}
+    limited = search._search_impl(ctx, mode="list").content
+    assert "manage_skill" in limited
+    assert all(key not in limited for key in ("manage_capabilities", "plugin_workspace", "mcp_manage"))
+    assert "当前会话入口" not in search._search_impl({}, mode="list", group="local").content
+
+
+def test_pending_mcp_never_recommends_duplicate_start(catalog):
+    catalog.add("mcp_manage")
+    mcp = Mock()
+    mcp.get_tool_schemas.return_value = []
+    ctx = {"services": {"mcp": mcp}}
+    for flags in (dict(state="connecting"), dict(busy=True, can_recover=True)):
+        mcp.get_discovery_status.return_value = [dict(name="notes", onDemand=True, **flags)]
+        assert 'mcp_manage(action="list")' in discover("notes", ctx)
+        assert "enable" not in search._search_impl(ctx, mode="list").content
+    mcp.connect.assert_not_called()

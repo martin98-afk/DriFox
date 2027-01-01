@@ -58,9 +58,11 @@ class SqliteStorageEngine:
         return self._repo.get(session_id)
 
     def get_by_ids(self, session_ids: List[str]) -> Dict[str, Dict]:
-        """[I8] 按 session_id 批量取回（SessionBulkGetCapability 实现，团队恢复
-        循环读批量化）。返回剥离态主 blob，extras 由消费方按需合并。"""
+        """引用会话等只需轻量正文的批量读取。"""
         return self._repo.get_by_ids(session_ids)
+
+    def get_full_messages_by_ids(self, session_ids: list[str]) -> dict[str, list[dict]]:
+        return self._store.get_full_messages_by_ids(session_ids)
 
     def get_all(self, limit: int = 100, offset: int = 0):
         return self._repo.get_all(limit=limit, offset=offset)
@@ -94,7 +96,7 @@ class SqliteStorageEngine:
         return self._store.force_cleanup_project(project, expected_ids=set(versions), archive_versions=versions)
 
     def get_full_session(self, session_id: str) -> dict | None:
-        return self._repo.get_full_session(session_id) if self._repo is not None else None
+        return self._store.get_full_session(session_id)
 
     def get_usage_messages(self, session_id: str) -> list[dict] | None:
         return self._store.get_usage_messages(session_id)

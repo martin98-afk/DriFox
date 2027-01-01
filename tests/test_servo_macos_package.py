@@ -50,7 +50,10 @@ def test_macos_cleanup_removes_dangling_bundle_aliases_only(tmp_path, monkeypatc
     frameworks, resources = contents / "Frameworks", contents / "Resources"
     (frameworks / "PIL").mkdir(parents=True)
     (frameworks / "PIL/image.dylib").touch()
-    (frameworks / "image.dylib").symlink_to("PIL/image.dylib")
+    # 图片压缩依赖 PIL，清理冗余库时必须保留它及其有效链接。
+    (frameworks / "scipy").mkdir()
+    (frameworks / "scipy/unused.dylib").touch()
+    (frameworks / "unused.dylib").symlink_to("scipy/unused.dylib")
     resources.mkdir()
     cache = resources / "plugins/plugin-hub/ui/__pycache__"
     cache.mkdir(parents=True)
@@ -58,13 +61,17 @@ def test_macos_cleanup_removes_dangling_bundle_aliases_only(tmp_path, monkeypatc
     (cache.parent / "page.py").touch()
     (resources / "PIL").symlink_to("../Frameworks/PIL", target_is_directory=True)
     (resources / "image.dylib").symlink_to("PIL/image.dylib")
+    (resources / "scipy").symlink_to("../Frameworks/scipy", target_is_directory=True)
+    (resources / "unused.dylib").symlink_to("scipy/unused.dylib")
     (frameworks / "keep").touch()
     (resources / "keep").symlink_to("../Frameworks/keep")
     build.post_build_cleanup(str(tmp_path / "Drifox"))
     assert not cache.exists() and (cache.parent / "page.py").is_file()
-    assert not (resources / "PIL").is_symlink()
-    assert not (resources / "image.dylib").is_symlink()
-    assert not (frameworks / "image.dylib").is_symlink()
+    assert (resources / "PIL").is_symlink() and (resources / "PIL").is_dir()
+    assert (resources / "image.dylib").is_symlink() and (resources / "image.dylib").is_file()
+    assert not (resources / "scipy").is_symlink()
+    assert not (resources / "unused.dylib").is_symlink()
+    assert not (frameworks / "unused.dylib").is_symlink()
     assert (resources / "keep").is_file() and (resources / "keep").is_symlink()
 
 

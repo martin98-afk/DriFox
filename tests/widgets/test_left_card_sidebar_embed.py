@@ -37,6 +37,7 @@ from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 from plugins.qt_frontend.widgets.tab_manager_window import (
     _COLLAPSED_PANEL_WIDTH,
     _FRAME_PADDING_X,
+    _LEFT_CARD_MIN_VISIBLE_WIDTH,
     _PANEL_WIDTH_UNBOUNDED,
     _TAB_PANEL_MAX_CONTENT_WIDTH,
     TabManagerWindow,
@@ -246,9 +247,10 @@ class TestOpenClose:
         _pump(400)
         assert tm._left_card_area_active(), "前置：卡片应已打开"
         button = tm.titleBar._sidebar_btn
-        if sys.platform == "darwin" and tm.titleBar._sidebar_toggle_occluded:
-            # 全尺寸标题栏与左卡重叠时，按钮应当让位。拖开内部分隔条后才可点击。
-            assert not button.isEnabled() and button.icon().isNull()
+        assert button.isEnabled() and not button.icon().isNull()
+        if tm._tab_panel._collapsed:
+            # 窄栏按钮语义为展开，先拖开内部分隔条，再验证收起按钮。
+            assert button.toolTip() == "展开侧边栏"
             sp, idx, tab_w, card_w = _inner(tm)
             sp.setSizes([200, tab_w + card_w - 200])
             sp.splitterMoved.emit(200, idx)
@@ -311,6 +313,9 @@ class TestInnerSplitterDrag:
         tm = _make_tm()
         _show_left_card(tm, "tp-left-inner")
         _pump(400)
+        # 给 200px 的列表和受保护的插件都留足空间，再验证等额互借。
+        tm._splitter.moveSplitter(500, 1)
+        tm._on_splitter_idle()
         sp, idx, tab_w_before, card_w_before = _inner(tm)
         frame_before = tm._splitter.sizes()[0]
 
@@ -443,6 +448,7 @@ class TestNoCollapseWhileCardOpen:
             _flush_resize()
             _pump(250)
             cur = tm._splitter.sizes()[0]
+            assert sp.sizes()[1] >= _LEFT_CARD_MIN_VISIBLE_WIDTH
             # 内部分隔条语义：frame 总宽不变（互借），更不得坍缩到收起宽
             assert abs(cur - frame_w) <= 5, f"tab={w} 时 frame 由 {frame_w} 变为 {cur}（内拖不应改 frame）"
 

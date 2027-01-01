@@ -329,3 +329,77 @@ def test_confirmed_transfer_updates_markdown_and_ui_once(qtbot, monkeypatch, tmp
     reloaded.assert_called_once_with()
     assert path.read_bytes() == b"---\r\ntype: function\r\n---\r\nbody\n"
     assert json.loads(config.read_bytes()) == {"before": "", "other": "F9", "after": "Ctrl+K"}
+
+
+def test_command_category_known_and_keyword_fallback():
+    cards = _load_cards()
+    assert cards._command_category({"name": "new"}) == "会话"
+    assert cards._command_category({"name": "browser-new"}) == "浏览器"
+    assert cards._command_category({"name": "custom-shot", "description": "截取屏幕区域"}) == "工具"
+    assert cards._command_category({"name": "other-thing", "description": "未知用途"}) == "其他"
+
+
+def test_category_filter_groups_sections_and_keeps_command_subtitle(qtbot, monkeypatch):
+    cards = _load_cards()
+    card = cards.ShortcutManagerCard(embedded=True)
+    qtbot.addWidget(card)
+    monkeypatch.setattr(cards, "_caps", lambda *_: None)
+    monkeypatch.setattr(card, "_get_customized_names", lambda: set())
+    card._all_commands = [
+        {"name": "new", "description": "新建会话", "shortcut": "Ctrl+N"},
+        {"name": "settings", "description": "打开设置面板", "shortcut": ""},
+        {"name": "browser", "description": "打开浏览器", "shortcut": ""},
+        {"name": "browser-new", "description": "新建浏览器标签页", "shortcut": ""},
+    ]
+    card._render_list()
+    assert list(card._category_buttons) == ["全部", "会话", "界面", "浏览器"]
+    assert [row._cmd_name for row in card._layout_rows] == ["new", "settings", "browser", "browser-new"]
+    assert card._section_headers["会话"].isVisibleTo(card)
+    first = card._layout_rows[0]
+    card._prepare_row(first)
+    assert first.findChild(type(first._name_lb), "cmdRowName").text() == "新建会话"
+    assert first.findChild(type(first._name_lb), "cmdRowCommand").text() == "/new"
+    card._set_category("浏览器")
+    assert [row._cmd_name for row in card._layout_rows if not row.isHidden()] == ["browser", "browser-new"]
+    assert card._section_headers["浏览器"].isVisibleTo(card)
+    assert not card._section_headers["会话"].isVisibleTo(card)
+    assert card._count_lb.text() == "2 / 4 条"
+    card._search.setText("开发者")
+    assert card._empty.isVisibleTo(card)
+    card._search.clear()
+    card._set_category("全部")
+    assert not card._empty.isVisibleTo(card)
+
+
+def test_category_bar_wraps_on_narrow_width(qtbot, monkeypatch):
+    cards = _load_cards()
+    card = cards.ShortcutManagerCard(embedded=True)
+    qtbot.addWidget(card)
+    monkeypatch.setattr(cards, "_caps", lambda *_: None)
+    monkeypatch.setattr(card, "_get_customized_names", lambda: set())
+    card._all_commands = [
+        {"name": "new", "description": "新建会话"},
+        {"name": "settings", "description": "打开设置面板"},
+        {"name": "browser", "description": "打开浏览器"},
+        {"name": "branch", "description": "新建分支窗口"},
+        {"name": "subagents", "description": "打开子代理管理面板"},
+        {"name": "todos", "description": "查看待办事项"},
+        {"name": "mystery", "description": "未知用途命令"},
+    ]
+    card.resize(1000, 400)
+    card.show()
+    card._render_list()
+    qtbot.wait(30)
+    bar = card._category_bar
+    wide_height = bar.height()
+    assert wide_height == bar._ROW_HEIGHT + bar._MARGIN_BOTTOM
+    card.resize(340, 400)
+    qtbot.wait(30)
+    narrow_height = bar.height()
+    assert narrow_height > wide_height
+    for button in card._category_buttons.values():
+        assert button.geometry().right() < bar.width()
+    assert card._count_lb.geometry().right() <= bar.width()
+    card.resize(1000, 400)
+    qtbot.wait(30)
+    assert bar.height() == wide_height

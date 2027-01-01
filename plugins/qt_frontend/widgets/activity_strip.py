@@ -6,7 +6,7 @@ TabPanel 的原生 tab 列表。
   - 条上只出现活动会话：running（流式输出中）/ waiting_answer（等待回答）/ error（报错）；
   - 当前会话完成 / 停止（活动表移除，``row=None``）即从条上消失；
   - 后台会话运行结束（run_finished / run_stopped）不自动消失：行留在条上转
-    「未读」，项目 icon 蓝色闪烁，切到该会话（已读）才消失；
+    「未读」，窄栏显示未读，切到该会话（已读）才消失；
   - 其它移出（error dismiss / 会话删除，forget_session → remove）直接消失，
     不转未读；
   - 样式沿用 TabPanel 现有 TabItem（折叠态窄条图标不变），本类只维护
@@ -33,7 +33,7 @@ class ActivityStrip:
         self._rows: dict[str, conversation_activity.ActivityRow] = {}
         self._positions: dict[str, int] = {}
         self._active_session = ""
-        self._unread: set[str] = set()  # 后台运行结束、未读滞留的会话（行保留，蓝闪至已读）
+        self._unread: set[str] = set()  # 后台运行结束、未读滞留的会话（保留至已读）
         self._muted = False  # 数据投影期间（增删行 → TabPanel 自动选中/发 tabSelected）不触发会话激活
 
     # ── 查询 ──
@@ -90,6 +90,9 @@ class ActivityStrip:
                 idx = int(self._panel.add_tab(title=row.title or "对话", session_id=session_id))
                 self._positions[session_id] = len(self._ids)
                 self._ids.append(session_id)
+                # TabPanel 自动选中首行。后台任务出现不能冒充当前正在看的会话。
+                if idx == 0 or session_id == self._active_session:
+                    self._sync_selection()
             self._render(idx, row)
             self._rows[session_id] = row
         finally:
@@ -162,7 +165,7 @@ class ActivityStrip:
         return True
 
     def set_active_session(self, session_id: str) -> None:
-        """当前绑定会话 → 选中对应条项（不在条上则不动）。
+        """当前绑定会话 → 选中对应条项，不在条上时清除旧高亮。
 
         set_active_index 会无条件发 tabSelected（且宿主监听把它当「用户点选会话」
         转 _bind_session）；这里是程序性同步选中，必须同 apply/_remove 一样用
@@ -173,14 +176,18 @@ class ActivityStrip:
         self._active_session = session_id or ""
         if self._active_session:
             self._mark_read(self._active_session)
+        self._sync_selection()
+
+    def _sync_selection(self) -> None:
         idx = self.index_of(self._active_session)
-        if idx >= 0:
-            prev_muted = self._muted
-            self._muted = True
-            try:
-                self._panel.set_active_index(idx)
-            finally:
-                self._muted = prev_muted
+        if getattr(self._panel, "active_index", None) == idx:
+            return
+        prev_muted = self._muted
+        self._muted = True
+        try:
+            self._panel.set_active_index(idx)
+        finally:
+            self._muted = prev_muted
 
     # ── 内部 ──
     def _mark_read(self, session_id: str) -> None:
@@ -222,6 +229,9 @@ class ActivityStrip:
             self._panel.remove_tab(idx)
             del self._ids[idx]
             del self._positions[session_id]
+            # 移除选中行时，面板默认选中相邻行，实际对话并没有切换。
+            if session_id == self._active_session or self._active_session not in self._positions:
+                self._sync_selection()
         finally:
             self._muted = prev_muted
 
@@ -259,7 +269,7 @@ class ActivityStrip:
         panel.update_tab_unread(idx, False)
 
     def _render_unread(self, idx: int) -> None:
-        """后台运行结束滞留：清运行态、项目 icon 蓝色慢闪（已读才消失）。"""
+        """后台运行结束滞留：清运行态、显示未读（已读才消失）。"""
         panel = self._panel
         panel.update_tab_streaming(idx, False)
         panel.update_tab_question(idx, False)

@@ -5,6 +5,7 @@ from collections.abc import Iterable
 _DISCOVERY = {"tool_search", "tool_execute"}
 # 新会话常用入口。其余工具仍可按用途发现，显式固定和助手档位优先。
 _DIRECT = _DISCOVERY | {
+    "drifox_settings",
     "read",
     "grep",
     "glob",
@@ -55,7 +56,7 @@ def project_tools(
 ) -> list[dict]:
     """只保留常驻和固定工具，不把按需目录放进模型请求。缺少任一中转工具时保留原列表。"""
     if not getattr(getattr(settings, "ai_capability_management", None), "value", False):
-        schemas = [s for s in schemas if s["function"]["name"] != "manage_capabilities"]
+        schemas = [s for s in schemas if s["function"]["name"] not in ("manage_capabilities", "manage_settings")]
     names = [s["function"]["name"] for s in schemas]
     if not can_defer(names):
         return list(schemas)
@@ -104,7 +105,7 @@ def _fit_tools(tools: list[dict], pins: set[str], model: str, budget: int) -> li
     by_name = {s["function"]["name"]: s for s in tools}
     required = [s for name, s in by_name.items() if name in keep]
     remaining = budget - base_tokens.count_tools_tokens(required, model)
-    priority = ("grep", "bash", "edit", "skill", "mcp_manage", "manage_capabilities", "question")
+    priority = ("grep", "bash", "edit", "drifox_settings", "skill", "mcp_manage", "manage_capabilities", "question")
     # 工具的 token 数非负。必选项已耗尽空间时，不再逐个计算可选工具的开销。
     if remaining >= 0:
         for name in dict.fromkeys((*priority, *by_name)):

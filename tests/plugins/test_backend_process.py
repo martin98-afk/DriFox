@@ -186,6 +186,33 @@ def test_foreground_runner_updates_authority_before_callbacks():
     ChatBackend._handle_runner_event(backend, "a", "messages_updated", ([*session.messages, reply],))
     assert [m["content"] for m in session.messages] == ["来信", "收到"]
 
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_switch_session_checks_the_requested_id_and_preserves_legacy_commands(monkeypatch, legacy):
+    from unittest.mock import Mock
+
+    from plugins.session_service.connection import SessionViews
+
+    views = SessionViews()
+    views.clients["client"] = {} if legacy else {"checked_session_switch": True}
+    requests = Mock(return_value=True)
+    monkeypatch.setattr(views, "_request", requests)
+    selection = Mock(return_value=[SimpleNamespace(session_id="target")])
+    monkeypatch.setattr(views, "state", selection)
+    assert views.command("client", "switch_session", 0, expected_session_id="target")
+    expected = {} if legacy else {"expected_session_id": "target"}
+    requests.assert_called_once_with("command", "client", "switch_session", (0,), expected)
+    if legacy:
+        selection.assert_called_once_with("client", "sessions")
+        assert views.command("client", "switch_session", 0, expected_session_id="stale") is False
+        assert views.command("client", "switch_session", index=1, expected_session_id="target") is False
+        selection.return_value = None
+        assert views.command("client", "switch_session", 0, expected_session_id="target") is False
+        requests.assert_called_once()
+    else:
+        selection.assert_not_called()
+
+
 def test_session_ids_does_not_restore_released_history():
     from plugins.session_backend.core.conversation.chat_session import ChatSession
     from plugins.session_backend.services.clients import Client
@@ -539,6 +566,8 @@ def test_background_read_reuses_live_view_and_releases_unheld_history(monkeypatc
     def read():
         return views.state("a", lookup)[0] if lookup == "sessions" else views.state("a", lookup, sid)
 
+    # 构造后端会话也要隔离用户参数。只统计从读取开始的额外复制。
+    copies.clear()
     item = read()
     assert item.messages == history.messages
     assert len(copies) == 1  # 仅给可编辑对象独立副本，后台会话不需要增量基线。
@@ -565,3 +594,128 @@ def test_background_read_reuses_live_view_and_releases_unheld_history(monkeypatc
     views._refresh("a", dict(version=3, sid=sid, changes={}, tail=(1, [{"role": "assistant", "content": "回复"}])))
     assert item.messages[0]["params"]["ids"] == [1]
     assert item.messages[1]["content"] == "回复"
+
+
+@pytest.mark.parametrize("background", [True, False])
+def test_new_session_view_owns_nested_fields_and_does_not_migrate_source_in_place(monkeypatch, background):
+    from copy import deepcopy
+
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+    from plugins.session_service import connection
+
+    monkeypatch.setattr(connection, "chat_session", SimpleNamespace(ChatSession=ChatSession))
+    record = {
+        "session_id": "s",
+        "metadata": {"nested": ["原始"]},
+        "messages": [
+            {"role": "user", "content": "📨 来自 team 的任务邮件"},
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "图"}}]},
+            {
+                "role": "assistant",
+                "content": "调用",
+                "token_usage": {"cache": {"hit": 5}},
+                "tool_calls": [{"id": "a", "function": {"name": "read"}, "thought_signature": {"parts": [1]}}],
+            },
+            {"role": "tool", "tool_call_id": "a", "content": "完成", "arguments": {"paths": ["文件"]}},
+        ],
+    }
+    original = deepcopy(record)
+    views = connection.SessionViews()
+    views.views["c"] = {}
+    views.clients["c"] = {}
+    session = views._mirror("c", record, history=background)
+    assert session is not None
+    assert session.messages[0]["_hook_event"] == "TeamMail"
+    session.metadata["nested"].clear()
+    session.messages[1]["content"][0]["image_url"]["url"] = "编辑"
+    session.messages[2]["token_usage"]["cache"]["hit"] = 0
+    session.messages[2]["tool_calls"][0]["thought_signature"]["parts"].clear()
+    session.messages[3]["arguments"]["paths"].append("新增")
+    assert record == original
+    base = views.views["c"]["s"][1]
+    assert base["metadata"] == original["metadata"]
+    if background:
+        assert base["messages"] == []
+    else:
+        assert base["messages"][3]["arguments"]["paths"] == ["文件"]
+
+
+def test_display_projection_tracks_version_selection_and_scoped_settlement(monkeypatch):
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.services.view import Projection
+    from plugins.session_service import connection
+
+    monkeypatch.setattr(connection, "chat_session", SimpleNamespace(ChatSession=ChatSession))
+    selected = ChatSession(name="一")
+    sid = selected.session_id
+    seq = 1
+
+    def state(name, *args, **kwargs):
+        return selected if name == "get_current_session" else None
+
+    def display(active):
+        return dict(selected=active, run=dict(seq=seq, running=seq == 1), owns=True)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("前台展示状态不应等待执行进程")
+
+    projection = Projection(SimpleNamespace(state=state, display_state=display))
+    callbacks = {}
+
+    def subscribe(name, handlers, **options):
+        assert name == "turn" and options == {"scoped": True, "settlement": True}
+        callbacks.update(handlers)
+        return callbacks.clear
+
+    views = connection.SessionViews()
+    views.clients["a"] = dict(subscribe=subscribe, scoped_settlement=True, scoped_events=True)
+    views.views["a"] = {}
+    monkeypatch.setattr(views, "_request", unexpected)
+    first = projection.reply(0, replay=True)
+    views._refresh("a", first)
+    assert views.state("a", "selected") == sid
+    assert views.state("a", "display", "other") == {}
+    seq = 2
+    delta = projection.update()
+    assert delta["changes"] == {} and "tail" not in delta
+    views._refresh("a", delta)
+    views._refresh("a", first)
+    views.state("a", "display", sid)["run"]["seq"] = 100
+    assert views.state("a", "display", sid)["run"] == {"seq": 2, "running": False}
+    seen = []
+    close = views.subscribe("a", "turn", {"stream_finished": lambda: seen.append(views.state("a", "display", sid))})
+    event = sid, delta["version"], {"team_mail": False, "recovered": True}
+    callbacks["stream_finished"]([], {}, [], event)
+    assert seen[0]["team_mail"] is False and seen[0]["recovered"] is True
+    assert "team_mail" not in views.state("a", "display", sid)
+    selected = ChatSession(name="二")
+    views._refresh("a", projection.update())
+    assert views.state("a", "display", sid) == {}
+    assert views.state("a", "selected") == selected.session_id
+    callbacks["stream_finished"]([], {}, [], event)
+    assert len(seen) == 1
+    close()
+
+
+def test_generated_title_commit_protects_manual_edits_and_storage_refusal():
+    from unittest.mock import Mock
+
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.services.clients import Client
+
+    session = ChatSession(name="对话")
+    history = Mock()
+    backend = SimpleNamespace(_session_by_id=lambda sid: session, owns_session=lambda sid: True, history_manager=history)
+    client = SimpleNamespace(backend=backend)
+
+    def apply():
+        return Client.command(client, "commit_generated_title", session.session_id, "复核")
+
+    history.rename_session.return_value = False
+    assert not apply() and session.topic_summary != "复核"
+    history.rename_session.return_value = True
+    assert apply() and session.topic_summary == "复核"
+    session.set_user_edited_title(True)
+    session.set_topic_summary("手工")
+    assert not apply() and session.topic_summary == "手工"
+    assert history.rename_session.call_count == 2

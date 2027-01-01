@@ -54,3 +54,21 @@ def test_append_mail_custom_block_is_idempotent_and_keeps_order_on_card():
     assert last["type"] == "custom" and last["custom_type"] == "subagent_mail"
     # _delivery_id 放在 custom 块顶层，供历史重放与后续流尾快照去重时互认
     assert last["_delivery_id"] == "q-1"
+
+
+def test_append_reply_quotes_flushes_once_even_when_last_item_repeats(monkeypatch):
+    from unittest.mock import Mock
+
+    from plugins.qt_frontend.widgets import subagent_mail
+
+    refresh = Mock()
+    monkeypatch.setattr(subagent_mail, "_refresh_mail", refresh)
+    anchor = {"type": "tool_result"}
+    card = SimpleNamespace(_content_data=[anchor], _solidify_text_blocks=Mock())
+    quotes = [({"body": str(i)}, str(i)) for i in range(10)]
+    assert subagent_mail.append_reply_quotes(card, [*quotes, quotes[-1]])
+    assert not subagent_mail.append_reply_quotes(card, quotes)
+    assert card._content_data[0] is anchor
+    assert [b["_delivery_id"] for b in card._content_data[1:]] == [str(i) for i in range(10)]
+    card._solidify_text_blocks.assert_called_once()
+    refresh.assert_called_once_with(card, card._content_data, False)

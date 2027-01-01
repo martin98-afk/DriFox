@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from unittest.mock import Mock
 
 
@@ -24,7 +23,7 @@ def test_copy_refreshes_share_snapshot_before_export(qapp, monkeypatch):
 
     content._on_copy()
 
-    exported = json.loads(clipboard.setText.call_args.args[0])
-    assert exported["messages"][-1]["content"] == "正在生成的回答"
+    exported = clipboard.setText.call_args.args[0]
+    assert "正在生成的回答" in exported and "_partial" not in exported
     assert content._record is latest
     content.close()

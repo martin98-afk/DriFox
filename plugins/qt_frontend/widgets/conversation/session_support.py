@@ -111,6 +111,7 @@ class _HistoryLoadRequest:
     on_ready: Callable | None
     message_id: str
     after_bind: Callable | None = None
+    on_missing: Callable | None = None
 
     def start(self, window, prepare, deliver):
         """绑定回调可能引用整个窗口树，交给当前请求保管，线程池只保留弱引用。"""

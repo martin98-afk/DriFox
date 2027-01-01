@@ -179,3 +179,120 @@ def test_incomplete_reply_finishes_only_its_request(endpoint, fields):
         replies.get(timeout=3).result()
     assert replies.get(timeout=3).result() is None
     assert not channel.pending
+
+
+def test_writer_owns_encoding_and_preserves_order_when_peer_stalls(endpoint, monkeypatch):
+    channel, peer = endpoint
+    entered, release = threading.Event(), threading.Event()
+    replies = queue.Queue()
+
+    def delayed(frame, **options):
+        assert threading.current_thread() is channel.writer
+        if frame.get("op") == "first":
+            entered.set()
+            assert release.wait(3)
+        return encode(frame, **options)
+
+    monkeypatch.setattr(duplex, "encode", delayed)
+    channel.start()
+    try:
+        channel.send(op="first", data={})
+        assert entered.wait(1)
+        channel.submit("stale", replies.put, timeout=0.01)
+        with pytest.raises(TimeoutError):
+            replies.get(timeout=1).result()
+        channel.submit("bad", replies.put, invalid=object())
+        request = channel.submit("submit", replies.put)
+        channel.send(op="cancel", data={})
+    finally:
+        release.set()
+    assert [receive(peer)["op"] for _ in range(3)] == ["first", "submit", "cancel"]
+    peer.sendall(encode(dict(reply=request, result="ok")))
+    with pytest.raises(TypeError):
+        replies.get(timeout=1).result()
+    assert replies.get(timeout=1).result() == "ok"
+
+
+def test_full_writer_rejects_submission_and_close_interrupts_blocked_send(endpoint):
+    channel, peer = endpoint
+    channel.socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+    channel.start()
+    channel.send(op="blocked", data={"text": "a" * 2**21})
+    assert peer.recv(1)
+    replies = queue.Queue()
+    for _ in range(256):
+        channel.send(op="queued", data={})
+    channel.submit("overflow", replies.put)
+    with pytest.raises(BlockingIOError):
+        replies.get(timeout=1).result()
+    assert not channel.pending
+    channel.close()
+    channel.join()
+    assert not channel.outbox and not channel.writer.is_alive()
+
+
+def test_writer_releases_last_frame_while_idle(endpoint):
+    class Payload(dict):
+        pass
+
+    channel, peer = endpoint
+    freed = threading.Event()
+    data = Payload(text="done")
+    watch = weakref.ref(data, lambda _: freed.set())
+    channel.start()
+    channel.send(op="notice", data=data)
+    del data
+    assert receive(peer)["data"]["text"] == "done"
+    assert freed.wait(1) and watch() is None
+
+
+def test_timeout_while_encoding_skips_unsent_command(endpoint, monkeypatch):
+    channel, peer = endpoint
+    entered, release = threading.Event(), threading.Event()
+
+    def delayed(frame, **options):
+        if frame.get("op") == "expired":
+            entered.set()
+            assert release.wait(3)
+        return encode(frame, **options)
+
+    monkeypatch.setattr(duplex, "encode", delayed)
+    replies = queue.Queue()
+    channel.start()
+    try:
+        channel.submit("expired", replies.put, timeout=0.1)
+        assert entered.wait(1)
+        with pytest.raises(TimeoutError):
+            replies.get(timeout=1).result()
+        channel.send(op="next", data={})
+    finally:
+        release.set()
+    assert receive(peer)["op"] == "next"
+
+
+def test_owner_observer_does_not_change_results_or_watch_background_calls(endpoint):
+    channel, peer = endpoint
+    channel.start()
+    observed = []
+
+    def broken(operation, elapsed):
+        observed.append((operation, elapsed))
+        raise RuntimeError("observer failed")
+
+    def reply():
+        for i in range(2):
+            request = receive(peer)
+            peer.sendall(encode(dict(reply=request["request"], result=i)))
+
+    channel.owner_call_observer = broken
+    reader = threading.Thread(target=reply)
+    reader.start()
+    assert channel.call("desktop", timeout=2) == 0
+    results = queue.Queue()
+    thread = threading.Thread(target=lambda: results.put(channel.call("background", timeout=2)))
+    thread.start()
+    thread.join(3)
+    reader.join(3)
+    assert results.get_nowait() == 1
+    assert len(observed) == 1 and observed[0][0] == "desktop" and observed[0][1] > 0
+    assert channel.metrics()["observer_errors"] == 1 and not channel.pending

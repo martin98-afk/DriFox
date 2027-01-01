@@ -83,3 +83,80 @@ window.driMarkdown = function patch(target, fresh) {
     node = next;
   }
 };
+
+// 主对话只挂载一屏及前后的消息。搜索、未读计数、活动和附件仍使用完整记录。
+window.driTranscriptWindow = function (scroller, transcript, render) {
+  const size = 40, step = 16;
+  let key, source = [], start = 0, end = 0, shifting = false;
+  function rows() { return [...transcript.querySelectorAll("[data-line-id]")]; }
+  function show(index) {
+    start = Math.max(0, Math.min(index, source.length - size));
+    end = Math.min(start + size, source.length);
+  }
+  function project(selection, lines, enabled, pinned) {
+    const next = enabled && lines.length > size ? lines : [];
+    const tail = end === source.length && pinned;
+    const first = !tail && key === selection ? source[start]?.id : null;
+    key = selection;
+    source = next;
+    const at = first ? source.findIndex(item => item.id === first) : -1;
+    show(at < 0 ? source.length : at);
+    return source.length ? source.slice(start, end) : lines;
+  }
+  function shift(direction) {
+    if (shifting || !(direction < 0 ? start > 0 : end < source.length)) return false;
+    const entries = rows();
+    const anchor = direction < 0 ? entries[0] : entries.at(-1);
+    if (!anchor) return false;
+    // 以现有气泡为锚，不估算图片、表格或折叠块的高度。
+    const y = anchor.getBoundingClientRect().top;
+    show(start + direction * step);
+    shifting = true;
+    try {
+      render();
+      const kept = anchor.isConnected ? anchor : rows().find(n => n.dataset.lineId === anchor.dataset.lineId);
+      if (kept) scroller.scrollTop += kept.getBoundingClientRect().top - y;
+    } finally {
+      shifting = false;
+    }
+    return true;
+  }
+  function button(id, label, direction) {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.id = id;
+    item.className = "dri-history-page";
+    item.textContent = label;
+    item.onclick = () => shift(direction);
+    return item;
+  }
+  const earlier = button("dri-earlier", "查看更早的消息", -1);
+  const later = button("dri-later", "查看后续消息", 1);
+  return {
+    project,
+    get all() { return source; },
+    get hasLater() { return end < source.length; },
+    before(cache) { if (start) cache.append(earlier); },
+    after(cache) { if (end < source.length) cache.append(later); },
+    edge(up) {
+      if (!source.length || !scroller.clientHeight) return false;
+      const gap = up ? scroller.scrollTop : scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+      return gap < 64 && shift(up ? -1 : 1);
+    },
+    locate(id) {
+      if (source.length) {
+        const pos = source.findIndex(item => item.id === id);
+        if (pos >= 0 && (pos < start || pos >= end)) {
+          show(pos - size / 2);
+          render();
+        }
+      }
+      return rows().find(n => n.dataset.lineId === id);
+    },
+    latest() {
+      if (end === source.length) return;
+      show(source.length);
+      render();
+    }
+  };
+};

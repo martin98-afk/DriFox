@@ -41,7 +41,9 @@ class DuplexChannel:
         self.closed = threading.Event()
         self.lock = threading.Lock()
         # 弱引用清理可在任意分配点发送撤销帧，统计不得再获取请求表的锁。
-        self.writing = threading.RLock()
+        self.writing = threading.Condition(threading.RLock())
+        self.outbox = deque()
+        self.writer = threading.Thread(target=self._write, name="zero-duplex-writer", daemon=True)
         self.measuring = threading.RLock()
         self.incoming, self._notifications = deque(), deque()
         self._wake = None
@@ -50,13 +52,15 @@ class DuplexChannel:
         self._timer = None
         self._metrics = {}
         self.owner = threading.current_thread()
+        self.owner_call_observer = None
         self.reader = threading.Thread(target=self._read, name="zero-duplex-reader", daemon=True)
 
     def start(self):
+        self.writer.start()
         self.reader.start()
 
     def join(self):
-        for thread in (self.reader, self._timer):
+        for thread in (self.reader, self.writer, self._timer):
             if thread and thread.is_alive() and thread is not threading.current_thread():
                 thread.join(timeout=2)
 
@@ -69,6 +73,9 @@ class DuplexChannel:
             self.incoming, self._notifications = deque(), deque()
             self._deadlines.clear()
             self._timeouts.notify()
+        with self.writing:
+            self.outbox.clear()
+            self.writing.notify()
         try:
             self.socket.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -79,9 +86,60 @@ class DuplexChannel:
         self.post(self.disconnected)
 
     def send(self, **frame):
-        raw = encode(frame, default=self.default, limit=self.limit)
+        # References 已按值打包。交接后发送者不再改动帧，锁内不得编码、写 socket 或等待空位。
         with self.writing:
-            self.socket.sendall(raw)
+            if self.closed.is_set():
+                raise ConnectionError("进程连接已断开")
+            if len(self.outbox) < 256:
+                self.outbox.append(frame)
+                self.writing.notify()
+                return
+        self._record("overflows", 1)
+        if "request" not in frame:
+            # 通知和应答无法重试。使对端感知断线，避免只丢撤销/状态帧后继续使用旧视图。
+            self.socket.shutdown(socket.SHUT_RDWR)
+        raise BlockingIOError("进程发送队列已满")
+
+    def _write(self):
+        try:
+            while True:
+                with self.writing:
+                    while not self.outbox:
+                        if self.closed.is_set():
+                            return
+                        self.writing.wait()
+                    frame = self.outbox.popleft()
+                self._write_frame(frame)
+                del frame
+        except OSError:
+            pass
+        finally:
+            self.close()
+
+    def _write_frame(self, frame):
+        request = frame.get("request")
+        if request is not None:
+            with self.lock:
+                if request not in self.pending:
+                    return
+        try:
+            raw = encode(frame, default=self.default, limit=self.limit)
+        except Exception as exc:
+            if request is not None:
+                with self.lock:
+                    future = self.pending.pop(request, None)
+                if future is not None:
+                    future.set_exception(exc.with_traceback(None))
+                return
+            if "reply" not in frame:
+                raise
+            raw = encode(dict(reply=frame["reply"], error="ValueError", message=str(exc)), limit=self.limit)
+        if request is not None:
+            # 编码期间也可能超时，尚未开始写的命令不应在调用方放弃后才执行。
+            with self.lock:
+                if request not in self.pending:
+                    return
+        self.socket.sendall(raw)
         with self.measuring:
             self._metrics["frames"] = self._metrics.get("frames", 0) + 1
             self._metrics["bytes"] = self._metrics.get("bytes", 0) + len(raw)
@@ -191,6 +249,12 @@ class DuplexChannel:
                 self._record("owner_wait_seconds", elapsed)
             with self.lock:
                 self.pending.pop(request, None)
+            if owner and (observe := self.owner_call_observer) is not None:
+                try:
+                    observe(operation, elapsed)
+                except Exception:
+                    # 诊断失败也不能改变业务应答，或覆盖真正的调用异常。
+                    self._record("observer_errors", 1)
 
     def _read(self):
         try:

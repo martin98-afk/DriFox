@@ -12,6 +12,16 @@
 
 需要用原有历史时，先正常退出原桌面，再从相同目录以 `--zero-desktop` 启动。原应用开启单实例时，同名实例会转交给已有窗口。若关闭了单实例，仍需避免用两个实例同时操作同一个数据库或 IM 网关。恢复默认入口只需退出后不带参数启动。
 
+### 重复启动和窗口通知
+
+启用单实例后，同名进程先用临时目录中的 `QLockFile` 确认归属。锁不按运行时长失效，正常释放或进程意外结束后可再次启动。共享内存标记和通常长度的监听名称保留旧版兼容性。Unix 上临时路径过长时缩短套接字名称，必要时使用带用户标识的短路径。重复启动的进程最多用约两秒等待接收端开始监听。主窗口异步读取显示请求，未写完的连接在一秒后断开。
+
+窗口通知和进程归属分别判断。通知服务暂时不可用时，已持有文件锁的实例仍负责后台会话。不同用户、不同临时目录、禁用单实例或旧版无法启动监听的情况需要单独核对。
+
+```bash
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q tests/widgets/test_single_instance.py tests/plugins/test_backend_worker_ownership.py
+```
+
 ## 装配和所有权
 
 1. `main.py` 在第一次插件发现之前选定分发模式。`--zero-preview` 和 `--zero-desktop` 共用 `zero-desktop` 模式。引擎用 `system_services.entries` 找到 `zero_desktop`。

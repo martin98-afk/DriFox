@@ -26,6 +26,7 @@ def _settings():
         image_files=False,
         image_kib=0,
         warm_connections=True,
+        draft_preconnect=True,
         responses_prewarm=False,
         prompt_cache_hosts="",
         codex_followup=True,

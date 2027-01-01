@@ -46,6 +46,7 @@
     "service.model_service:model_metadata",
     "service.model_service:model_refresh",
     "service.model_service:model_selection",
+    "service.model_service:prepare_draft",
     "service.model_service:protocol_dispatch",
     "service.model_service:provider_models",
     "service.model_service:provider_profiles",
@@ -132,7 +133,6 @@
     "service.session_storage:token_usage_stats",
     "service.system-subagent:profile_model",
     "service.system-subagent:subagent_session",
-    "service.tool_service:delivery_evidence",
     "service.tool_service:local_mcp_gateway",
     "service.tool_service:lsp_settings",
     "service.tool_service:mcp",
@@ -168,6 +168,9 @@
       "exports": {
         "host": {
           "tool": [
+            "service.qt_frontend:timer_scheduler",
+            "service.qt_frontend:desktop_inspect",
+            "service.qt_frontend:desktop_configure",
             "service.qt_frontend:live_preview",
             "service.qt_frontend:live_rebuild",
             "service.qt_frontend:studio_edit"
@@ -631,6 +634,18 @@
           "signature": "(action, *, plugin, key='', expected=None, value=None)",
           "actions": ["list", "set"],
           "example": "pool['plugin.preferences']('list', plugin='system-context')"
+        }
+      },
+      "ui.surfaces": {
+        "level": "high",
+        "summary": "原位装饰 Qt 聊天窗口。按语义定位背景、侧栏、输入框和气泡，查询几何与交互状态，托管绘制、节拍及卸载",
+        "surfaces": ["ui"],
+        "flags": ["guard", "factory"],
+        "contract": {
+          "version": 1,
+          "signature": "(action, *, target='', window_id='', entry_id='', paint=None, layer='overlay', fps=0, pause=True, when='always', rect=None)",
+          "actions": ["list", "snapshot", "resolve", "register", "stats", "update", "unregister"],
+          "example": "registry['ui.surfaces']('register', target='chat', entry_id='waves', paint=draw, fps=12)"
         }
       },
       "ui.slots": {

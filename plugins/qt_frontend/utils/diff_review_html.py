@@ -81,8 +81,9 @@ body.picker-open .file-menu {display:flex; position:absolute; left:8px; top:43px
 .tree-item .dir {font:11px var(--sans); color:var(--muted);}
 .du-row, .ds-side {border-left:3px solid transparent;}
 .ds-side:first-child {border-right:1px solid var(--rule);}
+/* Servo can overflow a highlighted token despite overflow-wrap:anywhere. */
 .du-row .du-code, .ds-pair .ds-side .ds-code {min-width:0; padding:0 7px; color:var(--ink);
-    white-space:pre-wrap; overflow-wrap:anywhere; overflow:visible; tab-size:4;}
+    white-space:pre-wrap; word-break:break-all; overflow:visible; tab-size:4;}
 .du-row .du-num, .ds-side .ds-num {font:12px/var(--lh) var(--mono); min-width:38px; width:38px; padding:0 4px;}
 .du-row[data-type] .du-num, .ds-pair.ctx .ds-side .ds-num {color:var(--muted);}
 .du-row .du-num:empty, .du-row[data-type=context] .du-num:first-child:not(:empty) {display:none;}

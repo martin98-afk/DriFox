@@ -18,12 +18,15 @@ from pathlib import Path
 
 import plugins.storage_backend.utils.history_manager as history_module
 from plugins.storage_backend.utils.history_manager import HistoryManager
+from tests.utils.test_history_manager import _FakeSessionStore
 
 
 def _make_manager(monkeypatch, tmp_path: Path) -> HistoryManager:
     monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(HistoryManager, "_init_storage", lambda self: None)
     manager = HistoryManager()
+    manager._use_sqlite = True
+    manager._session_store = _FakeSessionStore([])
     manager._history_loaded = True  # 跳过 SQLite 懒加载
     return manager
 

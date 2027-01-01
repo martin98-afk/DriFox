@@ -3769,6 +3769,8 @@ macOS arm64、Python 3.14、Qt offscreen。本机同一组 `tests/perf/test_ui_i
 
 设置页在首次测高前保留 320 px，透明视图下绘制静态占位，实测高度到达后允许短页缩回。检查 `test_background_selftest.py::test_settings_navigation` 时等页面提交高度、占位撤下后再截图。
 
+设置页的首屏等待分为两段。全新副本启动共享宿主时，10 秒后仍未开始加载文档才提示用户，保留正在启动的进程。短暂切页沿用 8 秒的视图保留期。离屏验证时，计时到期必须已开始载入或出现等待提示。只有已经提示且保留了原视图时，才额外等候宿主至多 10 秒。文档开始加载后，页面在视口内连续 2 秒没有收到正文高度才触发恢复。每次只自动恢复一次。文档未载入就重建视图，已载入的页面只重新测高，避免打断编辑。再次超时会提示切页重试。挂起时由视图一并释放 WebChannel、传输和桥接对象，保留等待恢复的滚动位置。用 `tests/widgets/test_settings_page_lifetime.py` 验证连续 8 轮释放、旧页回执隔离、隐藏页和加载超时。在同一真实 Servo 进程中连续进入、释放设置页 24 轮，遗留的通道、传输和桥接对象从各 24 个降为 0。另在整窗测试中模拟丢掉首次外观页文档，连续 4 次在原有 5 秒上限内恢复，耗时 2.42 至 2.61 秒。这个结果只用于说明故障恢复，正常进入页面无需等待 2 秒。
+
 复测命令为 `QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -qs tests/perf/test_ui_interactions.py`。离屏测量未覆盖系统合成器、实体鼠标或触控板。
 
 整窗抽样用 `DRIFOX_CANVAS_INK=all DRIFOX_CANVAS_SESSION=1 QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -qs tests/ui/test_servo_canvas_session.py`。一次往返 255 步，最远离底 11,520 px，103 次占位或遮罩采样未检出空白，407 次正文采样未检出纯色，21 次交接图像对比一致。单步 P95 为 21.55 ms，包含测试主动等待 16 ms 和 Qt 事件处理。追加 80 批文本收到 186 个呈现信号，信号间隔 P95 为 19.56 ms，最终离底 0 px。该项为当前工作树观测，未对照旧版本。
