@@ -126,7 +126,14 @@
 [data-main-chat][data-activity-open]>.conversation>.conversation-header {height:48px;min-height:48px}
 [data-main-chat]:is([data-activity-open],[data-activity-focus]) .conversation-header :is(.dri-portrait,.bt-head) {display:none!important}
 /* 左上角还叠有宿主的原生侧栏开关，两个按钮必须有独立的点击范围。 */
-[data-main-chat][data-activity-focus] .conversation-header #dri-activity-exit {display:flex!important;margin-left:28px;pointer-events:auto}
+[data-main-chat][data-activity-focus] .conversation-header #dri-activity-exit {
+  display:flex!important;position:relative;margin-left:28px;pointer-events:auto;align-items:center;justify-content:center
+}
+/* Servo 在按钮从隐藏切到可见时偶尔漏绘 SVG。两条线随主题切换，和拖动区分开。 */
+#dri-activity-exit::before,#dri-activity-exit::after {
+  content:"";position:absolute;width:15px;height:1.75px;border-radius:1px;background:currentColor;transform:rotate(45deg)
+}
+#dri-activity-exit::after {transform:rotate(-45deg)}
 [data-main-chat] #transcript .bt-msg-line[hidden] {display:none!important}
 [data-main-chat][data-activity-focus] .conversation-header .dri-activity-heading {
   display:block!important;position:absolute;top:14px;left:22%;right:22%;overflow:hidden;white-space:nowrap;
@@ -321,3 +328,11 @@
 }
 
 [data-drifox-titlebar] {user-select:none}
+
+[data-main-chat] .dri-history-page {
+  display:block;margin:10px auto;padding:7px 14px;border:0;border-radius:20px;
+  background:transparent;font:inherit;font-size:13px;color:var(--dri-dim);cursor:pointer
+}
+[data-main-chat] .dri-history-page:hover,[data-main-chat] .dri-history-page:focus-visible {
+  background:var(--dri-soft);color:var(--bt-ink)
+}

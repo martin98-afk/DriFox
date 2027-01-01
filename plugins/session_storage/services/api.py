@@ -13,6 +13,7 @@ def register(services):
         "SessionFullReadCapability",
         "SessionHeaderCapability",
         "SessionSearchCapability",
+        "SessionStorageEngine",
         "SessionStreamCapability",
         "SessionWindowCapability",
         "SessionUsageReadCapability",

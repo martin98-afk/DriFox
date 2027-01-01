@@ -63,10 +63,14 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
     mic.disabled = active && value.state !== "listening";
     phone.setAttribute("aria-pressed", String(active && value.call));
     phone.title = active ? "结束语音" : "语音对话";
+    phone.setAttribute("aria-label", phone.title);
+    mic.title = value.state === "listening" ? "结束录音" : "语音输入";
+    mic.setAttribute("aria-label", mic.title);
     phone.replaceChildren(icon(active ? "CallEndIcon" : "TalkIcon"));
     if (value.message) notice(value.message, 7000);
     const buttons = [];
     if (value.state === "listening") buttons.push(button("说完了", () => audio("finish"), "dri-action"));
+    if (value.call && value.state === "waiting") buttons.push(button("打断并继续说", () => audio("interrupt"), "dri-action"));
     if (["paused","speaking"].includes(value.state)) buttons.push(button("继续说", () => audio("next"), "dri-action"));
     if (active) buttons.push(button(value.call ? "挂断" : "取消", () => audio("stop"), "dri-action"));
     const status = {listening:value.call ? "正在听，停顿后发送" : "正在听写", transcribing:"正在转写…",
@@ -81,7 +85,9 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
     field.setSelectionRange?.(start + value.draft.length, start + value.draft.length);
   }
   window.pluginBridge.on("speech", speech);
-  const exit = action("返回主对话", "CloseIcon", () => focus(""));
+  const exit = button("", () => focus(""), "bt-round dri-icon");
+  exit.title = "返回主对话";
+  exit.setAttribute("aria-label", exit.title);
   exit.id = "dri-activity-exit";
   const heading = el("div", "", "dri-activity-heading");
   const header = app.querySelector(".conversation-header");
@@ -109,7 +115,7 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
   const focused = () => enabled() && getSelection()?.activityId || "";
   const small = () => window.innerWidth < 676;
   let main = false, tab = "活动", signature = "", portrait = "", lastFocus = "", limit = 8;
-  const groups = new Map(), leading = new Set(), topics = new WeakMap();
+  const groups = new Map(), leading = new Set(), topics = new WeakMap(), replaced = new Set();
   let files = [], drag, pulse;
   const asset = () => identity.querySelector(".bt-raster")?.getAttribute("src")?.split("/").pop() || "";
   const tint = () => {
@@ -339,9 +345,14 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
   function index(item) {
     groups.clear();
     leading.clear();
+    replaced.clear();
     const byRun = new Map(), byUser = new Map();
     for (const job of getState().jobs) {
       if (job.targetId !== item.id || !job.id || !job.userId) continue;
+      const failed = byRun.get(job.recoveryOf)?.job;
+      // 模型尚未开始回复就被拒时，把原始错误留在活动详情，主对话只展示同一问题的重试。
+      if (failed?.modelIssue && failed.dismissed && !failed.toolCalls && failed.activityId === job.activityId)
+        replaced.add(failed.id);
       const id = job.activityId || job.id;
       const entry = groups.get(id) || {id, title:job.activityTitle || clean(job.task) || "对话", runs:[]};
       const run = {id, job, rows:[]};
@@ -737,7 +748,7 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
     }
   }
   return {enabled, focused, update, decorate, show, chooseStop, previewSchedule, toggle:() => show(panel.hidden),
-    visible: row => !enabled() || (focused() ? (row.activityId || topics.get(row)) === focused() : !delegated(row)),
+    visible: row => !enabled() || (focused() ? (row.activityId || topics.get(row)) === focused() : !delegated(row) && !replaced.has(row.runId)),
     dispose() {
       clearTimeout(pulse);
       window.pluginBridge.off("progress",progress);

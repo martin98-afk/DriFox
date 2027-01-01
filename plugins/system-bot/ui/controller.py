@@ -119,11 +119,13 @@ class Controller(QObject):
     def running(self, target_id):
         return {k: t for k, t in self.active.items() if t.job.get("targetId", k) == target_id}
 
-    def submit(self, target, text, files, refs, client, no_tools, activity_id=""):
+    def submit(self, target, text, files, refs, client, no_tools, activity_id="", *, spoken=False):
         """主对话即时回执。不同活动独立执行，同一活动的补充在已有交付之后接续。"""
         if target is not self.primary or self.fault or self.closed or self.closing or not (text.strip() or files):
             raise ValueError(self.fault or "当前无法发送消息。")
         job, user = activity.submission(target, self.data["jobs"], text, files, refs, client, no_tools, activity_id, self.materials)
+        if spoken:
+            job["spoken"] = True
         lines(target).append(user)
         self.data["jobs"].append(job)
         # 可立即启动时由 start 在执行前持久化一次；排队的消息同样必须先落盘再确认。
@@ -314,7 +316,9 @@ class Controller(QObject):
         snapshot = {k: v for k, v in target.items() if k not in ("chat", "log", "sessions")}
         context = [] if review else recovery["context"] if recovery else log
         if submitted:
-            context = activity.history(target, job, self.data["jobs"])
+            context = activity.history(target, job, self.data["jobs"], refs=user.get("references"))
+        elif aside and target is self.primary:
+            context = activity.aside_history(target, self.data["jobs"], text, activity_id, self.materials)
         elif aside and activity_id:
             if not any(j.get("activityId") == activity_id and j.get("targetId") == key for j in self.data["jobs"]):
                 raise ValueError("活动已不存在")
@@ -534,6 +538,8 @@ class Controller(QObject):
                     changed_rows[args[0]["id"]] = None
                 elif event == "usage":
                     self.data["completions"].append(args[0])
+                elif event == "modelIssue":
+                    turn.job["modelIssue"] = args[0]
                 elif event == "material":
                     if len(self.materials) >= 8:
                         self.materials.pop(next(iter(self.materials)))
@@ -696,6 +702,8 @@ class Controller(QObject):
         ]
         if detail:
             note = line("System", detail, recoveryId=turn.job["id"])
+            if status == "error" and turn.job.get("modelIssue") and not turn.job.get("toolCalls"):
+                note["modelIssue"] = turn.job["modelIssue"]
             if turn.job.get("activityId"):
                 note.update(runId=turn.job["id"], activityId=turn.job["activityId"])
             log.append(note)

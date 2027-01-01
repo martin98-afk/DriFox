@@ -16,6 +16,7 @@ import os
 import re
 import threading
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
@@ -683,6 +684,59 @@ def _http_client_kwargs(url: str) -> dict:
         return {"httpx_client_factory": _loopback_httpx_client_factory}
     return {}
 
+_HTTP_START_SECONDS = 15
+
+
+@asynccontextmanager
+async def _streamable_http(url: str, *, headers=None, auth=None, terminate_on_close=True):
+    """新 SDK 由调用方管理 HTTP 客户端，旧 SDK 仍由工厂创建并回收。"""
+    import httpx
+    from mcp.client import streamable_http
+
+    transport = getattr(streamable_http, "streamable_http_client", None)
+    if transport is None:
+        async with streamable_http.streamablehttp_client(
+            url=url, headers=headers, auth=auth, terminate_on_close=terminate_on_close, **_http_client_kwargs(url)
+        ) as streams:
+            yield streams
+        return
+
+    async with httpx.AsyncClient(
+        headers=headers,
+        auth=auth,
+        timeout=httpx.Timeout(30.0, read=300.0),
+        follow_redirects=True,
+        trust_env=not _is_loopback_url(url),
+    ) as client:
+        async with transport(url=url, http_client=client, terminate_on_close=terminate_on_close) as streams:
+            yield streams
+
+
+async def _read_http_output(stream: asyncio.StreamReader, ready: asyncio.Future[str | None]) -> None:
+    """按块读取启动提示。地址只交付一次，此后继续排空日志，防止子进程阻塞在写管道。"""
+    pattern = re.compile(r"""https?://[^\s"']+""")
+    tail = b""
+    try:
+        while chunk := await stream.read(65536):
+            if not ready.done():
+                lines, _, pending = (tail + chunk).rpartition(b"\n")
+                # 地址可能跨块。只解析完整行，超长提示最多保留末尾 64 KiB。
+                tail = pending[-65536:]
+                if match := pattern.search(lines.decode("utf-8", errors="replace")):
+                    ready.set_result(match.group(0))
+                    tail = b""
+            # 即使子进程持续刷日志，启动超时和其他连接也应获得执行机会。
+            await asyncio.sleep(0)
+        if not ready.done():
+            match = pattern.search(tail.decode("utf-8", errors="replace"))
+            ready.set_result(match.group(0) if match else None)
+    except Exception as exc:
+        if not ready.done():
+            ready.set_exception(exc)
+        else:
+            logger.debug(f"[MCP] 进程日志读取已结束: {exc}")
+
+
 async def _probe_http(url: str, headers: Optional[dict], timeout: float = 8.0) -> tuple:
     """无 OAuth 的 HTTP 探活：发一次 initialize，只判可达与鉴权。
 
@@ -1311,28 +1365,14 @@ class MCPClientManager:
                 await conn._disconnect_event.wait()
 
     async def _lifespan_http(self, conn: MCPServerConnection) -> None:
+        auth = _get_oauth_provider(conn.config)
+        headers = conn.config.get("headers") if auth is None else None
+        await self._use_http(conn, conn.config.get("url", ""), headers=headers, auth=auth)
+
+    async def _use_http(self, conn: MCPServerConnection, url: str, **options) -> None:
         from mcp.client.session import ClientSession
-        from mcp.client.streamable_http import streamablehttp_client
 
-        url = conn.config.get("url", "")
-        headers = conn.config.get("headers")
-        # OAuth 型服务器：provider 内部持 token 并按需刷新/重授权，
-        # 比静态 headers 优先级高（headers 留作非 OAuth 场景）。
-        auth_provider = _get_oauth_provider(conn.config)
-
-        client_kwargs = _http_client_kwargs(url)
-        if auth_provider is not None:
-            async with streamablehttp_client(url=url, auth=auth_provider, **client_kwargs) as (read_stream, write_stream, _):
-                async with ClientSession(read_stream, write_stream) as session:
-                    await session.initialize()
-                    result = await session.list_tools()
-                    conn.session = session
-                    conn.tools = result.tools
-                    conn._ready_event.set()
-                    await conn._disconnect_event.wait()
-            return
-
-        async with streamablehttp_client(url=url, headers=headers, **client_kwargs) as (read_stream, write_stream, _):
+        async with _streamable_http(url, **options) as (read_stream, write_stream, _):
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
                 result = await session.list_tools()
@@ -1364,76 +1404,33 @@ class MCPClientManager:
             command,
             *args,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
             env=merged_env,
             **launch_options(),
         )
         job = attach_job(process.pid)
+        assert process.stdout is not None
+        endpoint = asyncio.get_running_loop().create_future()
+        output = asyncio.create_task(_read_http_output(process.stdout, endpoint))
         try:
-            await self._use_http_process(conn, process)
+            try:
+                found_url = await asyncio.wait_for(endpoint, timeout=_HTTP_START_SECONDS)
+            except TimeoutError as exc:
+                raise TimeoutError(
+                    f"启动服务器 '{conn.name}' 后未能在 stdout 中找到 URL（{_HTTP_START_SECONDS}秒超时），"
+                    f"请确认服务器使用了正确的 --transport 参数"
+                ) from exc
+            if not found_url:
+                raise RuntimeError(f"启动服务器 '{conn.name}' 后未能从输出中解析到 URL")
+            found_url = found_url.rstrip("/,.;").replace("0.0.0.0", "127.0.0.1")
+            await self._use_http(conn, found_url, terminate_on_close=False)
         finally:
-            # 等 URL、握手与已连接状态都在保护范围内，取消启动也必须回收。
-            await reap_server(process, job)
-
-    async def _use_http_process(self, conn: MCPServerConnection, process) -> None:
-        from mcp.client.session import ClientSession
-        from mcp.client.streamable_http import streamablehttp_client
-
-        found_url = None
-        try:
-            # 读取 stdout 寻找 URL（最大等待 15 秒）
-            async def _find_url():
-                nonlocal found_url
-                assert process.stdout is not None
-                url_pattern = re.compile(r'http[s]?://[^\s"\']+')
-                while True:
-                    line = await asyncio.wait_for(process.stdout.readline(), timeout=15)
-                    if not line:
-                        break
-                    decoded = line.decode("utf-8", errors="replace").strip()
-                    logger.debug(f"[MCP] '{conn.name}' stdout: {decoded}")
-                    # 尝试匹配 URL
-                    match = url_pattern.search(decoded)
-                    if match:
-                        found_url = match.group(0)
-                        return
-                    # 也检查是否为纯 URL 行
-                    if decoded.startswith("http://") or decoded.startswith("https://"):
-                        found_url = decoded
-                        return
-
-            await _find_url()
-        except asyncio.TimeoutError:
-            raise TimeoutError(
-                f"启动服务器 '{conn.name}' 后未能在 stdout 中找到 URL（15秒超时），"
-                f"请确认服务器使用了正确的 --transport 参数"
-            )
-
-        if not found_url:
-            raise RuntimeError(f"启动服务器 '{conn.name}' 后未能从输出中解析到 URL")
-
-        # 清理 URL 中的尾部分隔符
-        found_url = found_url.rstrip("/,.;")
-        # 如果 URL 是 0.0.0.0，替换为 localhost
-        found_url = found_url.replace("0.0.0.0", "127.0.0.1")
-        logger.info(f"[MCP] '{conn.name}' 获取到 URL: {found_url}")
-
-        # 阶段二：用获取到的 URL 建立 HTTP 连接
-        # 此服务随本地进程销毁，不额外等待它确认 HTTP DELETE。
-        async with streamablehttp_client(
-            url=found_url, terminate_on_close=False, **_http_client_kwargs(found_url)
-        ) as (read_stream, write_stream, _):
-            async with ClientSession(read_stream, write_stream) as session:
-                await session.initialize()
-                result = await session.list_tools()
-                conn.session = session
-                conn.tools = result.tools
-                conn._ready_event.set()
-                logger.info(f"[MCP] '{conn.name}' HTTP 连接成功，发现 {len(conn.tools)} 个工具")
-                await conn._disconnect_event.wait()
-
-    # ── 连接操作 ──────────────────────────────────────
-
+            # 先回收进程，再停止读管道。已写满的管道也可能阻止 asyncio 的 wait 完成。
+            try:
+                await reap_server(process, job)
+            finally:
+                output.cancel()
+                await asyncio.gather(output, return_exceptions=True)
 
     def connect_all_background(self, servers_config: List[dict], on_done=None) -> None:
         """后台连接所有 MCP 服务器（不阻塞 UI 线程）

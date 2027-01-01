@@ -220,7 +220,7 @@ class Speech(QObject):
         self.timer.timeout.connect(self.poll)
         self.recording = self.reader = self.recognize = self.results = None
         self.continuous = False
-        self.job = self.scope = self.topic = ""
+        self.job = self.scope = ""
         self.c.shutting_down.connect(self.stop)
         self.c.changed.connect(self.changed)
 
@@ -244,6 +244,13 @@ class Speech(QObject):
             return True
         if action == "finish" and self.recording:
             self.finish()
+            return True
+        if action == "interrupt" and self.continuous and self.state == "waiting" and self.job:
+            # 取消会同步触发 changed。先解除这次语音的监听，不停止并行的文字任务。
+            current, self.job = self.job, ""
+            self.c.api.invoke("team.job.cancel", {"jobId": current})
+            if self.continuous and self.state == "waiting":
+                self.listen()
             return True
         if action == "next" and self.continuous and self.state in {"paused", "speaking"}:
             self.listen()
@@ -271,7 +278,7 @@ class Speech(QObject):
             or scope != self.pane.activity_id
         ):
             return False
-        self.scope = self.topic = scope
+        self.scope = scope
         self.recognize = recognize
         self.continuous = continuous
         self.listen()
@@ -344,19 +351,12 @@ class Speech(QObject):
             self.report("", draft=text)
         else:
             try:
-                result = self.c.api.invoke(
-                    "team.private.send",
-                    dict(
-                        content=text,
-                        botId=self.c.primary["id"],
-                        activityId=self.topic,
-                    ),
-                )
+                # 主入口与键盘输入共用话题判断。只有明确打开的活动才固定投递目标。
+                result = self.c.submit(self.c.primary, text, [], [], "", False, self.scope, spoken=True)
             except (ValueError, KeyError) as exc:
                 self.stop(str(exc))
                 return
-            self.job = result["jobId"]
-            self.topic = result["activityId"]
+            self.job = result["id"]
             self.report("waiting")
             self.changed()
 

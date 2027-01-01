@@ -9,6 +9,7 @@ class BuiltInNoopStorageEngine:
     """
 
     id = "__builtin_noop__"
+    is_initialized = False
 
     def save(self, session: Dict) -> bool:
         return False  # 写入失败（不抛错）

@@ -134,7 +134,8 @@ def normalize(data):
     data.setdefault("avatars", [])
     data.setdefault("sidebarSections", {}).setdefault("departments", [])
     if not data["bots"]:
-        data["bots"].append(new_bot("Chief", True))
+        # 新安装也使用内置蓝翼。已有头像（包括按旧 ID 分配的默认造型）原样保留。
+        data["bots"].append(dict(new_bot("Chief", True), avatar={"shape": "pi-teacup"}))
     bots = {b["id"]: b for b in data["bots"]}
     for bot in bots.values():
         bot.setdefault("chat", [])

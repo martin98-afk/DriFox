@@ -211,6 +211,7 @@ window.connectDriFox = function ({app, shadow, icon, openRowMenu, sidebarSection
       if (getSelection()?.activityId && row.activityId !== getSelection().activityId) continue;
       if (!getSelection()?.activityId && (row.temporary || row.delegated)) continue;
       const wrap = byId("transcript").querySelector('[data-line-id="' + row.id.replace(/[^a-zA-Z0-9_-]/g, "") + '"]');
+      if (!wrap && byId("dri-later")) continue; // 正在翻阅早期消息，当前页没有此回复。
       const bubble = wrap?.querySelector(".bt-bubble");
       const body = bubble?.firstElementChild;
       if (!body) return render();

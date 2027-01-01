@@ -1,0 +1,277 @@
+"""只声明 SessionStorageEngine 基本接口时，历史仍可保存和恢复。"""
+
+import pytest
+
+from plugins.session_storage.contracts.storage import SessionStorageEngine
+from plugins.storage_backend import dependencies
+from plugins.storage_backend.registries.fallback import BuiltInNoopStorageEngine
+from plugins.storage_backend.utils.history_manager import HistoryManager
+
+
+class BasicStore:
+    """刻意返回内部记录，检查历史索引释放正文时不会清空插件中的原件。"""
+
+    id = "basic"
+
+    def __init__(self):
+        self.rows = {}
+
+    def save(self, session):
+        self.rows[session["session_id"]] = session
+        return True
+
+    def get(self, session_id):
+        return self.rows.get(session_id)
+
+    def get_all(self, limit=100, offset=0):
+        return list(self.rows.values())[offset : offset + limit]
+
+    def get_by_project(self, project, limit=100):
+        return [row for row in self.rows.values() if row["project"] == project][:limit]
+
+    def get_projects(self):
+        return list(dict.fromkeys(row["project"] for row in self.rows.values()))
+
+    def delete(self, session_id):
+        return self.rows.pop(session_id, None) is not None
+
+
+@pytest.fixture
+def open_history(monkeypatch, tmp_path):
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setenv("LLM_SESSION_SQLITE", "1")
+    monkeypatch.setattr(HistoryManager, "_prewarm_history", lambda self: None)
+    monkeypatch.setattr(HistoryManager, "_start_save_timer", lambda self: None)
+
+    def load(engine):
+        assert isinstance(engine, SessionStorageEngine)
+        monkeypatch.setattr(dependencies, "active", lambda: engine)
+        return HistoryManager()
+
+    return load
+
+
+def test_engine_with_only_public_methods(open_history):
+    store = BasicStore()
+    history = open_history(store)
+    assert history._session_store is store
+    assert history.save_session([{"role": "user", "content": "需要保留"}], session_id="s", project="原项目")
+    assert history.flush_for_exit()
+    original = store.get("s")
+    assert original and original["messages"][0]["content"] == "需要保留"
+
+    history = open_history(store)
+    assert [row["session_id"] for row in history.get_history_list()] == ["s"]
+    assert history.get_recent_lightweight(project="其他项目") == []
+    assert history.get_recent_lightweight(project="原项目")[0]["session_id"] == "s"
+    assert history.get_project_list() == ["原项目"]
+    history.release_messages_except(set())
+    assert original["messages"][0]["content"] == "需要保留"
+    assert history.get_session_messages("s")[0]["content"] == "需要保留"
+    history.remove_session("s", release_messages_only=True)
+    assert history.get_sessions_messages_bulk(["missing", "s"]) == {"s": original["messages"]}
+    assert history.get_session_message_window("s")["message_count"] == 1
+    assert history.search_session_content("需要保留")[0]["session_id"] == "s"
+    assert history.delete_history_by_id("s")
+    assert not store.rows and not open_history(store).get_history_list()
+
+
+@pytest.mark.parametrize("operation", ["rename", "pin", "move"])
+def test_public_metadata_edits_preserve_unloaded_messages(open_history, operation):
+    store = BasicStore()
+    stored = {
+        "session_id": "s",
+        "project": "原项目",
+        "title": "标题",
+        "messages": [{"role": "user", "content": "正文"}],
+    }
+    store.save(stored)
+    history = open_history(store)
+    assert history.get_history_list()
+    history.release_messages_except(set())
+    if operation == "rename":
+        assert history.rename_session("s", "改名")
+        assert store.rows["s"]["title"] == "改名" and store.rows["s"]["user_edited_title"]
+    elif operation == "pin":
+        assert history.set_session_pinned("s", True)
+        assert store.rows["s"]["pinned"]
+    else:
+        assert history.move_to_project_by_id("s", "新项目")
+        assert store.rows["s"]["project"] == "新项目"
+    assert store.rows["s"]["messages"] == [{"role": "user", "content": "正文"}]
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_legacy_initialization_method_is_called(open_history, ready):
+    class LegacyStore(BasicStore):
+        def is_initialized(self):
+            return ready
+
+    history = open_history(LegacyStore())
+    assert history._use_sqlite is ready
+    if ready:
+        assert history._ensure_history_loaded()
+
+
+def test_noop_store_stays_disabled(open_history):
+    history = open_history(BuiltInNoopStorageEngine())
+    assert not history._use_sqlite and history._session_store is None
+
+
+@pytest.mark.parametrize("bad", ["rejected", "summary", "different", "missing", "released"])
+@pytest.mark.parametrize("operation", ["rename", "pin", "move"])
+def test_failed_basic_edit_does_not_publish_or_rewrite_history(open_history, monkeypatch, bad, operation):
+    store = BasicStore()
+    original = {
+        "session_id": "s",
+        "project": "原项目",
+        "title": "原标题",
+        "message_count": 1,
+        "messages": [{"role": "user", "content": "正文"}],
+    }
+    store.save(original)
+    history = open_history(store)
+    assert history.get_history_list()
+    writes = []
+    malformed = {
+        "summary": dict(original, messages=[]),
+        "different": dict(original, session_id="other"),
+        "missing": None,
+        "released": dict(original, _messages_released=True),
+    }
+    monkeypatch.setattr(store, "save", lambda data: writes.append(data) or False)
+    monkeypatch.setattr(store, "get", lambda sid: malformed.get(bad, original))
+    if operation == "rename":
+        assert not history.rename_session("s", "改名")
+    elif operation == "pin":
+        assert not history.set_session_pinned("s", True)
+    else:
+        assert not history.move_to_project_by_id("s", "新项目")
+    assert len(writes) == int(bad == "rejected")
+    assert history.flush_for_exit()
+    for row in (store.rows["s"], history.peek_session_record("s")):
+        assert row["title"] == "原标题" and row["project"] == "原项目"
+        assert not row.get("pinned") and not row.get("user_edited_title")
+    assert original["messages"][0]["content"] == "正文"
+
+
+def test_invalid_lightweight_response_can_be_retried(open_history, monkeypatch):
+    store = BasicStore()
+    store.save({"session_id": "s", "title": "现有记录", "messages": [{"role": "user", "content": "正文"}]})
+    history = open_history(store)
+    with monkeypatch.context() as broken:
+        broken.setattr(store, "get_sessions_lightweight", lambda **kwargs: "invalid", raising=False)
+        assert not history._ensure_history_loaded()
+        assert not history._history_loaded
+    assert history._ensure_history_loaded()
+    assert history.get_history_list()[0]["title"] == "现有记录"
+
+
+@pytest.mark.parametrize("discard", ["close", "remove", "limit", "import"])
+@pytest.mark.parametrize("new_session", [True, False])
+def test_unclaimed_save_survives_cache_eviction(open_history, discard, new_session):
+    store = BasicStore()
+    history = open_history(store)
+    history._history_limit = 1
+    user = {"role": "user", "content": "问题"}
+    if not new_session:
+        assert history.save_session([user], session_id="s")
+        assert history.flush_for_exit()
+    rows = [user, {"role": "assistant", "content": "最终正文"}]
+    assert history.save_session(rows, session_id="s")
+    if discard == "limit":
+        assert history.save_session([user], session_id="other")
+    elif discard == "import":
+        history._import_record({"session_id": "other", "messages": [user], "title": "另一项"})
+    else:
+        assert history.remove_session("s", release_messages_only=discard == "close")
+
+    assert history.flush_for_exit()
+    reopened = open_history(store)
+    assert [row["content"] for row in reopened.get_session_messages("s") or []] == ["问题", "最终正文"]
+    if discard in {"limit", "import"}:
+        assert store.rows["other"]["messages"][0]["content"] == "问题"
+
+
+@pytest.mark.parametrize("operation", ["save_session", "update_session_by_id"])
+def test_cache_sweep_cannot_split_install_and_delayed_schedule(open_history, monkeypatch, operation):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = BasicStore()
+    history = open_history(store)
+    assert history.save_session([{"role": "user", "content": "旧记录"}], session_id="s")
+    assert history.flush_for_exit()
+    schedule = history._schedule_save
+
+    def interrupted(*args, **kwargs):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(history.release_messages_except, set()).result(timeout=3)
+        schedule(*args, **kwargs)
+
+    monkeypatch.setattr(history, "_schedule_save", interrupted)
+    rows = [{"role": "user", "content": "新记录"}]
+    if operation == "update_session_by_id":
+        assert history.update_session_by_id("s", rows)
+    else:
+        assert history.save_session(rows, session_id="s")
+    assert history.flush_for_exit()
+    assert store.rows["s"]["messages"][0]["content"] == "新记录"
+
+
+@pytest.mark.parametrize("existing", [True, False])
+@pytest.mark.parametrize("kind", ["pending", "retry", "while_reading"])
+def test_first_successful_list_load_keeps_local_writes(open_history, monkeypatch, existing, kind):
+    store = BasicStore()
+    history = open_history(store)
+    if existing:
+        assert store.save({"session_id": "s", "title": "旧", "messages": [{"role": "user", "content": "旧"}]})
+    assert store.save({"session_id": "before", "title": "其他", "messages": []})
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "get_all", lambda **kwargs: None)
+        assert history.save_session([{"role": "user", "content": "最新"}], session_id="s", title="最新")
+        assert not history._history_loaded
+    if kind == "retry":
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "save", lambda record: False)
+            assert not history.flush_for_exit()
+    elif kind == "while_reading":
+        read = store.get_all
+
+        def delayed(**kwargs):
+            result = read(**kwargs)
+            assert history.flush_for_exit()
+            return result
+
+        monkeypatch.setattr(store, "get_all", delayed)
+    result = history.get_history_list(sync_db=False)
+    assert sorted(row["session_id"] for row in result) == ["before", "s"]
+    assert next(row for row in result if row["session_id"] == "s")["title"] == "最新"
+    assert history.get_session_messages("s")[0]["content"] == "最新"
+    assert history.flush_for_exit()
+    assert store.rows["s"]["messages"][0]["content"] == "最新"
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_import_must_check_existing_rows_outside_basic_store_index(open_history, monkeypatch, failed):
+    store = BasicStore()
+    history = open_history(store)
+    history._history_limit = 1
+    assert store.save({"session_id": "first", "messages": []})
+    assert store.save({"session_id": "s", "title": "原记录", "messages": [{"role": "user", "content": "保留"}]})
+    assert history._ensure_history_loaded()
+    assert "s" not in history._history_by_id
+    source = {"session_id": "s", "title": "恢复", "messages": [{"role": "user", "content": "归档"}]}
+    if failed:
+
+        def unavailable(sid):
+            raise OSError("暂时无法读取")
+
+        monkeypatch.setattr(store, "get", unavailable)
+        with pytest.raises(OSError):
+            history._import_record(source)
+        assert set(store.rows) == {"first", "s"}
+    else:
+        history._import_record(source)
+        assert source["session_id"] != "s"
+        assert store.rows[source["session_id"]]["messages"][0]["content"] == "归档"
+    assert store.rows["s"]["messages"][0]["content"] == "保留"

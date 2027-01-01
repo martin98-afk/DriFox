@@ -172,7 +172,7 @@ def hook_notes(event: str, context: dict) -> str:
         try:
             with path.open("x", encoding="utf-8", newline="") as stream:
                 stream.write(INITIAL_TEMPLATE)
-            sections.append(f"[AGENTS.md]\n{INITIAL_TEMPLATE}")
+            sections.append(f"[AGENTS.md]\n{INITIAL_TEMPLATE.strip()}")
         except FileExistsError:
             pass
         except OSError as e:

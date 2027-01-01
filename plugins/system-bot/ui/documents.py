@@ -3,6 +3,7 @@
 import re
 import sys
 import zipfile
+import zlib
 from xml.etree import ElementTree as ET
 
 _OFFICE = {".docx", ".pptx", ".xlsx"}
@@ -26,28 +27,42 @@ def _numbered(archive, directory, prefix):
     return sorted((int(m[1]), file) for file in archive.namelist() if (m := pattern.fullmatch(file)))
 
 
-def _sheet_titles(archive, parse):
-    manifest = "xl/_rels/workbook.xml.rels"
-    if "xl/workbook.xml" not in archive.namelist() or manifest not in archive.namelist():
-        return {}
-    titles = {}
-    # 关系只用来给表格标注标题，不按关系里的路径打开文件。
-    ids = {e.get("Id"): e.get("Target", "").split("/")[-1] for e in parse(manifest)}
-    for sheet in parse("xl/workbook.xml").iterfind(".//{*}sheet"):
-        rel = next((v for k, v in sheet.attrib.items() if k.endswith("}id")), None)
-        if rel in ids and sheet.get("name"):
-            titles[ids[rel]] = sheet.get("name")
-    return titles
+def _ordered_parts(archive, parse, *, slides=False):
+    """演示文稿与工作簿可重排。只在已枚举的内部正文部件中按关系 ID 查找，不打开外链。"""
+    if slides:
+        base, document, item = "ppt", "presentation.xml", "sldId"
+        numbered = _numbered(archive, "ppt/slides/", "slide")
+    else:
+        base, document, item = "xl", "workbook.xml", "sheet"
+        numbered = _numbered(archive, "xl/worksheets/", "sheet")
+    manifest = f"{base}/{document}"
+    links = f"{base}/_rels/{document}.rels"
+    if manifest not in archive.namelist() or links not in archive.namelist():
+        return [(str(n), name) for n, name in numbered]
+    parts = {name for _, name in numbered}
+    index = {}
+    for relation in parse(links):
+        if not relation.get("Id") or relation.get("TargetMode", "Internal") != "Internal":
+            continue
+        target = relation.get("Target", "")
+        name = target[1:] if target.startswith("/") else f"{base}/{target}"
+        if name in parts:
+            index[relation.get("Id")] = name
+    ordered = []
+    for node in parse(manifest).iterfind(".//{*}" + item):
+        rel = next((v for k, v in node.attrib.items() if k.endswith("}id")), None)
+        if rel in index:
+            ordered.append((node.get("name") or str(len(ordered)+1), index[rel]))
+    return ordered
 
 
 def _spreadsheet(archive, parse):
     shared = []
     if "xl/sharedStrings.xml" in archive.namelist():
         shared = ["".join(n.text or "" for n in s.iterfind(".//{*}t")) for s in parse("xl/sharedStrings.xml")]
-    titles = _sheet_titles(archive, parse)
-    sheets = _numbered(archive, "xl/worksheets/", "sheet")
-    for i, part in sheets:
-        yield f"共 {len(sheets)} 张表，工作表 " + titles.get(part.split("/")[-1], str(i))
+    sheets = _ordered_parts(archive, parse)
+    for title, part in sheets:
+        yield f"共 {len(sheets)} 张表，工作表 {title}"
         for row in parse(part).iterfind(".//{*}sheetData/{*}row"):
             cells = []
             for cell in row.iterfind("{*}c"):
@@ -82,7 +97,7 @@ def _office(path):
             case ".docx":
                 yield from _paragraphs(parse("word/document.xml"))
             case ".pptx":
-                slides = _numbered(archive, "ppt/slides/", "slide")
+                slides = _ordered_parts(archive, parse, slides=True)
                 for i, (_, part) in enumerate(slides, 1):
                     yield f"第 {i} 页，共 {len(slides)} 页"
                     yield from _paragraphs(parse(part))
@@ -139,7 +154,7 @@ def text(path):
             if size > _MAX_TEXT:
                 raise ValueError("文档正文超过 10 万字，请只发需要处理的部分。")
             parts.append(part)
-    except (zipfile.BadZipFile, ET.ParseError, KeyError, RuntimeError) as exc:
+    except (zipfile.BadZipFile, zlib.error, ET.ParseError, LookupError, RuntimeError, EOFError) as exc:
         raise ValueError("文档无法读取，请检查格式或导出未加密的副本。") from exc
     if not parts or all(re.fullmatch(r"(?:第 \d+ 页，共 \d+ 页|共 \d+ 张表，工作表 .*)", p) for p in parts):
         raise ValueError("文档中没有可提取的文字，请提供包含正文的副本或图片。")

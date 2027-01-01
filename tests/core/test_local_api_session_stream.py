@@ -363,15 +363,20 @@ def test_delete_reports_backend_rejection_without_index_lookup(monkeypatch):
     assert deleted == ["target"]
 
 
-def test_http_stop_and_delete_do_not_claim_success_after_rejection(monkeypatch):
-    from fastapi.testclient import TestClient
+def _http_client(app):
+    import httpx
+
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver")
+
+
+async def test_http_stop_and_delete_do_not_claim_success_after_rejection(monkeypatch):
     from plugins.integrations.local_service.api_server import LLMAPIService
 
     handler = SimpleNamespace(stop_stream=lambda _: False, delete_session=lambda _: False)
     monkeypatch.setattr(LLMAPIService, "_session_handler", handler)
-    with TestClient(LLMAPIService(host="127.0.0.1").app) as client:
-        assert client.post("/chat/stop", json={"stream_id": "missing"}).status_code == 409
-        assert client.delete("/sessions/missing").status_code == 500
+    async with _http_client(LLMAPIService(host="127.0.0.1").app) as client:
+        assert (await client.post("/chat/stop", json={"stream_id": "missing"})).status_code == 409
+        assert (await client.delete("/sessions/missing")).status_code == 500
 
 
 def test_stop_after_terminal_does_not_cancel_other_turn(monkeypatch):
@@ -392,8 +397,7 @@ def test_stop_after_terminal_does_not_cancel_other_turn(monkeypatch):
         loop.close()
 
 
-def test_http_config_uses_current_window_and_returns_only_public_settings(monkeypatch):
-    from fastapi.testclient import TestClient
+async def test_http_config_uses_current_window_and_returns_only_public_settings(monkeypatch):
     from plugins.integrations.local_service.api_server import LLMAPIService
 
     config = {"provider": "example", "模型名称": "first", "API_KEY": "dummy-key", "headers": {"X-Private": "private"}}
@@ -407,23 +411,22 @@ def test_http_config_uses_current_window_and_returns_only_public_settings(monkey
 
     monkeypatch.setattr(handler, "_on_main", dispatch_read)
     monkeypatch.setattr(LLMAPIService, "_session_handler", None)
-    with TestClient(LLMAPIService(host="127.0.0.1").app) as client:
-        assert client.get("/config").status_code == 503
+    async with _http_client(LLMAPIService(host="127.0.0.1").app) as client:
+        assert (await client.get("/config")).status_code == 503
         monkeypatch.setattr(LLMAPIService, "_session_handler", handler)
-        response = client.get("/config")
+        response = await client.get("/config")
         assert response.status_code == 200
         assert response.json() == {"config": {"provider": "example", "模型名称": "first", "API_KEY": "***-key"}}
         assert config["API_KEY"] == "dummy-key"
         window = SimpleNamespace(_get_current_model_config=lambda: {"模型名称": "second", "API_KEY": "ab"})
-        assert client.get("/config").json() == {"config": {"模型名称": "second", "API_KEY": "***"}}
+        assert (await client.get("/config")).json() == {"config": {"模型名称": "second", "API_KEY": "***"}}
         window._is_destroyed = True
-        assert client.get("/config").status_code == 503
+        assert (await client.get("/config")).status_code == 503
         assert len(dispatched) == 3
 
 
-def test_http_stream_exception_is_a_json_event(monkeypatch):
+async def test_http_stream_exception_is_a_json_event(monkeypatch):
     import orjson
-    from fastapi.testclient import TestClient
     from plugins.integrations.local_service.api_server import LLMAPIService
 
     async def stream(**kwargs):
@@ -431,8 +434,8 @@ def test_http_stream_exception_is_a_json_event(monkeypatch):
         raise RuntimeError("中断")
 
     monkeypatch.setattr(LLMAPIService, "_session_handler", SimpleNamespace(chat_stream=stream))
-    with TestClient(LLMAPIService(host="127.0.0.1").app) as client:
-        response = client.post("/sessions/sid/chat/stream", json={"message": "hello"})
+    async with _http_client(LLMAPIService(host="127.0.0.1").app) as client:
+        response = await client.post("/sessions/sid/chat/stream", json={"message": "hello"})
     assert response.status_code == 200
     events = [orjson.loads(line.removeprefix("data: ")) for line in response.text.splitlines() if line]
     assert events == [{"event": "start"}, {"error": "中断"}]

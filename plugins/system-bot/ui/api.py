@@ -719,7 +719,7 @@ class Api(Services):
         prompt = job["task"]
         context = log[:origin]
         if job.get("activityId"):
-            context = activity.history(target, job, self.data["jobs"], before_user=root)
+            context = activity.history(target, job, self.data["jobs"], before_user=root, refs=original.get("references"))
         resume = None
         if action == "continue":
             resume = resume_plan(target, rows, members, job)
@@ -729,8 +729,29 @@ class Api(Services):
                 context = [*context, original, *rows]
             prompt = "继续以下原任务。先核对已有结果，避免重复执行已完成的操作。\n" + prompt
         recovery = dict(id=job["id"], root=root, job=job, task=job["task"], context=context, plan=resume)
-        if not self.c.start(target, prompt, original.get("attachments"), original.get("references"), recovery=recovery):
-            raise ValueError("当前会话忙或不可用。")
+        # 只有主助手在首个模型事件前失败，且用户明确选择了另一模型，才允许从错误行直接重试。
+        previous = None
+        if key := p.get("modelKey"):
+            if (
+                action != "retry" or target is not self.c.primary or not job.get("modelIssue")
+                or job.get("toolCalls") or job.get("status") != "error" or job.get("scheduleId")
+                or not any(j is job for j in activity.latest_jobs(self.data["jobs"], target["id"]))
+            ):
+                raise ValueError("活动已更新，请检查进度后再试。")
+            choice = next((entry for entry in self.models() if entry["key"] == key), None)
+            if not choice:
+                raise ValueError("聊天模型已不可用，请重新选择。")
+            previous = (target.get("modelKey", ""), target.get("thinkingLevel", "off"))
+            level = previous[1] if previous[1] in choice.get("thinkingLevels", []) else "off"
+            model.resolve(dict(target, modelKey=key, thinkingLevel=level))
+            target.update(modelKey=key, thinkingLevel=level)
+        try:
+            if not self.c.start(target, prompt, original.get("attachments"), original.get("references"), recovery=recovery):
+                raise ValueError("当前会话忙或不可用。")
+        except Exception:
+            if previous:
+                target.update(modelKey=previous[0], thinkingLevel=previous[1])
+            raise
         return dict(accepted=True)
 
     def sections(self, p):

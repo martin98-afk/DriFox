@@ -93,6 +93,16 @@ class ToolHooks:
                 llm_config = None
         return engine_usage.snapshot_usage_for_hooks(self._backend, session=session, llm_config=llm_config)
 
+    def _latest_input_text(self, session_id):
+        """工具钩子匹配最近的真实输入，跳过排在它后面的插件变更等提示。"""
+        if not self._backend.session_manager:
+            return ""
+        session = self._backend.get_current_session(session_id or None)
+        for msg in reversed(getattr(session, "messages", ()) or ()):
+            if engine_messages.counts_as_session_input(msg):
+                return engine_messages.content_to_text(msg.get("content", ""))
+        return ""
+
     def _trigger_pre_tool_use(
         self, tool_name, args, local_session_id, trigger_hooks, hook_context, hook_messages, expected
     ):
@@ -144,14 +154,7 @@ class ToolHooks:
                 context["format"] = args["format"]
             # 完整的 args（DriFoxx 自有格式，向后兼容）
             context["args"] = args
-            current_message_text = ""
-            if self._backend.session_manager:
-                session = self._backend.get_current_session(local_session_id or None)
-                if session and hasattr(session, "messages"):
-                    for msg in reversed(session.messages):
-                        if msg.get("role") == "user":
-                            current_message_text = engine_messages.content_to_text(msg.get("content", ""))
-                            break
+            current_message_text = self._latest_input_text(local_session_id)
 
             # 同步执行 PreToolUse hooks
             results = self._backend.hook_manager.trigger_event(
@@ -319,14 +322,7 @@ class ToolHooks:
         # 合法变更路径（Post hook 自身的 session 注入发生在本函数返回之后），
         # 重复的 reversed 全扫 + content_to_text 全量抽取是纯浪费；未传时才重扫。
         if current_message_text is None:
-            current_message_text = ""
-            if self._backend.session_manager:
-                session = self._backend.get_current_session(local_session_id)
-                if session and hasattr(session, "messages"):
-                    for msg in reversed(session.messages):
-                        if msg.get("role") == "user":
-                            current_message_text = engine_messages.content_to_text(msg.get("content", ""))
-                            break
+            current_message_text = self._latest_input_text(local_session_id)
 
         # ====== 注入上下文使用量信息（供 auto-compact hook 检测）======
         # worker 的本次请求已完成压缩，优先使用其服务端计量或投影估算，避免 UI 尚未更新时误交接。

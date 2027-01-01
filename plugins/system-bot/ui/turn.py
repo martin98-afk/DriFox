@@ -23,6 +23,16 @@ pipeline = use("service.context_service:pipeline")
 
 MAX_TOOL_ROUNDS = 10
 CHAT_ONLY_NOTICE = "用户已转为仅对话，本轮不再调用工具"
+MODEL_FAILURES = {
+    400: "当前模型未接受这条请求，请检查模型是否支持所用的附件或工具。",
+    401: "当前模型未通过登录验证，请在供应商页面重新登录或检查密钥。",
+    402: "当前模型拒绝了请求，请检查可用额度。",
+    403: "当前账号无权使用这项模型服务。",
+    404: "找不到当前模型或服务地址。",
+    413: "当前请求过长，请缩短内容或拆分附件。",
+    422: "当前模型不支持这次请求的格式。",
+    429: "当前模型请求受限，请稍后重试或换用其他模型。",
+}
 
 
 def file_path(home, file):
@@ -221,8 +231,10 @@ class Turn:
                         except OSError, ValueError, KeyError, TypeError:
                             continue  # 已清理或迁移缺失的旧附件不应阻止本轮对话。
                         self.blocks.setdefault(previous["id"], []).extend(parts)
-            if self.blocks and self.job.get("activityId") and activity.material_question(current["text"]):
-                # 附件正文已随请求发送，避免模型再查找同名本机文件。
+            if self.job.get("activityId") and (
+                (self.blocks and activity.material_question(current["text"])) or activity.arithmetic_question(current["text"])
+            ):
+                # 只在确实需要外部信息时才提供工具，避免查找同名文件或拿本机日志猜数字。
                 self.token.tools_off.set()
             self.dispatch()
             self.send("finish", "completed", "")
@@ -237,6 +249,10 @@ class Turn:
         if isinstance(exc, ValueError) and not isinstance(exc, json.JSONDecodeError):
             return str(exc)
         code = getattr(exc, "status_code", "")
+        if code in MODEL_FAILURES:
+            return f"{MODEL_FAILURES[code]}（HTTP {code}）"
+        if isinstance(code, int) and 500 <= code < 600:
+            return f"模型服务暂时不可用，请稍后重试。（HTTP {code}）"
         return f"请求失败（{type(exc).__name__} {code}），请检查模型、网络及工具配置。"
 
     def ask(self, bot, name, detail, scope=None, label=None, terminal=None, optional=False):
@@ -333,6 +349,11 @@ class Turn:
                 "\n你是本次分工中实际执行任务的助手。最后一条消息是交给你的具体分工。"
                 "只完成自己的部分，直接交付方法、依据和结果。主助手会另行汇总，不要再次分派或模拟其他助手。"
             )
+        if self.job.get("spoken") and bot["id"] == self.target["id"]:
+            system += (
+                "\n用户正在语音通话，回复将由设备朗读。先给结论，日常问题用一两句自然口语作答。"
+                "需要长篇内容时先说简短摘要，再提供正文。用户指定格式或篇幅时按其要求。"
+            )
         if kind == "plan":
             system += "\n" + (activity.AUTO_PLAN if automatic else PLAN) + task
         elif kind == "summary":
@@ -412,6 +433,16 @@ class Turn:
                     start = prefix.lstrip()
                     if not start:
                         return
+                    # 一些模型把分工包在 Markdown 代码块中。仅延迟识别开头，
+                    # 后续普通代码、正文仍然流式显示，最终对象由 metadata 校验。
+                    if start.startswith("`"):
+                        fence = re.match(r"^`{3}(?:json)?[ \t]*\r?\n",start,re.I)
+                        if not fence and ("```json".startswith(start.lower()) or re.fullmatch(r"`{3}(?:json)?[ \t]*\r?", start, re.I)):
+                            return
+                        if fence:
+                            start = start[fence.end():].lstrip()
+                            if not start:
+                                return
                     natural = not start.startswith("{")
                     delta, prefix = prefix, ""
                 if plan is None or natural:
@@ -436,6 +467,14 @@ class Turn:
                     ):
                         self.send("settled", rid, 0)
                         raise _MemberUnavailable from exc
+                    code = getattr(exc, "status_code", None)
+                    if (
+                        not started_output and not takeover and request_no == 1
+                        and not self.room and not self.aside and bot["id"] == self.target["id"]
+                        and kind in ("reply", "plan") and self.job.get("activityId") and not self.job.get("scheduleId")
+                        and isinstance(code, int) and (code in MODEL_FAILURES or 500 <= code < 600)
+                    ):
+                        self.send("modelIssue", code)
                     raise
 
             response = exchange.complete(

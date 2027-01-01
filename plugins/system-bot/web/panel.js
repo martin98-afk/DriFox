@@ -1131,10 +1131,11 @@
       drawer.set(false);
       chatSearch.find();
     }
-    const transcriptNavigation = createTranscriptNavigation({ scroller: $("chat"), transcript: $("transcript"), composer: app.querySelector(".composer-wrap") });
+    const pages = window.driTranscriptWindow($("chat"), $("transcript"), render);
+    const transcriptNavigation = createTranscriptNavigation({ pages, scroller: $("chat"), transcript: $("transcript"), composer: app.querySelector(".composer-wrap") });
     const interactive = () => !closed && !target.inert && !target.closest("[hidden],[inert]") && target.getBoundingClientRect().width > 0 && getComputedStyle(target).display !== "none";
     const activeRead = createActiveRead({ getSelection: () => selected2, getItem: current, getStamp: (item) => JSON.stringify([item?.chat?.at(-1), item?.log?.at(-1), state.jobs.filter((j) => selected2?.kind === "room" ? j.roomId === selected2.id : j.botId === selected2?.id && !j.roomId).map((j) => [j.id, j.status, j.endedAt, j.result?.length])]), enabled: () => !window.driSide && window.driVisible && !booting && interactive() && document.visibilityState === "visible" && document.hasFocus(), acknowledge: ({ kind, id }) => invoke("team.pin", { kind, id, unread: false, compact: true }), onChange: () => render() });
-    const chatSearch = createChatSearch({ app, call: invoke, getState: () => state, openChat: select2, openArchived: (hit) => features.archivedHistory(hit), avatar, cluster, transcript: $("transcript"), header: app.querySelector(".conversation-header"), reveal: (node) => transcriptNavigation.reveal(node), notice });
+    const chatSearch = createChatSearch({ app, pages, call: invoke, getState: () => state, openChat: select2, openArchived: (hit) => features.archivedHistory(hit), avatar, cluster, transcript: $("transcript"), header: app.querySelector(".conversation-header"), reveal: (node) => transcriptNavigation.reveal(node), notice });
     const textQuote = createTextQuote({ app, transcript: $("transcript"), input: $("content"), invoke, enabled: () => interactive() && !features.isSettingsOpen(), onError: (error) => notice(error.message || String(error)) });
     const memberDock = createMemberDock({ composer: app.querySelector(".composer-wrap"), avatar, openGroup: (id) => {
       if (selected2?.kind !== "room" || selected2.id !== id) select2("room", id);
@@ -1238,7 +1239,7 @@
       render();
       $("content").style.height = Math.min(150, $("content").scrollHeight) + "px";
       if (lineId) {
-        const node = [...$("transcript").querySelectorAll("[data-line-id]")].find((n) => n.dataset.lineId === lineId);
+        const node = pages.locate(lineId);
         if (node) transcriptNavigation.reveal(node);
       }
       activeRead.selected();
@@ -1513,16 +1514,19 @@
       relayStrip.hidden = !(selected2?.kind === "room" && item?.pausedRelays?.length);
       relayCopy.textContent = relayStrip.hidden ? "" : "自动交接已暂停 · " + item.pausedRelays.length + " 项待继续";
       outbox.reconcile(state);
-      const lines = [...chatLines(selected2?.kind, item), ...outbox.lines(selected2)].filter(activity.visible).sort((a, b) => Date.parse(a.at) - Date.parse(b.at)).map((line) => ({ ...line, text: readable(line.text), reaction: reactions.value(selected2, line) }));
+      const history = [...chatLines(selected2?.kind, item), ...outbox.lines(selected2)].filter(activity.visible);
+      history.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+      const lines = pages.project(selectionKey(selected2), history, activity.enabled())
+        .map(line => ({ ...line, text: readable(line.text), reaction: reactions.value(selected2, line) }));
       const questions = chatQuestions(), views = chatViews(), asides = chatAsides();
       const emptyChat = !lines.length && !questions.length && !views.length && !asides.length;
       window.driStart(emptyChat, item);
-      const nextChat = JSON.stringify([selected2, lines, item?.planning, questions, views, asides, state.bots.map((b) => [b.id, b.name, b.avatar, b.color])]);
-      const nextShape = JSON.stringify([selected2, lines.map(({ reaction, ...l }) => l.progress ? { ...l, text: null, thinking: Boolean(l.thinking) } : l), item?.planning, questions, views, asides, state.bots.map((b) => [b.id, b.name, b.avatar, b.color])]);
+      const nextChat = JSON.stringify([selected2, history.length, lines, item?.planning, questions, views, asides, state.bots.map((b) => [b.id, b.name, b.avatar, b.color])]);
+      const nextShape = JSON.stringify([selected2, history.length, lines.map(({ reaction, ...l }) => l.progress ? { ...l, text: null, thinking: Boolean(l.thinking) } : l), item?.planning, questions, views, asides, state.bots.map((b) => [b.id, b.name, b.avatar, b.color])]);
       const restoreSelection = nextChat !== chatKey && transcriptSelection === selectionKey(selected2) ? preserveTextSelection($("transcript")) : () => {
       };
       if (nextChat !== chatKey && nextShape === streamShape) {
-        transcriptNavigation.beforeRender(selectionKey(selected2), lines);
+        transcriptNavigation.beforeRender(selectionKey(selected2), history);
         const rows = new Map([...$("transcript").querySelectorAll("[data-line-id]")].map((n) => [n.dataset.lineId, n]));
         for (const line of lines) {
           const wrap = rows.get(line.id), bubble = wrap?.querySelector(".bt-bubble,.bt-ububble");
@@ -1558,7 +1562,7 @@
         const scroller = $("chat");
         chatKey = nextChat;
         const selection = selectionKey(selected2);
-        transcriptNavigation.beforeRender(selection, lines);
+        transcriptNavigation.beforeRender(selection, history);
         if (transcriptSelection === selection) {
           for (const node of $("transcript").querySelectorAll("details[data-key]")) {
             if (node.open) expandedDetails.add(node.dataset.key);
@@ -1584,6 +1588,7 @@
           }
           rows.append(empty);
         }
+        pages.before(rows);
         if (lines.length) rows.time(el("div", new Date(lines[0].at).toLocaleString("zh-CN", {year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false}), "bt-time-sep"));
         for (const line of [...lines, ...questions.map((question) => ({ question, at: question.at })), ...views.map((view) => ({ view, at: view.at })), ...asides.map((aside) => ({ aside, at: aside.at }))].sort((a, b) => Date.parse(a.at) - Date.parse(b.at))) {
           if (line.activityOnly || rows.reuse(line)) continue;
@@ -1644,6 +1649,33 @@
             const note = el("div", line.text, "dri-system");
             note.dataset.lineId = line.id;
             note.setAttribute("role","status");
+            if (line.canRecover && line.modelIssue && activity?.enabled()) {
+              const pick = el("button", "换模型重试", "dri-action");
+              pick.type = "button";
+              pick.dataset.modelRetry = line.recoveryId;
+              pick.title = "选择后将切换主助手的模型，并重新发送这条消息及附件";
+              pick.setAttribute("aria-haspopup", "menu");
+              pick.onclick = async () => {
+                try {
+                  const models = await call("team.models");
+                  if (!pick.isConnected) return;
+                  if (!models.length) return await call("drifox.openProviders");
+                  pickers.chooseModel(pick, models, async modelKey => {
+                    if (!pick.isConnected || pick.disabled) return;
+                    pick.disabled = true;
+                    try {
+                      await call("team.recovery", {action:"retry", jobId:line.recoveryId, confirm:true, modelKey});
+                      await refresh();
+                      transcriptNavigation.latest();
+                    } catch { pick.disabled = false; }
+                  });
+                } catch { /* call 会显示失败原因 */ }
+              };
+              const login = el("button", "供应商设置", "dri-action");
+              login.type = "button";
+              login.onclick = () => call("drifox.openProviders").catch(() => {});
+              note.append(pick, login);
+            }
             if (line.canRecover) {
               const recover = el("button", "核对与恢复", "dri-action");
               recover.type = "button";
@@ -1695,6 +1727,7 @@
           activity.decorate(line, wrap);
           rows.add(line, wrap);
         }
+        pages.after(rows);
         rows.finish();
         if (focusState) {
           const card2 = [...$("transcript").querySelectorAll("[data-question-id],[data-view-id]")].find((n) => focusState.viewId ? n.dataset.viewId === focusState.viewId : n.dataset.questionId === focusState.id), field5 = focusState.viewId ? [...card2?.querySelectorAll("input") || []].find((n) => n.name === focusState.name && n.dataset.viewAction === focusState.action && (focusState.start !== null || n.value === focusState.value)) : card2?.querySelector("textarea");

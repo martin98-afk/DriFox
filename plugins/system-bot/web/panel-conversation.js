@@ -29,7 +29,7 @@ const DriBotConversation = (() => {
   }
 
   // chat-search.mjs
-  function createChatSearch({ app, call, getState, openChat, openArchived, avatar: avatar2, cluster, transcript, header, reveal, notice }) {
+  function createChatSearch({ app, pages, call, getState, openChat, openArchived, avatar: avatar2, cluster, transcript, header, reveal, notice }) {
     const dialog = el("dialog", "", "bt-palette pi-search-dialog"), head = el("div", "", "bt-palette-head"), glyph = el("span", "", "bt-palette-glyph"), input3 = el("input"), clear = el("button", "", "bt-palette-clear"), list = el("div", "", "bt-palette-list"), status = el("div", "", "pi-search-status");
     dialog.setAttribute("aria-label", "搜索 Bot、群聊和消息");
     input3.placeholder = "搜索 Bot、群聊、消息或附件名";
@@ -187,40 +187,62 @@ const DriBotConversation = (() => {
       prev.disabled = next.disabled = !hits.length;
       if (!hits.length) return;
       const hit = hits[at];
-      if (globalThis.CSS?.highlights && globalThis.Highlight) {
-        CSS.highlights.set(allKey, new Highlight(...hits.map((h) => h.range)));
+      if (!hit.line?.isConnected && scroll) {
+        const node = pages.locate(hit.id);
+        if (!node) return;
+        const found = rendered(node, lastQuery);
+        Object.assign(hit, found[hit.index] || found[0] || {line:node});
+      }
+      if (!hit.line?.isConnected) return;
+      if (globalThis.CSS?.highlights && globalThis.Highlight && hit.range) {
+        CSS.highlights.set(allKey, new Highlight(...hits.filter(h => h.line?.isConnected && h.range).map(h => h.range)));
         CSS.highlights.set(activeKey, new Highlight(hit.range));
       }
       hit.line.setAttribute("data-find-current", "");
-      if (scroll) reveal(hit.range.startContainer.parentElement);
+      if (scroll) reveal(hit.range?.startContainer?.parentElement || hit.line);
+    }
+    function rendered(line, q) {
+      const bubble = line.querySelector(".bt-ububble,.bt-bubble");
+      if (!bubble) return [];
+      const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT, { acceptNode: (n) => n.parentElement.closest("button,script,style,[hidden]") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT }), nodes = [];
+      let node, text = "";
+      while (node = walker.nextNode()) {
+        nodes.push({ node, start: text.length });
+        text += node.textContent;
+      }
+      const result = [], lower = text.toLocaleLowerCase();
+      for (let offset = lower.indexOf(q); offset >= 0 && result.length < 1000; offset = lower.indexOf(q, offset + q.length)) {
+        const end = offset + q.length, startNode = nodes.findLast(n => n.start <= offset), endNode = nodes.findLast(n => n.start < end);
+        if (!startNode || !endNode) continue;
+        const range = document.createRange();
+        range.setStart(startNode.node, offset - startNode.start);
+        range.setEnd(endNode.node, end - endNode.start);
+        result.push({ range, line, index:result.length, id:line.dataset.lineId });
+      }
+      return result;
     }
     function scan(scroll = false) {
-      const q = find.value.trim().toLocaleLowerCase(), prior = hits[at], identity = prior && [prior.line.dataset.lineId, prior.offset];
+      const q = find.value.trim().toLocaleLowerCase(), prior = hits[at];
       hits = [];
-      if (q) for (const line of transcript.querySelectorAll("[data-line-id]")) {
-        const bubble = line.querySelector(".bt-ububble,.bt-bubble");
-        if (!bubble) continue;
-        const walker = document.createTreeWalker(bubble, NodeFilter.SHOW_TEXT, { acceptNode: (n) => n.parentElement.closest("button,script,style,[hidden]") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT }), nodes = [];
-        let node, text = "";
-        while (node = walker.nextNode()) {
-          nodes.push({ node, start: text.length });
-          text += node.textContent;
-        }
-        let offset = 0;
-        const lower = text.toLocaleLowerCase();
-        while (hits.length < 1e3 && (offset = lower.indexOf(q, offset)) !== -1) {
-          const end = offset + q.length, startNode = nodes.findLast((n) => n.start <= offset), endNode = nodes.findLast((n) => n.start < end);
-          if (startNode && endNode) {
-            const range = document.createRange();
-            range.setStart(startNode.node, offset - startNode.start);
-            range.setEnd(endNode.node, end - endNode.start);
-            hits.push({ range, line, offset });
+      if (q) {
+        const current = new Map([...transcript.querySelectorAll("[data-line-id]")].map(node => [node.dataset.lineId, node]));
+        const records = pages.all.length ? pages.all : [...current.keys()].map(id => ({id}));
+        for (const {id,text} of records) {
+          const line = current.get(id);
+          if (line) {
+            hits.push(...rendered(line, q).slice(0, 1000 - hits.length));
+          } else {
+            // 未挂载的正文直接检索，选中时才绘制该页并解析精确的高亮范围。
+            const raw = String(text || "").toLowerCase();
+            let index = 0;
+            for (let pos = raw.indexOf(q); pos >= 0 && hits.length < 1000; pos = raw.indexOf(q, pos + q.length)) {
+              hits.push({id,index:index++});
+            }
           }
-          offset = end;
+          if (hits.length >= 1000) break;
         }
-        if (hits.length >= 1e3) break;
       }
-      const kept = q === lastQuery && identity ? hits.findIndex((h) => h.line.dataset.lineId === identity[0] && h.offset === identity[1]) : -1;
+      const kept = q === lastQuery && prior ? hits.findIndex(h => h.id === prior.id && h.index === prior.index) : -1;
       at = kept >= 0 ? kept : 0;
       lastQuery = q;
       if (!q) {
@@ -1414,7 +1436,7 @@ const DriBotConversation = (() => {
   }
 
   // transcript-navigation.mjs
-  function createTranscriptNavigation({ scroller, transcript, composer }) {
+  function createTranscriptNavigation({ pages, scroller, transcript, composer }) {
     const chip = el("div", "", "bt-news pi-bot-to-bottom"), jump = el("button", "", "bt-news-jump"), label5 = el("span"), dismiss = el("button", "", "bt-news-x");
     chip.hidden = true;
     chip.dataset.direction = "down";
@@ -1477,7 +1499,7 @@ const DriBotConversation = (() => {
         linger = 0;
       }
     }
-    const atBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 24;
+    const atBottom = () => !pages.hasLater && scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 24;
     function paint() {
       if (pinned && chip.hidden) return;
       chip.hidden = pinned || scroller.scrollHeight <= scroller.clientHeight + 24;
@@ -1505,6 +1527,7 @@ const DriBotConversation = (() => {
       });
     }
     function latest() {
+      pages.latest();
       manual = false;
       pinned = true;
       unread.clear();
@@ -1522,6 +1545,12 @@ const DriBotConversation = (() => {
       const top = scroller.scrollTop;
       if (top < lastTop - 1 && (manual || !atBottom())) pinned = false;
       if (atBottom() && top >= lastTop) pinned = true;
+      if (!pinned && top !== lastTop && pages.edge(top < lastTop)) {
+        lastTop = scroller.scrollTop;
+        manual = false;
+        paint();
+        return;
+      }
       lastTop = top;
       manual = false;
       if (pinned) unread.clear();

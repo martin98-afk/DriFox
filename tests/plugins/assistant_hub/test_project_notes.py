@@ -149,6 +149,13 @@ def test_notes_standalone_initialization_and_empty_user_file(tmp_path):
     assert notes.read_bytes() == b"  "
 
 
+def test_notes_generated_template_keeps_prompt_prefix_on_reload(tmp_path):
+    """首次生成笔记后切走再切回，系统提示词里的项目指令应逐字相同。"""
+    first = _notes(tmp_path)
+    assert (tmp_path / "AGENTS.md").read_bytes() == m.INITIAL_TEMPLATE.encode("utf-8")
+    assert _notes(tmp_path) == first
+
+
 def test_notes_byte_budget_preserves_utf8(tmp_path):
     (tmp_path / "AGENTS.md").write_bytes(("甲" * 12000 + "尾部").encode())
     result = _notes(tmp_path)
