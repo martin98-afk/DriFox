@@ -35,6 +35,7 @@ def test_bot_setup_preserves_draft_until_explicit_send(ui_app, qtbot, monkeypatc
     monkeypatch.setattr(bot.model, "stream", stream)
     tm.activate_registered_titlebar_tab("system-bot")
     chat = reg.get_floating_card_widget("system-bot")
+    assert chat is not None
     qtbot.waitUntil(lambda: chat.isVisible() and chat.width() > 0)
     wait_web(qtbot, chat)
     controller = chat.c
@@ -53,7 +54,7 @@ def test_bot_setup_preserves_draft_until_explicit_send(ui_app, qtbot, monkeypatc
         assert x > 0 and y > 0
         pos = QPoint(round(x), round(y))
         child = chat.view.childAt(pos) or chat.view
-        qtbot.mouseClick(child, Qt.LeftButton, pos=child.mapFrom(chat.view, pos))
+        qtbot.mouseClick(child, Qt.MouseButton.LeftButton, pos=child.mapFrom(chat.view, pos))
 
     try:
         hint = "root.querySelector('.dri-model-setup')"
@@ -65,7 +66,7 @@ def test_bot_setup_preserves_draft_until_explicit_send(ui_app, qtbot, monkeypatc
         event.setCommitString("hello")
         ui_app["app"].sendEvent(tm.focusWidget(), event)
         qtbot.waitUntil(lambda: read(draft) == "hello")
-        qtbot.keyClick(tm.focusWidget(), Qt.Key_Return)
+        qtbot.keyClick(tm.focusWidget(), Qt.Key.Key_Return)
         qtbot.waitUntil(lambda: read(f"return {hint}.offsetWidth > 0"))
         assert read(draft) == "hello"
         assert controller.current["chat"] == history and len(controller.data["jobs"]) == initial
@@ -82,12 +83,14 @@ def test_bot_setup_preserves_draft_until_explicit_send(ui_app, qtbot, monkeypatc
             qtbot.waitUntil(lambda: page.isVisible() and page._committed_height > 0 and not page._waiting_for_content)
             assert card._provider_view_request == "wall"
             ui_capture(tm, f"bot-provider-{attempt}")
-            qtbot.mouseClick(card._nav_back_btn, Qt.LeftButton)
+            qtbot.mouseClick(card._nav_back_btn, Qt.MouseButton.LeftButton)
             qtbot.waitUntil(
                 lambda: (
                     not tm._settings_fullwindow_active
                     and tm._tab_panel.active_titlebar_list_id == "system-bot"
                     and tm._content_stack.currentIndex() == 1
+                    # 返回动画开始时页面已可见，尚未处于按钮对应的最终坐标。
+                    and not tm._content_stack.slide_in_progress()
                     and chat.visibleRegion().boundingRect().width() > 0
                 )
             )
