@@ -232,7 +232,7 @@ class Turn:
                             continue  # 已清理或迁移缺失的旧附件不应阻止本轮对话。
                         self.blocks.setdefault(previous["id"], []).extend(parts)
             if self.job.get("activityId") and (
-                (self.blocks and activity.material_question(current["text"])) or activity.arithmetic_question(current["text"])
+                (self.blocks and activity.material_question(current["text"])) or activity.conversation_only(current["text"])
             ):
                 # 只在确实需要外部信息时才提供工具，避免查找同名文件或拿本机日志猜数字。
                 self.token.tools_off.set()
@@ -616,7 +616,10 @@ class Turn:
             plan_id = plan["id"]
             self.send("begin", plan)
             history.append(plan)
-        elif workers and lead.get("agentMode", "planner") == "planner":
+        elif (
+            workers and lead.get("agentMode", "planner") == "planner"
+            and not (self.job.get("autoTeam") and self.token.tools_off.is_set() and not activity.WANTS_TEAM.search(prompt))
+        ):
             roster = [dict(id=b["id"], name=b["name"], role=b.get("roleLabel", "")) for b in workers]
             raw, plan_id = self.complete(lead, history, json.dumps(roster, ensure_ascii=False), "plan")
             metadata = activity.metadata(raw) if self.job.get("activityId") else None

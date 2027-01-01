@@ -349,10 +349,6 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
     const byRun = new Map(), byUser = new Map();
     for (const job of getState().jobs) {
       if (job.targetId !== item.id || !job.id || !job.userId) continue;
-      const failed = byRun.get(job.recoveryOf)?.job;
-      // 模型尚未开始回复就被拒时，把原始错误留在活动详情，主对话只展示同一问题的重试。
-      if (failed?.modelIssue && failed.dismissed && !failed.toolCalls && failed.activityId === job.activityId)
-        replaced.add(failed.id);
       const id = job.activityId || job.id;
       const entry = groups.get(id) || {id, title:job.activityTitle || clean(job.task) || "对话", runs:[]};
       const run = {id, job, rows:[]};
@@ -374,6 +370,19 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
         leading.add(row.id);
       }
       run.rows.push(row);
+    }
+    // 没有产出就停止或被拒的请求，重试后只在活动详情保留原始记录。
+    // 有任何正文、工具操作或分工时都保留，避免隐去已完成的部分。
+    for (const {job, rows} of byRun.values()) {
+      if (!job.recoveryOf) continue;
+      const previous = byRun.get(job.recoveryOf);
+      const old = previous?.job;
+      if (!old?.dismissed || old.toolCalls || old.activityId !== job.activityId) continue;
+      const original = previous.rows.find(row => row.who === "User");
+      if (!original || original.text !== rows.find(row => row.who === "User")?.text) continue;
+      if (previous.rows.some(row => row.who !== "User" && row.who !== "System" &&
+          (row.text || row.toolEvents?.length || row.assignments?.length || row.updates?.length))) continue;
+      replaced.add(old.id);
     }
     for (const plan of getState().upcoming || []) {
       const entry = groups.get(plan.activityId);

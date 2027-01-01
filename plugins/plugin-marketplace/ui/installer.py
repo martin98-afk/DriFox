@@ -1291,6 +1291,26 @@ class PluginInstaller:
         logger.info(f"[Installer] 归档通道下载成功（无需 git）: {name} ← {coords[0]}/{coords[1]}@{ref}")
         return src
 
+    @staticmethod
+    def _preserve_mcp_modes(target: Path, staged: Path) -> None:
+        """只在已验收的新版临时目录中合入连接方式，重载前生效，回滚时旧版保持原样。"""
+        previous, candidate = target / ".mcp.json", staged / ".mcp.json"
+        if target.is_symlink() or staged.is_symlink():
+            return
+        if any(f.is_symlink() or not f.is_file() for f in (previous, candidate)):
+            return
+        try:
+            installed = json.loads(previous.read_bytes())
+            incoming = json.loads(candidate.read_bytes())
+            changed = extensions_plugin_management.merge_mcp_modes(installed, incoming)
+        except (ValueError, RecursionError):
+            logger.warning(f"[Installer] {target.name} 的 MCP 配置格式异常，保留新版配置")
+            return
+        if changed:
+            with tempfile.NamedTemporaryFile(dir=staged, delete=False) as tmp:
+                tmp.write(json.dumps(incoming, indent=2, ensure_ascii=False).encode("utf-8"))
+            os.replace(tmp.name, candidate)
+
     def _download_and_move(
         self,
         name: str,
@@ -1385,6 +1405,7 @@ class PluginInstaller:
 
             target.parent.mkdir(parents=True, exist_ok=True)
             if target.exists():
+                self._preserve_mcp_modes(target, sub_src)
                 # 更新场景：旧版已在 → 先备份到 cache，新版落位成功后再删
                 # 旧版；替换失败回滚旧版（下载已完成，失败只可能来自本地
                 # IO/句柄，回滚保证插件不落入「旧版已删、新版未装」状态）。

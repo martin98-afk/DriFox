@@ -14,6 +14,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -300,6 +302,112 @@ def _local_market(tmp_path, monkeypatch, packages):
     monkeypatch.setattr(ctl, "_submit_task", lambda **kw: queue.append(kw["fn"]))
     monkeypatch.setattr(ctl, "_mark_cancellable", lambda name: None)
     return ctl, instance, queue, unloads
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_market_update_keeps_mcp_modes_before_reload(tmp_path, monkeypatch, disabled):
+    """版本更新只迁移同一插件同名服务的显式连接方式，保留新版服务定义。"""
+    import json
+    from tools.eol_guard import write_text_keep_eol as write
+
+    packages = {"demo": _meta()}
+    _, instance, _, _ = _local_market(tmp_path, monkeypatch, packages)
+    target = (instance._disabled_dir if disabled else instance._plugins_dir) / "demo"
+    (target / ".drifox-plugin").mkdir(parents=True)
+    write(target / ".drifox-plugin/plugin.json", json.dumps(packages["demo"]))
+    before = {
+        "blender": {"command": "uvx", "args": ["old"], "env": {"OLD": "1"}, "enabled": False, "onDemand": True},
+        "blender-live": {"command": "python3", "enabled": False, "onDemand": False},
+        "removed": {"command": "old", "enabled": True, "onDemand": False},
+    }
+    write(target / ".mcp.json", json.dumps({"mcpServers": before}))
+    packages["demo"] = _meta(version="2.0.0")
+    incoming = {
+        "blender": {"command": "uvx", "args": ["--offline", "new"], "enabled": False},
+        "blender-live": {"command": "python3", "enabled": False, "onDemand": True},
+        "new": {"command": "new", "enabled": False},
+    }
+    fetch = instance._fetch_into_cache
+
+    def with_mcp(*args, **kwargs):
+        root = fetch(*args, **kwargs)
+        write(root / ".mcp.json", json.dumps({"mcpServers": incoming}))
+        return root
+
+    def read_modes():
+        return json.loads((target / ".mcp.json").read_bytes())["mcpServers"]
+
+    seen = []
+    monkeypatch.setattr(instance, "_fetch_into_cache", with_mcp)
+    monkeypatch.setattr(instance, "_resume_backend_watcher", lambda **kw: seen.append(read_modes()))
+    assert instance.update(packages["demo"]), instance.last_error
+    expected = {
+        **incoming,
+        "blender": {**incoming["blender"], "onDemand": True},
+        "blender-live": {**incoming["blender-live"], "onDemand": False},
+    }
+    assert read_modes() == expected
+    assert seen == [expected]
+
+
+def test_merge_mcp_modes_matches_legacy_names_without_promoting_a_changed_command():
+    from plugins.extension_host.managers.plugin_manager import merge_mcp_modes
+
+    def always(name):
+        return {"name": name, "command": "existing", "enabled": True, "onDemand": False}
+
+    old = {
+        "mcpServers": {
+            "Servers": [
+                always("same"),
+                always("changed"),
+                {"name": "partial", "enabled": False},
+                {"name": "invalid", "enabled": False, "onDemand": "yes"},
+            ]
+        }
+    }
+    incoming = {
+        "same": {"command": "existing", "enabled": False},
+        "changed": {"command": "replacement", "enabled": False},
+        "partial": {"command": "other", "enabled": True},
+        "invalid": {"command": "other", "enabled": True},
+    }
+    expected = {**incoming, "same": {"command": "existing", "enabled": True, "onDemand": False}}
+    expected = {k: v.copy() for k, v in expected.items()}
+    assert merge_mcp_modes(old, incoming)
+    assert incoming == expected
+    assert not merge_mcp_modes(old, incoming)
+
+
+def test_market_update_mcp_modes_keeps_other_files_untouched(tmp_path):
+    from tools.eol_guard import write_text_keep_eol as write
+    from ui.installer import PluginInstaller
+
+    installed = tmp_path / "installed"
+    package = tmp_path / "package"
+    installed.mkdir()
+    package.mkdir()
+    old = installed / ".mcp.json"
+    new = package / ".mcp.json"
+    extra = tmp_path / "extra.json"
+    original = '{"one":{"command":"current","enabled":false,"onDemand":true}}'
+    candidate = '{"one":{"command":"new","enabled":false}}'
+    write(old, original)
+    PluginInstaller._preserve_mcp_modes(installed, package)
+    assert not new.exists()
+    write(old, "not json")
+    write(new, candidate)
+    PluginInstaller._preserve_mcp_modes(installed, package)
+    assert new.read_text() == candidate
+    write(old, original)
+    write(extra, candidate)
+    new.unlink()
+    try:
+        new.symlink_to(extra)
+    except OSError:
+        pytest.skip("当前平台无法创建链接")
+    PluginInstaller._preserve_mcp_modes(installed, package)
+    assert old.read_text() == original and new.is_symlink() and extra.read_text() == candidate
 
 
 def test_update_ticket_and_persistent_ceiling(tmp_path, monkeypatch):

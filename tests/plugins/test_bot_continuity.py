@@ -171,3 +171,28 @@ def test_long_chat_scroll_find_and_latest(bot,qtbot):
           $('.pi-bot-to-bottom .bt-news-jump').click();return true""")
     qtbot.waitUntil(lambda: bool(js("return !$('#dri-later') && !!$('#dri-earlier') && !!$('#transcript [data-line-id=reply-75]')")))
     assert len(c.primary["chat"])==152
+
+def test_spoken_new_question_is_not_a_numbered_choice(bot):
+    c=bot.controller()
+    job=_exchange(c,"查库存清单里的数量","我需要读取库存清单")
+    job["status"]="running"
+    act=bot.api.activity
+    assert act.related([job],"请用五句话解释晚霞为什么是红色的 ？") is None
+    assert act.related([job],"用第二个") is job
+    assert act.related([job],"请用三句话总结。") is job
+    assert act.related([job],"按2") is job
+
+@pytest.mark.parametrize("text,expected",[
+    ("又来了 7 人呢？",True),
+    ("后来又有 6 个小朋友报名，现在呢？",True),
+    ("回到云杉绘本班。如果有两个小朋友请假，最终要几张桌子？",True),
+    ("写一条咖啡店周三闭店盘点的门口告示，25 字以内。",True),
+    ("再加 2 个按钮",False),
+    ("再加 6 个人到日历安排",False),
+    ("再加 6 个人，生成一份新文件",False),
+    ("请两位助手复核，增加 4 个人需要几排？",False),
+    ("帮我写一条告示，参考工作区的资料",False),
+    ("20+15等于多少？",True),
+])
+def test_direct_chat_does_not_hide_requested_tools(bot,text,expected):
+    assert bot.api.activity.conversation_only(text)==expected
