@@ -16,6 +16,9 @@ from tools.eol_guard import write_text_keep_eol as write
 
 PROFILE = False
 CPU_LOAD = 0
+ROUNDS = 1
+CHECKPOINTS = None
+SERVO_HOST = None
 
 
 def load_worker():
@@ -79,6 +82,16 @@ class Burst:
         self.lock = threading.Lock()
 
     def tool_request(self, handler, messages):
+        with self.lock:
+            index = (self.root / "round").read_text()
+            if getattr(self, "index", None) != index:
+                self.index = index
+                self.current = Burst(self.root)
+            current = self.current
+        # 十路请求必须在锁外会合。
+        return current.respond(handler, messages)
+
+    def respond(self, handler, messages):
         body = json.dumps(messages, ensure_ascii=False)
         handler.chunks = 2
         handler.interval = 0.01
@@ -147,6 +160,10 @@ class Burst:
         return None
 
 
+def host_name():
+    return "drifox-servo-host.exe" if sys.platform == "win32" else "drifox-servo-host"
+
+
 @contextmanager
 def scenario(project, root):
     from tools.verify_zero_stream import loopback
@@ -166,18 +183,33 @@ def scenario(project, root):
                 "            from tools.verify_zero_scenario import load_worker\n            load_worker()\n" + marker,
             ),
         )
+    if SERVO_HOST:
+        # 使用桌面优先查找的开发构建位置，保留与正常启动一致的渲染开关。
+        path = root / "native/servo-host/target/release" / host_name()
+        path.parent.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            path.parent.symlink_to(SERVO_HOST.resolve().parent, target_is_directory=True)
+        except OSError:
+            # Windows 普通用户可能没有创建目录链接的权限。DLL 必须和宿主一起落在临时目录。
+            path.parent.mkdir(exist_ok=True)
+            shutil.copy2(SERVO_HOST, path)
+            for dll in SERVO_HOST.parent.glob("*.dll"):
+                shutil.copy2(dll, path.parent)
+            if (SERVO_HOST.parent / "lib").is_dir():
+                shutil.copytree(SERVO_HOST.parent / "lib", path.parent / "lib")
+    write(root / "round", "1")
+    write(root / "rounds", str(ROUNDS))
+    if CHECKPOINTS:
+        CHECKPOINTS.mkdir(parents=True, exist_ok=True)
+        write(root / "checkpoints", str(CHECKPOINTS.resolve()))
     burst = Burst(root)
     with loopback(project, root, delegate=burst):
         yield
     if (root / "result.json").exists():
-        assert burst.parents == json.loads((root / "result.json").read_bytes())["parent_requests"]
+        assert burst.current.parents == json.loads((root / "result.json").read_bytes())["parent_requests"]
 
 
 def drive(app, root):
-    import psutil
-    from PyQt5.QtCore import Qt, QTimer
-    from PyQt5.QtTest import QTest
-
     while True:
         windows = {type(w).__name__: w for w in app.allWidgets() if w.isVisible()}
         chat = windows.get("OpenAIChatToolWindow")
@@ -243,7 +275,33 @@ def drive(app, root):
         windows["TabManagerWindow"].grab().save(str(root / "stage-restored.png"))
         write(root / "result.json", json.dumps(result))
         return
-    yield 500
+    rounds = []
+    count = int((root / "rounds").read_text())
+    for index in range(1, count + 1):
+        if index > 1:
+            windows["TabManagerWindow"].enter_new_chat()
+            yield 400
+            assert chat.backend.selected_session_id != rounds[-1]["session_id"]
+            write(root / "round.next", str(index))
+            (root / "round.next").replace(root / "round")
+        yield 500
+        row = yield from run_round(app, root, chat, windows, cards)
+        row["round"] = index
+        rounds.append(row)
+        if (root / "checkpoints").exists():
+            out = Path((root / "checkpoints").read_text())
+            write(out / f"round-{index:02}.json", json.dumps(row))
+    result = dict(rounds[-1])
+    if count > 1:
+        result["rounds"] = rounds
+    write(root / "result.json", json.dumps(result))
+
+
+def run_round(app, root, chat, windows, cards):
+    import psutil
+    from PyQt5.QtCore import Qt, QTimer
+    from PyQt5.QtTest import QTest
+
     process = psutil.Process()
     samples = []
     stop = threading.Event()
@@ -300,6 +358,21 @@ def drive(app, root):
     if profiling:
         import gc
 
+        from plugins.qt_frontend.widgets.modules.chat_area_module import ChatMessageLayout
+
+        geometry = ChatMessageLayout.setGeometry
+        layout_ms = []
+
+        def timed_geometry(layout, rect):
+            if layout._resizing_area:
+                return geometry(layout, rect)
+            started = time.monotonic()
+            try:
+                return geometry(layout, rect)
+            finally:
+                layout_ms.append(round((time.monotonic() - started) * 1000, 3))
+
+        ChatMessageLayout.setGeometry = timed_geometry
         gc_times = []
         generations = []
         starts = {}
@@ -443,6 +516,8 @@ def drive(app, root):
     )
     if profiling:
         gc.callbacks.remove(track_gc)
+        ChatMessageLayout.setGeometry = geometry
+        result["chat_layout_ms"] = layout_ms
         result["gc"] = gc_times
         result["generations"] = generations
         vp = chat._resolve_viewport_range()
@@ -509,7 +584,14 @@ def drive(app, root):
     result["scroll_rpc_count"] = len(waits)
     result["scroll_rpc"] = waits
     result["live_scroll_verified"] = True
-    write(root / "result.json", json.dumps(result))
+    result.update(
+        session_id=sid,
+        desktop_pid=process.pid,
+        servo_pids=sorted(hosts),
+        active_gaps_ms=[round((b - a) * 1000, 3) for a, b in zip(active_ticks, active_ticks[1:])],
+        recovery_gaps_ms=[round((b - a) * 1000, 3) for a, b in zip(ticks, ticks[1:]) if b - ticks[0] > elapsed],
+    )
+    return result
 
 
 if __name__ == "__main__":
@@ -520,6 +602,8 @@ if __name__ == "__main__":
     parser.add_argument("--canvas", choices=("default", "portable", "off"), default="default")
     parser.add_argument("--cpu-load", type=int, default=0, help="附加后端压缩线程数，默认关闭")
     parser.add_argument("--require-zero-rpc", action="store_true", help="在压测窗口发现主线程同步调用时失败")
+    parser.add_argument("--rounds", type=int, default=1)
+    parser.add_argument("--servo-host", type=Path)
     parser.add_argument("--application-root", type=Path)
     parser.add_argument("--artifacts", type=Path)
     args = parser.parse_args()
@@ -527,25 +611,53 @@ if __name__ == "__main__":
     if not 0 <= args.cpu_load <= 32:
         parser.error("--cpu-load 取值范围为 0 到 32")
     CPU_LOAD = args.cpu_load
+    if not 1 <= args.rounds <= 100 or args.rounds > 1 and CPU_LOAD:
+        parser.error("连续压测支持 1 至 100 轮，额外 CPU 加压限单轮")
+    ROUNDS = args.rounds
+    CHECKPOINTS = args.artifacts
+    SERVO_HOST = args.servo_host
+    if SERVO_HOST is None:
+        project = args.application_root or Path(__file__).resolve().parents[1]
+        candidate = project / "native/servo-host/target/release" / host_name()
+        if candidate.is_file():
+            SERVO_HOST = candidate
+    elif SERVO_HOST.name != host_name() or not SERVO_HOST.is_file():
+        parser.error(f"--servo-host 需要可执行文件 {host_name()}")
     result = verify(
         args.artifacts,
         scenario=scenario,
-        scenario_timeout=85,
+        scenario_timeout=85 + (ROUNDS - 1) * 55,
         scenario_servo=True,
         scenario_canvas=args.canvas,
         scenario_restart=True,
         application_root=args.application_root,
     )
-    if args.require_zero_rpc and (result["ui_rpc_count"] or result["scroll_rpc_count"]):
+    rows = result.get("rounds", [result])
+    assert len({r["session_id"] for r in rows}) == ROUNDS
+    assert len({r["desktop_pid"] for r in rows}) == 1
+    assert all(r["history_rows"] >= 10 for r in rows)
+    if ROUNDS > 1:
+        assert rows[0]["servo_pids"] and all(r["servo_pids"] == rows[0]["servo_pids"] for r in rows), "Servo 进程变化"
+    if args.require_zero_rpc and any(r["ui_rpc_count"] or r["scroll_rpc_count"] for r in rows):
         raise SystemExit(
-            f"Qt 主线程同步 RPC，执行与回收 {result['ui_rpc_count']} 次，滚动 {result['scroll_rpc_count']} 次"
+            f"Qt 主线程同步 RPC，执行与回收 {sum(r['ui_rpc_count'] for r in rows)} 次，"
+            f"滚动 {sum(r['scroll_rpc_count'] for r in rows)} 次"
         )
-    if result["history_rows"] < 10:
-        raise SystemExit(f"历史面板仅恢复 {result['history_rows']} 行")
     print(
         {
             k: v
             for k, v in result.items()
-            if k not in ("memory", "stacks", "servo_stats", "ui_rpc", "scroll_rpc", "generations")
+            if k
+            not in (
+                "rounds",
+                "active_gaps_ms",
+                "recovery_gaps_ms",
+                "memory",
+                "stacks",
+                "servo_stats",
+                "ui_rpc",
+                "scroll_rpc",
+                "generations",
+            )
         }
     )

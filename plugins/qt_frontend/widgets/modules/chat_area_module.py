@@ -279,15 +279,20 @@ class ChatMessageLayout(QVBoxLayout):
         return self._span_ranges.nearby(lower, upper, placeholders)
 
     def setGeometry(self, rect):
+        # 同步请求滚动区扩高期间，容器 resize 会重入这里。外层即将读取最终
+        # contentsRect，内层再给所有卡片分配一次几何会重复触发宽度和高度链。
+        if self._resizing_area:
+            return
         self._reset_ranges()
-        if not self._resizing_area and rect.height() < self.minimumSize().height():
+        minimum = self.minimumSize().height()
+        if rect.height() < minimum:
             container = self.parentWidget()
             if container is not None and self._area.widget() is container and self._area.widgetResizable():
                 self._resizing_area = True
                 try:
                     # 收缩保位会写入显式 minimumHeight，Qt 随后忽略内容的 minimumSizeHint。
                     # 新正文已填满这段预留时恢复自动测高，否则搜索跳转后页脚会裁掉末行。
-                    if 0 < container.minimumHeight() < self.minimumSize().height():
+                    if 0 < container.minimumHeight() < minimum:
                         container.setMinimumHeight(0)
                     QApplication.sendEvent(self._area, QEvent(QEvent.LayoutRequest))
                     rect = container.contentsRect()

@@ -301,7 +301,10 @@ class SessionEventsMixin(ConversationHost):
             # 当前还没有助手卡（如空闲先收到提示，随后服务续轮创建回复卡）：等待下一轮再重建
             return False
         kind = "team_mail" if team else "subagent_mail"
-        return bool(append_mail_custom_block(target, meta, delivery_id, kind=kind))
+        # 执行期的回执可能在同一帧到达。按现有正文节拍派发补丁，结束时仍同步收尾。
+        viewer = getattr(target, "viewer", None)
+        merge = not team and getattr(viewer, "_streaming", False) and getattr(viewer, "_render_v2", False)
+        return bool(append_mail_custom_block(target, meta, delivery_id, kind=kind, immediate_end=not merge))
 
     def _bind_resumed_question(self, *, sync: bool = False) -> None:
         """接回后台续发的提问，保留已经开始显示的流式回复。"""
@@ -961,7 +964,7 @@ class SessionEventsMixin(ConversationHost):
         card._turn_id = delivery_id
         meta = engine_messages.extract_subagent_quote_meta(message)
         if meta and meta.get("starts_reply"):
-            from ..subagent_mail import append_mail_custom_block
+            from ..subagent_mail import append_reply_quotes
 
             # 只接本次预写的连续引用，不能跨过工具或把流式中途才到的信移到回复开头。
             quotes = [(meta, delivery_id)]
@@ -971,8 +974,7 @@ class SessionEventsMixin(ConversationHost):
                     break
                 if quote := engine_messages.extract_subagent_quote_meta(following):
                     quotes.append((quote, following["_delivery_id"]))
-            for i, (quote, key) in enumerate(quotes):
-                append_mail_custom_block(card, quote, key, immediate_end=i == len(quotes) - 1)
+            append_reply_quotes(card, quotes)
         self._reply_token = object()
         self._current_assistant_card = card
         self._response_start_time = time.time()

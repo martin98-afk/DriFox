@@ -7218,11 +7218,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             logger.exception("[TabManagerWindow] 活动会话条初始化失败")
 
     def _on_service_sweep(self) -> None:
-        """定时清理：释放超过冷却 TTL 的无引用会话运行时（主线程执行释放钩子）。"""
+        """定时清理：释放超过冷却 TTL 的无引用会话运行时，由会话服务执行释放钩子。"""
         try:
             from ..dependencies import session_activity
 
-            session_activity.sweep()
+            session_activity.schedule_sweep()
         except Exception:
             logger.exception("[TabManagerWindow] 会话运行时冷却回收失败")
 

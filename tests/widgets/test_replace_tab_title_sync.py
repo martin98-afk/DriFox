@@ -128,3 +128,35 @@ def test_sync_replace_tab_titles_falls_back_to_global_title(qtbot, monkeypatch):
         tm._sync_replace_tab_titles()
 
     assert tm.titleBar._tabs["settings"]._label.text() == "系统设置"
+
+
+def test_badge_update_skips_history_and_preserves_unrelated_rows(monkeypatch):
+    from unittest.mock import Mock
+
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
+
+    rows = [
+        SimpleNamespace(_kind=k, _card_id=i, set_badge=Mock())
+        for k, i in (("card", "a"), ("window", "a"), ("sidebar", "a"), ("card", "b"))
+    ]
+    panel = SimpleNamespace(_system_plugin_buttons=rows)
+    panel.set_card_badge = lambda key, badge: TabPanel.set_card_badge(panel, key, badge)
+    tm = SimpleNamespace(
+        _tab_panel=panel, _replace_open={"w": {"a": "A"}}, titleBar=Mock(), _update_shared_launcher=Mock()
+    )
+    monkeypatch.setattr(TabManagerWindow, "get_instance", lambda: tm)
+    card = SimpleNamespace(metadata={"sidebar_badge": "3"})
+    registry = SimpleNamespace(_floating_cards={"a": card})
+    UIPluginRegistry.refresh_sidebar_launcher(registry, badge_card_id="a")
+    badge = rows[0].set_badge.call_args.args[0]
+    assert badge.text == "3"
+    tm.titleBar.set_tab_badge.assert_called_once_with("a", badge)
+    card.metadata.clear()
+    UIPluginRegistry.refresh_sidebar_launcher(registry, badge_card_id="a")
+    rows[0].set_badge.assert_called_with(None)
+    tm.titleBar.set_tab_badge.assert_called_with("a", None)
+    tm._update_shared_launcher.assert_not_called()
+    for row in rows[1:]:
+        row.set_badge.assert_not_called()

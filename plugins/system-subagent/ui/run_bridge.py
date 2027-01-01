@@ -86,6 +86,10 @@ class SubAgentRunBridge(QObject):
         # 面板构造钩子（start 注册 / stop 注销；历史回填的面板也经它接线）
         self._panel_hook: Optional[Any] = None
 
+        self._projection_timer = QTimer(self)
+        self._projection_timer.setSingleShot(True)
+        self._projection_timer.timeout.connect(self._resume_projection)
+        self._projection_tail = []
         self._heartbeat = QTimer(self)
         self._heartbeat.setInterval(_HEARTBEAT_MS)
         self._heartbeat.timeout.connect(self._sync_windows)
@@ -102,6 +106,8 @@ class SubAgentRunBridge(QObject):
     def stop(self) -> None:
         """停心跳 + 解绑全部 manager + 清面板（热重载/退出）"""
         self._heartbeat.stop()
+        self._projection_timer.stop()
+        self._projection_tail.clear()
         for binding in list(self._bindings.values()):
             self._unbind(binding)
         self._bindings.clear()
@@ -151,8 +157,26 @@ class SubAgentRunBridge(QObject):
         只处理「任务所属会话 == 窗口当前会话」的记录，避免在当前会话卡片上
         无端创建空面板；跨会话完成的记录在此处收尾后出表。
         """
+        self._projection_timer.stop()
+        self._projection_tail = list(reversed(self._tasks))
+        self._resume_projection()
+
+    @logger.catch
+    def _resume_projection(self):
+        # 迁卡和切回会话可能同时补建多行。每拍重新确认任务和目标会话，
+        # 跨拍仅存标识，不持有已销毁的窗口、卡片或旧任务快照。
         sessions = {}
-        for task_id, rec in list(self._tasks.items()):
+        deadline = time.perf_counter() + 0.003
+        first = True
+        while self._projection_tail:
+            if not first and time.perf_counter() >= deadline:
+                self._projection_timer.start(8)
+                return
+            first = False
+            task_id = self._projection_tail.pop()
+            rec = self._tasks.get(task_id)
+            if rec is None:
+                continue
             window_id = rec.get("window_id")
             if window_id not in self._bindings:
                 continue
@@ -475,8 +499,7 @@ class SubAgentRunBridge(QObject):
                 panel.set_task_context(row_key, rec["context"])
             if rec.get("status"):
                 panel.set_task_status(row_key, rec["status"])
-            if rec["finished"]:
-                panel.finish_task(row_key, rec["success"])
+            # 结束态由 _on_task_finished 或 _resume_projection 在补行后各结算一次。
         except (RuntimeError, AttributeError) as e:
             logger.debug(f"[system-subagent] 面板投影失败 {task_id}: {e}")
         return panel

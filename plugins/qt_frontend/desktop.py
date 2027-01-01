@@ -957,6 +957,11 @@ def main(*, runtime, instance="Drifox"):
 
             yield None
             from .widgets import live_row  # noqa: F401
+
+            yield None
+            from .widgets.card_skeleton import preheat_code_icons
+
+            preheat_code_icons()
         except Exception:
             # 插件可以覆盖默认布局。可选模块异常时仍由实际装配路径决定是否需要它。
             logger.debug("[Preheat] 内置布局预热失败，沿用窗口装配路径", exc_info=True)
@@ -964,6 +969,9 @@ def main(*, runtime, instance="Drifox"):
     def _create_chat(tm, window_class):
         if not tm._opening_database:
             return
+        # 壳已首绘、常驻模块已加载，尚未创建聊天窗口。在这条边界做一次全代
+        # 扫描，避免首轮立即发送跳过空闲冻结，随后在回执高峰反复扫描启动对象。
+        _freeze_startup_objects()
         tm._opening_database = False
 
         chat_window = window_class(tm)
@@ -1078,8 +1086,7 @@ def main(*, runtime, instance="Drifox"):
     # 成正比，本仓启动后 13 万对象全代 10.8ms，用户长时间使用后对象图上
     # 百万级，实测主线程阻塞 524ms（2026-12-13 03:00:15 watchdog，栈顶
     # gc.collect()）。freeze 后同样规模的运行期对象全代 10.8ms → 0.8ms。
-    # 延迟 8s 是安全边界：必须晚于首帧与一次全代回收，否则启动期临时对象
-    # 会被冻进永久代变成真泄漏。见 plugins/qt_frontend/utils/memory_governor.py。
+    # 壳首帧后、聊天窗口装配前尝试一次。保留空闲定时器作为后备，已有永久代时跳过。
     def _freeze_startup_objects() -> None:
         try:
             from drifox_zero import turns

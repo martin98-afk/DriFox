@@ -31,7 +31,29 @@ def _row(row):
     return SimpleNamespace(**row) if isinstance(row, dict) else row
 
 
+def _schedule_sweep():
+    """冷却回收的绑定和执行都是远端操作。定时器不消费结果，也不阻塞等待。"""
+    from loguru import logger
+
+    def finished(reply):
+        try:
+            reply.result()
+        except Exception:
+            logger.exception("会话冷却回收失败")
+
+    def bound(reply):
+        try:
+            submit(reply.result(), finished)
+        except Exception:
+            logger.exception("无法提交会话冷却回收")
+
+    submit(_activity, bound, "sweep")
+
+
 def activity(name):
+    if name == "schedule_sweep":
+        return _schedule_sweep
+
     def invoke(*args, **kwargs):
         if name == "add_activity_listener":
             callback = args[0]

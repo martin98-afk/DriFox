@@ -6424,7 +6424,7 @@ class UIPluginRegistry:
             return frozenset()
         return frozenset(decl.slot_id for decl in UI_SLOT_DECLS.values() if decl.has_plugin(self, plugin_name))
 
-    def refresh_sidebar_launcher(self) -> None:
+    def refresh_sidebar_launcher(self, *, badge_card_id: str = "") -> None:
         """刷新侧栏插件启动器与标题栏 tab（插件启用/禁用/装卸后调用）。
 
         公开入口，替代插件直接调 ``TabManagerWindow._update_shared_launcher()``。
@@ -6435,6 +6435,17 @@ class UIPluginRegistry:
 
             tm = TabManagerWindow.get_instance()
             if tm is None:
+                return
+            if badge_card_id:
+                from .contracts.ui_slots import parse_sidebar_badge
+
+                # 更新角标时不重扫插件、图标路径和历史列表。未挂载的入口创建时读最新元数据。
+                card = self._floating_cards.get(badge_card_id)
+                if card is not None:
+                    badge = parse_sidebar_badge(card.metadata)
+                    tm._tab_panel.set_card_badge(badge_card_id, badge)
+                    if any(badge_card_id in tabs for tabs in (tm._replace_open or {}).values()):
+                        tm.titleBar.set_tab_badge(badge_card_id, badge)
                 return
             tm._update_shared_launcher()
         except Exception as e:

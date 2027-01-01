@@ -50,7 +50,7 @@ ChatSession = chat_session.ChatSession
 # 每次完成至少一批离屏卸载，给 Qt 留出绘制与处理下一次输入的时间。
 _QUOTA_UNLOAD_BUDGET_S = 0.006
 _IDLE_RECYCLE_CARD_LIMIT = 6
-_IDLE_RENDER_BUDGET_S = 0.007
+_IDLE_RENDER_BUDGET_S = 0.004
 _SCROLL_RENDER_BUDGET_S = 0.004
 
 # 自适应高度的历史卡没有固定正文上限，限制冷加载时按字符数推算的占位。
@@ -1125,6 +1125,11 @@ class MessageBatchMixin(ConversationHost):
                     f"cost={(time.perf_counter() - _restore_t0) * 1000:.1f}ms"
                 )
 
+                # 恢复已消耗本拍的布局预算，回收推到下一拍，重新读取视口。
+                if restored and time.perf_counter() >= deadline:
+                    self._schedule_restore_continuation()
+                    return
+
             # 跟随到底时，远处的聊天页无需等到填满 8 批。非共享画布没有暂停帧的信号。
             # 沿用预建边界，防止停滚后的下一拍又重建同一页。
             if vp_end == len(self._batch_cards) - 1 and not self.__dict__.get("_is_streaming"):
@@ -1631,8 +1636,18 @@ class MessageBatchMixin(ConversationHost):
             if (
                 at_tail
                 and 0 < vp_start <= len(batches)
-                and self._batch_height_estimate(vp_start - 1) >= viewport_h
                 and any(isinstance(msg, dict) and msg.get("_subagent_quote") for msg in batches[vp_start - 1] or ())
+                and (
+                    self._batch_height_estimate(vp_start - 1) >= viewport_h
+                    or (
+                        vp_start >= 2
+                        and any(
+                            isinstance(msg, dict) and msg.get("_subagent_quote") for msg in batches[vp_start - 2] or ()
+                        )
+                        and self._batch_height_estimate(vp_start - 2) + self._batch_height_estimate(vp_start - 1)
+                        >= viewport_h
+                    )
+                )
             ):
                 need_px = 0
             # 上方：从 vp_start 向上累加

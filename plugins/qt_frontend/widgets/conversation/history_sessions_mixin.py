@@ -331,6 +331,10 @@ class HistorySessionMixin(ConversationHost):
         # 清空批量渲染索引，避免虚拟滚动定时器触发时遍历到已移出布局的旧卡片产生虚假警告
         self._batch_cards = []
         self._message_batch = []
+        # 旧的等高占位已经随卡片销毁或驻留。残留索引会让新卡误判该批已占用，
+        # 下一次按角色补登记时把两张回复挤进同一批，离屏后也无法独立卸载。
+        self._batch_placeholders = {}
+        self._batch_placeholder_overhead = {}
         self._visible_batch_start = 0
         self._visible_batch_end = 0
         # 停止虚拟滚动定时器，防止 processEvents 或其他时机触发回收旧卡片

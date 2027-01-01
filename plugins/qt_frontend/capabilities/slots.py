@@ -421,9 +421,15 @@ def slots(host, ctx):
                 raise ValueError("不能通过元数据更改派生入口")
             if metadata == card.metadata:
                 return True
+            changed = metadata.keys() ^ card.metadata.keys()
+            changed.update(key for key in metadata.keys() & card.metadata.keys() if metadata[key] != card.metadata[key])
             card.metadata.clear()
             card.metadata.update(metadata)
-            _refresh(reg, ctx.plugin, slot)
+            if changed == {"sidebar_badge"} and reg.is_loaded(ctx.plugin):
+                # 数字角标不改变工作区或团队归属，避免全量重挂页签及跨进程查询。
+                reg.refresh_sidebar_launcher(badge_card_id=entry_id)
+            else:
+                _refresh(reg, ctx.plugin, slot)
             return True
         if action == "unregister":
             current = reg._slot_handles.get((ctx.plugin, slot, entry_id))

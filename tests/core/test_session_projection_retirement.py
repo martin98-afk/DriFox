@@ -103,3 +103,23 @@ def test_mail_outside_tail_window_is_invalidated_on_delivery_and_reply(monkeypat
     monkeypatch.setattr(backend_module, "dispatch", Mock(is_owner_thread=lambda: True))
     ChatBackend.mark_mail_answered(backend, session.session_id, "id")
     assert session.to_dict()["messages"][2]["_subagent_mail"]["answered"] is True
+
+
+def test_sweep_submits_both_steps_without_waiting(monkeypatch):
+    from concurrent.futures import Future
+
+    from plugins.session_service import connection
+
+    tasks = []
+    monkeypatch.setattr(connection, "submit", lambda op, callback, *args: tasks.append((op, callback, args)))
+    connection.activity("schedule_sweep")()
+    bind, ready, args = tasks.pop()
+    assert bind is connection._activity and args == ("sweep",)
+    operation = object()
+    result = Future()
+    result.set_result(operation)
+    ready(result)
+    sweep, finished, args = tasks.pop()
+    assert sweep is operation and not args
+    finished(result)
+    assert not tasks

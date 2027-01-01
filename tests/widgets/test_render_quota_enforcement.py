@@ -1058,3 +1058,13 @@ def test_internal_reply_only_borrows_offscreen_page_when_needed(monkeypatch, rea
         win._recycle_outside_buffer.assert_called_once_with(1, 3, (1, 2), reuse=True)
     else:
         win._recycle_outside_buffer.assert_not_called()
+
+
+def test_adjacent_subagent_batches_share_one_viewport_budget():
+    messages = [[{"_subagent_quote": True}], [{"_subagent_quote": True}], [{"role": "assistant"}]]
+    win = _make_window(
+        _batch_cards=[None, None, [_card()]], _message_batch=messages,
+        _batch_height_estimate=lambda idx: 400, _incremental_visible_batch_count=8, _virtual_scroll_buffer=1,
+    )
+    assert win._restore_batch_margins(2, 2) == (0, 0)
+    assert win._restore_batch_margins(1, 1)[0] == 1

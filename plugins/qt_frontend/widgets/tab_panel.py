@@ -3757,6 +3757,12 @@ class TabPanel(QWidget):
             except RuntimeError:  # 行已被 deleteLater
                 continue
 
+    def set_card_badge(self, card_id, badge):
+        """只更新浮动卡派生的行，保留同名窗口或独立侧栏项自己的角标。"""
+        for row in self._system_plugin_buttons:
+            if row._kind == "card" and row._card_id == card_id:
+                row.set_badge(badge)
+
     def set_left_card_visible(self, card_id: str, visible: bool) -> None:
         if getattr(self._custom_entry_takeover, "card_id", None) == card_id:
             self._custom_plugin_row.set_docked(visible)

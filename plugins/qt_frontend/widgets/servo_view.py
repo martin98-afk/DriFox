@@ -726,7 +726,9 @@ def _decode_frame_notice(payload):
                 native_rows=bool(native), canvas=True)
 
 
-_PACKET_BUDGET_NS = 4_000_000
+# 同一拍还要处理消息卡、滚动区和绘制。积压时每轮最多占用约 2 ms，
+# 至少消费一个完整包，结束时仍排空。
+_PACKET_BUDGET_NS = 2_000_000
 
 
 def _defer_packets(owner, callback):

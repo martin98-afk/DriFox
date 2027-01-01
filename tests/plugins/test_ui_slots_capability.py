@@ -171,7 +171,7 @@ def test_only_slots_are_exposed(fresh_registry):
     assert not hasattr(entry, "declare_region")
 
 
-def test_update_card_without_replacing_it(caps, fresh_registry):
+def test_update_card_without_replacing_it(caps, fresh_registry, monkeypatch):
     slots = pool(caps)["ui.slots"]
     key = dict(slot="card:floating", entry_id="badge")
     slots(
@@ -180,7 +180,14 @@ def test_update_card_without_replacing_it(caps, fresh_registry):
     card = fresh_registry._floating_cards["badge"]
     metadata = {"primary_entry": "sidebar", "sidebar_badge": "3"}
     assert not pool(caps, "other")["ui.slots"]("update", **key, metadata=metadata)
+    from unittest.mock import Mock
+
+    refresh = Mock()
+    monkeypatch.setattr(fresh_registry, "is_loaded", lambda name: name == "demo")
+    monkeypatch.setattr(fresh_registry, "refresh_sidebar_launcher", refresh)
     assert slots("update", **key, metadata=metadata)
+    assert slots("update", **key, metadata=metadata)
+    refresh.assert_called_once_with(badge_card_id="badge")
     assert card is fresh_registry._floating_cards["badge"] and card.metadata == metadata
     with pytest.raises(ValueError):
         slots("update", **key, metadata={})
