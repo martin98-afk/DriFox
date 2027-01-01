@@ -326,12 +326,14 @@ def test_left_card_tracks_sidebar_button_each_frame(ui_app, qtbot):
         anim = tm._left_card_anim
         for pct in (25, 50, 75, 95, 100):
             anim.setCurrentTime(anim.duration() * pct // 100)
-            assert tb.width() == max(tm._tab_panel.width(), tb.MAC_TRAFFIC_LIGHT_PAD + btn.width() + 8)
+            assert tb.width() == max(tm._tab_panel.width(), tb.MAC_TRAFFIC_LIGHT_PAD + 8)
             button_rect = btn.rect().translated(btn.mapToGlobal(btn.rect().topLeft()))
             if any(r.intersects(button_rect) for r in tm._front_card_rects()):
                 assert btn.icon().isNull(), pct
-        assert tb._sidebar_toggle_occluded
-        reg.toggle_floating_card(card_id)
+        assert btn.parentWidget() is tm._tab_panel and btn.isEnabled()
+        assert not btn.icon().isNull() and not tb._sidebar_toggle_occluded
+        assert tm.childAt(btn.mapTo(tm, btn.rect().center())) is btn
+        btn.click()
         qtbot.waitUntil(tm._global_left_wrapper.isHidden)
         assert btn.isEnabled() and not btn.icon().isNull()
     finally:
@@ -353,7 +355,7 @@ def test_history_rail_stays_visible_with_left_card(ui_app, qtbot):
         _toggle_left_card(tm, card_id, True)
         qtbot.waitUntil(lambda: tm._global_left_wrapper.width() > 100)
         if tm.titleBar._is_mac:
-            min_control_width = tm.titleBar.MAC_TRAFFIC_LIGHT_PAD + tm.titleBar._sidebar_btn.width() + 8
+            min_control_width = tm.titleBar.MAC_TRAFFIC_LIGHT_PAD + 8
             qtbot.waitUntil(
                 lambda: tm.titleBar.width() == max(tm._tab_panel.width(), min_control_width),
                 timeout=3000,
@@ -551,7 +553,7 @@ def test_history_header_actions_receive_clicks(ui_app, qtbot, ui_capture):
 
 @pytest.mark.ui
 @pytest.mark.parametrize(
-    "operation", ["inner", "outer", "workbench", "narrow", "expand", "reopen", "chat", "reverse"]
+    "operation", ["inner", "outer", "workbench", "narrow", "expand", "reopen", "chat", "reverse", "button"]
 )
 def test_compact_sidebar_plugin_interactions(ui_app, qtbot, monkeypatch, operation):
     """窄栏插件不能被任何一层分隔条挤没。显式展开和关闭插件有不同的返回目标。"""
@@ -579,8 +581,12 @@ def test_compact_sidebar_plugin_interactions(ui_app, qtbot, monkeypatch, operati
     try:
         panel._on_ui_plugin_clicked(key)
         qtbot.waitUntil(lambda: slot.isVisible() and not slot._host_animating and panel._left_card_present)
-        if operation in ("expand", "chat", "reverse"):
-            if operation == "chat":
+        if operation in ("expand", "chat", "reverse", "button"):
+            if operation == "button":
+                button = tm.titleBar._sidebar_btn
+                assert tm.childAt(button.mapTo(tm, button.rect().center())) is button
+                qtbot.mouseClick(button, Qt.LeftButton)
+            elif operation == "chat":
                 from plugins.qt_frontend.widgets.tab_manager_window import CHAT_TAB_ID
 
                 tm.titleBar.set_active_tab(CHAT_TAB_ID)

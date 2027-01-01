@@ -159,14 +159,15 @@ def test_animation_targets_follow_status_and_team_changes(qtbot):
     qtbot.waitUntil(lambda: not icon.visibleRegion().isEmpty())
 
     panel.update_tab_unread(0, True)
-    assert panel._animated_icons == {icon}
-    panel._anim_clock.invalidate()
-    panel._on_anim_tick()
-    assert icon._ring_phase == panel._question_phase > 0
+    assert row._status_caption == "未读" and not panel._animated_icons
+    assert panel._anim_timer is None or not panel._anim_timer.isActive()
     panel.update_tab_unread(0, False)
     assert not panel._animated_icons
     panel.update_tab_streaming(0, True)
     assert panel._animated_icons == {icon}
+    panel._anim_clock.invalidate()
+    panel._on_anim_tick()
+    assert icon._ring_phase == panel._anim_phase > 0
     panel.set_tab_team(0, "group")
     team = panel._team_groups["group"]._team_icon
     assert panel._animated_icons == {team}

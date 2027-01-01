@@ -623,14 +623,17 @@ def test_titlebar_scrim_painted_in_sidebar_pages_mode(qtbot, container, monkeypa
         def end(self):
             pass
 
-    monkeypatch.setattr(ctb_mod, "QPainter", _FakePainter)
+    def paint_scrim(bar):
+        with monkeypatch.context() as patch:
+            patch.setattr(ctb_mod, "QPainter", _FakePainter)
+            bar.paintEvent(None)
 
     # mac 主窗：尚未关联宿主 #tabFrame 时不铺雾（首帧不得在侧栏顶留黑带）
     mac_tb = CustomTitleBar(container, sidebar_pages=True)
     qtbot.addWidget(mac_tb)
     mac_tb._is_mac = True
     mac_tb.resize(800, CustomTitleBar.HEIGHT)
-    mac_tb.paintEvent(None)
+    paint_scrim(mac_tb)
     assert fills == []
 
     # mac 主窗：绑定内容区外框后，雾层从侧栏右缘起画，右侧底衬不变
@@ -639,7 +642,7 @@ def test_titlebar_scrim_painted_in_sidebar_pages_mode(qtbot, container, monkeypa
     frame = QWidget(container)
     frame.setGeometry(0, 0, 240, 600)
     container._tab_frame = frame
-    mac_tb.paintEvent(None)
+    paint_scrim(mac_tb)
     assert fills and fills[0][:4] == (240, 0, 800 - 240, CustomTitleBar.HEIGHT)
     assert fills[0][4] == len(CustomTitleBar.SCRIM_ALPHA_STOPS)
 
@@ -647,7 +650,7 @@ def test_titlebar_scrim_painted_in_sidebar_pages_mode(qtbot, container, monkeypa
     # 否则钮周围留一块暗底（1204 折叠态实拍）
     fills.clear()
     frame.setGeometry(0, 0, 50, 600)
-    mac_tb.paintEvent(None)
+    paint_scrim(mac_tb)
     assert fills and fills[0][:2] == (108, 0)
 
     # win/linux 主窗：按钮窄条无文字，不画
@@ -656,7 +659,7 @@ def test_titlebar_scrim_painted_in_sidebar_pages_mode(qtbot, container, monkeypa
     qtbot.addWidget(win_tb)
     win_tb._is_mac = False
     win_tb.resize(138, CustomTitleBar.HEIGHT)
-    win_tb.paintEvent(None)
+    paint_scrim(win_tb)
     assert fills == [], "非 mac 主窗标题栏只剩窗口按钮，不应再铺雾层（按钮区会显暗带）"
 
     # 插件独立弹窗（minimal）无壁纸，保持不画，避免整条发灰
@@ -664,7 +667,7 @@ def test_titlebar_scrim_painted_in_sidebar_pages_mode(qtbot, container, monkeypa
     minimal = CustomTitleBar(container, minimal=True)
     qtbot.addWidget(minimal)
     minimal.resize(800, CustomTitleBar.HEIGHT)
-    minimal.paintEvent(None)
+    paint_scrim(minimal)
     assert fills == []
 
 

@@ -8537,10 +8537,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     def _sync_mac_sidebar_toggle_visibility(self) -> None:
         """mac 全尺寸标题栏：卡片压到侧栏开关时让它让位
 
-        fullSizeContentView 下标题栏是透明浮层，侧栏开关浮在内容上。只有卡片
-        矩形真的与按钮相交才让位：侧栏折叠时卡片左缘约 56px，会压住 x66..100
-        的按钮；侧栏展开时覆盖层卡片左缘约 308px，不相交——后者不得误伤，否则
-        任何全屏插件卡都会禁用侧栏开关。
+        窄栏开关已移到页签上方。标题栏仍覆盖交通灯所在行，卡片及动画
+        途中的重叠区域必须让出命中，不能截住插件左上角的操作。
 
         ★ 用「清空图标 + 透明底 + 禁用」而非 setVisible：隐藏标题栏按钮会在
         mac 上改变焦点/激活链，Qt.Tool 浮层（会话刻度 rail）随后被判定不可见，
@@ -8597,8 +8595,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
     def _sync_mac_sidebar_controls(self) -> None:
         tb = self.titleBar
         left_width = self._tab_panel.width() if hasattr(self, "_tab_panel") else _DEFAULT_PANEL_WIDTH
-        toggle_right = tb.MAC_TRAFFIC_LIGHT_PAD + tb._sidebar_btn.width() + 8
-        tb.setGeometry(0, 0, max(left_width, toggle_right), tb.height())
+        lights = tb.MAC_TRAFFIC_LIGHT_PAD + 8
+        compact = left_width < lights + tb._sidebar_btn.width()
+        if hasattr(self, "_tab_panel"):
+            tb.position_mac_sidebar_toggle(self._tab_panel, compact)
+        tb.setGeometry(0, 0, max(left_width, lights), tb.height())
         self._sync_mac_sidebar_toggle_visibility()
         # 侧栏接近收起时对话区可能只平移，标题行不会收到 resizeEvent。
         # 等分隔条与开关都落位，再按本帧的真实坐标修正项目按钮留白。

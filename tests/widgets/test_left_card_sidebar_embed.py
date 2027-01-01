@@ -247,9 +247,10 @@ class TestOpenClose:
         _pump(400)
         assert tm._left_card_area_active(), "前置：卡片应已打开"
         button = tm.titleBar._sidebar_btn
-        if sys.platform == "darwin" and tm.titleBar._sidebar_toggle_occluded:
-            # 全尺寸标题栏与左卡重叠时，按钮应当让位。拖开内部分隔条后才可点击。
-            assert not button.isEnabled() and button.icon().isNull()
+        assert button.isEnabled() and not button.icon().isNull()
+        if tm._tab_panel._collapsed:
+            # 窄栏按钮语义为展开，先拖开内部分隔条，再验证收起按钮。
+            assert button.toolTip() == "展开侧边栏"
             sp, idx, tab_w, card_w = _inner(tm)
             sp.setSizes([200, tab_w + card_w - 200])
             sp.splitterMoved.emit(200, idx)

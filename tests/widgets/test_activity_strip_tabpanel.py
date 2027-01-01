@@ -156,3 +156,57 @@ def test_real_panel_background_finish_keeps_unread_ring_until_read(qapp):
     strip.set_active_session("s1")
     assert len(panel._items) == 0
     assert panel._unread_count == 0
+
+
+def test_compact_activity_selection_and_status(qtbot):
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
+
+    panel = TabPanel(defer_content=True)
+    qtbot.addWidget(panel)
+    panel.set_collapsed(True)
+    strip = ActivityStrip(panel)
+    strip.set_active_session("foreground")
+    strip.apply("bg", _row("bg", ActivityState.RUNNING, "对话 01-01 13:42"))
+    bg = panel._items[0]
+    assert panel.active_index == -1 and not bg._selected
+    assert not bg._icon_widget._initials and not bg._icon_widget._fallback_pixmap.isNull()
+    assert bg._status_caption == "生成中"
+    height = bg.height()
+    strip.apply("foreground", _row("foreground", ActivityState.RUNNING))
+    assert panel.active_index == 1 and panel._items[1]._selected
+    strip.apply("bg", _row("bg", ActivityState.WAITING_ANSWER))
+    assert bg._status_caption == "待回答" and bg.height() == height
+    strip.apply("foreground", None)
+    assert not bg._selected and panel.active_index == -1
+    strip.apply("bg", None)
+    assert bg._status_caption == bg.accessibleDescription() == "未读"
+    assert bg._hover_payload()["state"] == "unread"
+    strip.set_active_session("bg")
+    assert panel.count == 0
+
+
+def test_activity_avatar_and_hover_use_matching_session(qtbot, monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.qt_frontend import dependencies
+    from plugins.qt_frontend.widgets.tab_panel import TabPanel
+
+    panel = TabPanel(defer_content=True)
+    qtbot.addWidget(panel)
+    panel.set_collapsed(True)
+    strip = ActivityStrip(panel)
+    win = SimpleNamespace(_get_session_display_title=lambda: "搜索意大利新闻")
+    host = SimpleNamespace(_activity_strip=strip, _windows=[win], _current_view_session_id=lambda: "live")
+    monkeypatch.setattr(panel, "_resolve_tab_host", lambda: host)
+    cached = {"live": "过期标题", "bg": "整理会议纪要"}
+    history = SimpleNamespace(peek_session_record=lambda sid: {"title": cached[sid]})
+    monkeypatch.setattr(dependencies, "shared_history", lambda: history)
+    for sid in cached:
+        strip.apply(sid, ActivityRow(sid, ActivityState.RUNNING, "对话 01-01 13:42", "DriFox"))
+    live, bg = panel._items
+    assert live._icon_widget._initials == bg._icon_widget._initials == "DF"
+    assert live._hover_payload()["title"] == "搜索意大利新闻"
+    assert bg._hover_payload()["title"] == "整理会议纪要"
+    panel.set_collapsed(False)
+    panel.set_collapsed(True)
+    assert live._icon_widget._initials == "DF"

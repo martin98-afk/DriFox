@@ -28,13 +28,15 @@ def test_left_plugin_receives_clicks_through_occluded_window_controls(ui_app, qt
         registry.toggle_floating_card("plugin-hub")
         page = registry.get_floating_card_widget("plugin-hub")
         assert page is not None
-        qtbot.waitUntil(lambda: page.isVisible() and page._ready and tb._sidebar_toggle_occluded, timeout=10000)
+        qtbot.waitUntil(lambda: page.isVisible() and page._ready and not tb.mask().isEmpty(), timeout=10000)
         page.run_js("document.querySelector('.hub-create').click()")
         qtbot.waitUntil(lambda: bool(page._studio_draft))
         qtbot.waitUntil(lambda: tm._left_card_anim is None or not tm._left_card_anim.state())
-        # 同时覆盖透明按钮中心和按钮外侧的标题栏边缘。必须通过父窗口做真正的命中测试。
+        # 窄栏开关和原先被开关挡住的插件左上角应分别命中各自的控件。
+        button = tb._sidebar_btn
+        assert tm.childAt(button.mapTo(tm, button.rect().center())) is button and button.isEnabled()
         for pos in (
-            tb._sidebar_btn.mapTo(tm, tb._sidebar_btn.rect().center()),
+            tb.mapTo(tm, QPoint(tb.MAC_TRAFFIC_LIGHT_PAD + button.width() // 2, 19)),
             tb.mapTo(tm, QPoint(tb.width() - 3, 20)),
         ):
             assert page.isAncestorOf(tm.childAt(pos))
