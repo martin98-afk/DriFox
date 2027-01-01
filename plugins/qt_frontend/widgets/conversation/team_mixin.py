@@ -34,6 +34,22 @@ from .team_state import (
 from .window_host import ConversationHost
 
 
+def _team_entry_target(members, leader, *, target_agent="", target_window_id="", exclude=""):
+    """同一 run 的成员中选择视角：显式身份优先，随后现任队长，再取幸存成员。"""
+    rows = [m for m in members if isinstance(m, dict) and m.get("window_id") and m["window_id"] != exclude]
+    if target_window_id:
+        for m in rows:
+            if m["window_id"] == target_window_id:
+                return str(m["window_id"])
+    elif target_agent:
+        for m in rows:
+            if m.get("agent_name") == target_agent:
+                return str(m["window_id"])
+    if any(m["window_id"] == leader for m in rows):
+        return str(leader)
+    return str(rows[0]["window_id"]) if rows else ""
+
+
 def _set_window_titles(widget, title: str) -> None:
     try:
         dialog = widget.window()
@@ -262,6 +278,13 @@ class TeamConversationMixin(ConversationHost):
         self._auto_save_current_session(flush_mode="sync")
         tm = self._get_team_manager()
         member_id = _mw_team_member_id(self)
+        # 工具 leave 可能已从成员表摘除自身；离队前窗口投影仍持有原 run。
+        leaving_run = str(_mw_attr(self, "_team_run_id", "") or "")
+        if not leaving_run and not batch_disband:
+            try:
+                leaving_run = str(tm.get_member_run_id(member_id) or "")
+            except Exception:
+                pass
         session = None
         try:
             session = self.session_manager.get_current_session() if self.session_manager else None
@@ -314,8 +337,33 @@ class TeamConversationMixin(ConversationHost):
         except Exception:  # noqa: BLE001
             pass
 
+        # 离队只改变成员身份，不消灭团队。若当前成员是前台视角，
+        # 切换到原 run 的现任队长（或任一幸存成员），而不是旧会话/其他团队。
+        # 批量解散、后台离队以及已经在途的用户主动导航均不得触发此跳转。
+        target = ""
+        if leaving_run and not batch_disband:
+            try:
+                host = TabManagerWindow.get_instance()
+                if (
+                    host is not None
+                    and host.get_current_window() is self
+                    and host._current_view_session_id() == member_id
+                    and not self.__dict__.get("_history_activation_pending")
+                    and not self.__dict__.get("_pending_history_load")
+                ):
+                    target = _team_entry_target(
+                        tm.get_members(run_id=leaving_run),
+                        tm.get_leader_window_id(run_id=leaving_run),
+                        exclude=member_id,
+                    )
+                    if target:
+                        host._request_history_activation(target, member=True)
+            except Exception:
+                logger.exception("[TeamLeave] 切换到剩余成员失败")
+                target = ""
         if not silent:
-            _bottom_notice(self, InfoBar.info, "已离开团队", "当前会话已恢复为普通对话", duration=3000)
+            message = "离队会话已保存，正在切换到其他团队成员" if target else "当前会话已恢复为普通对话"
+            _bottom_notice(self, InfoBar.info, "已离开团队", message, duration=3000)
 
     # ── 团队模板（save / load / list / delete）────────
 
@@ -2029,6 +2077,24 @@ class TeamConversationMixin(ConversationHost):
         if not self.history_manager:
             return
 
+        # 活跃团队的登记表是权威身份。仅进入现有成员，不重复 join、
+        # 重置代理队长/任务状态或从历史快照复活已经离队的成员。
+        tm_mgr = self._get_team_manager()
+        try:
+            live_members = [m for m in tm_mgr.get_members(run_id=run_id) if isinstance(m, dict) and m.get("window_id")]
+        except Exception as exc:
+            logger.warning(f"[_on_team_restore_requested] 读取成员失败: {exc}")
+            return
+        if live_members:
+            target_sid = _team_entry_target(
+                live_members, tm_mgr.get_leader_window_id(run_id=run_id),
+                target_agent=target_agent, target_window_id=target_window_id,
+            )
+            host = TabManagerWindow.get_instance()
+            if host and target_sid:
+                host._request_history_activation(target_sid, member=True)
+            return
+
         # 1) 收集该团队会话（权威数据源 = SQLite，绕开 _history_limit 截断）
         member_sessions = []
         try:
@@ -2041,7 +2107,6 @@ class TeamConversationMixin(ConversationHost):
 
         from ...dependencies import history_manager as _history_manager_service
 
-        tm_mgr = self._get_team_manager()
         team_label = next(
             (str(s.get("team_name") or "").strip() for s in member_sessions if str(s.get("team_name") or "").strip()),
             "",
@@ -2056,11 +2121,21 @@ class TeamConversationMixin(ConversationHost):
         # 2) 合并全部成员会话的 team_members 快照（同一批成员同秒落库时，
         #    单条快照常只含创建当时已 join 的部分成员，按单条读取会漏人）
         snapshot_members: List[Dict[str, Any]] = []
+        current_ids = {str(s.get("session_id") or "") for s in member_sessions}
+        checked_headers = {}
         for session in member_sessions:
             for rec in _history_manager_service.parse_team_members_snapshot(
                 (session.get("team_members") or "").strip()
             ):
                 key = (rec.get("agent_name") or "", rec.get("window_id") or "")
+                old_sid = key[1]
+                if old_sid and old_sid not in current_ids:
+                    if old_sid not in checked_headers:
+                        checked_headers[old_sid] = self.history_manager.get_session_header(old_sid, allow_full_read=False)
+                    header = checked_headers[old_sid]
+                    if isinstance(header, dict) and header.get("session_id") == old_sid and header.get("team_run_id") != run_id:
+                        # 原会话已离队/加入另一团队；过期快照不能重建该成员。
+                        continue
                 existing = next(
                     (r for r in snapshot_members if (r.get("agent_name"), r.get("window_id")) == key),
                     None,

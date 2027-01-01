@@ -566,15 +566,19 @@ class TeamDrawers:
             return False
         leader = ""
         try:
+            members = [str(m["window_id"]) for m in manager.get_members(run_id=rid) or [] if m.get("window_id")]
             leader = str(manager.get_leader_window_id(run_id=rid) or "")
-            if not leader or not manager.is_team_member(leader):
-                members = manager.get_members(run_id=rid) or []
-                leader = str(members[0].get("window_id") or "") if members else ""
+            if leader not in members:
+                leader = members[0] if members else ""
         except Exception:
             leader = ""
         if not leader:
             return False
         try:
+            navigate = getattr(self.host, "_request_history_activation", None)
+            if callable(navigate):
+                navigate(leader, member=True, after_bind=self.host._show_conversation_view)
+                return True
             self.host._bind_session(leader)
         except Exception:
             return False

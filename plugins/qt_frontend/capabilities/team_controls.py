@@ -100,12 +100,13 @@ def team_controls(host):
             or (retry is not None and latest["retry"] != retry)
         ):
             raise ValueError("任务或待处理来信已变化，请重新确认。")
+        _, manager = current(expected_session_id)
         shell = host.window()
         if disband:
             shell._on_team_close_requested(run_id)
         else:
             host._handle_team_leave(silent=True)
-        _, manager = current(expected_session_id)
+        # 仅验证原成员的离队结果；正常单人离队已可能绑定其他成员。
         if manager.is_team_member(expected_session_id) or (disband and manager.get_members(run_id=run_id)):
             raise ValueError("有成员尚未离开，请核对团队状态。")
         host.input_area.setFocus()

@@ -885,3 +885,35 @@ def test_team_snapshots_merge_once_per_distinct_version(hm, monkeypatch):
     assert not any(key.startswith("_") for key in group)
     group["members"][0]["title"] = "局部修改"
     assert hm._merge_team_lightweight(records)[0]["members"][0]["title"] == "task"
+
+
+def test_departed_member_snapshot_not_merged_back_into_team(hm, monkeypatch):
+    import json
+
+    survivor = dict(_light("s-plan", "task", "02", "run-1", "dev", "plan"),
+                    team_members=json.dumps([{"agent_name": "leader", "window_id": "s-leader"},
+                                             {"agent_name": "plan", "window_id": "s-plan"}]))
+    departed = _light("s-leader", "former", "01", "", "", "")
+    monkeypatch.setattr(hm, "get_team_first_question", lambda _: "任务")
+    rows = hm._merge_team_lightweight([survivor, departed])
+    group = next(row for row in rows if row.get("team_merged"))
+    assert group["agent_names"] == ["plan"]
+    assert group["member_count"] == 1
+    assert group["members"][0]["session_id"] == "s-plan"
+    assert any(row["session_id"] == "s-leader" and not row.get("team_run_id") for row in rows)
+
+
+
+def test_departed_member_filtered_even_outside_history_projection(hm, monkeypatch):
+    survivor = dict(_light("s-plan", "task", "02", "run-1", "dev", "plan"),
+                    team_members='[{"agent_name":"leader","window_id":"s-leader"}]')
+    checked = []
+    def header(sid, *, allow_full_read):
+        checked.append((sid, allow_full_read))
+        return {"session_id": sid, "team_run_id": ""}
+
+    monkeypatch.setattr(hm, "get_session_header", header)
+    monkeypatch.setattr(hm, "get_team_first_question", lambda _: "任务")
+    group, = hm._merge_team_lightweight([survivor], ordinary=[])
+    assert checked == [("s-leader", False)]
+    assert group["agent_names"] == ["plan"]

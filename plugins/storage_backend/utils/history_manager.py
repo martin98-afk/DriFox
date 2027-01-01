@@ -1636,6 +1636,12 @@ class HistoryManager:
                     # 历史列表按角色和窗口展示，同一窗口切换模型后仍是同一个成员。
                     group["_snapshot_members"][rec["agent_name"], rec["window_id"]] = None
 
+        # 快照可能早于成员离队。已存在的会话记录优先于快照，避免已脱队的
+        # 普通历史作为无会话的幽灵成员重新出现在团队分组中。
+        record_runs = {
+            s["session_id"]: str(s.get("team_run_id") or "")
+            for rows in (sessions, ordinary or ()) for s in rows if s.get("session_id")
+        } if team_groups else {}
         # 为每个团队组填充 preview（团队首问，仍按 run_id 查，跨 project 组共享）
         for (run_id, _project), group in team_groups.items():
             group["preview"] = self.get_team_first_question(run_id)
@@ -1655,6 +1661,14 @@ class HistoryManager:
                 for name, window_id in snap_members:
                     if bool(window_id) != with_window or (not window_id and name in group["agent_names"]):
                         continue
+                    if window_id:
+                        if window_id not in record_runs:
+                            header = self.get_session_header(window_id, allow_full_read=False)
+                            record_runs[window_id] = (
+                                str(header.get("team_run_id") or "") if header else None
+                            )
+                        if record_runs[window_id] is not None and record_runs[window_id] != run_id:
+                            continue
                     group["agent_names"][name] = None
                     index = unbound.pop(name, None)
                     if index is not None:
