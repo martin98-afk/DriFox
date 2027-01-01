@@ -105,3 +105,74 @@ def test_projection_version_check_is_local_and_rejects_old_snapshot():
     assert views.state("t", "navigation_projection_current", "sid", 7)
     assert not views.state("t", "navigation_projection_current", "sid", 6)
     assert not views.state("t", "navigation_projection_current", "other", 7)
+
+
+def test_workspace_activation_does_not_promote_session_worktree_to_project_root(tmp_path, monkeypatch):
+    from plugins.session_backend import dependencies
+    from plugins.session_backend.services.clients import _activation_workspace
+
+    main = tmp_path / "main"
+    tree = tmp_path / "tree"
+    main.mkdir()
+    tree.mkdir()
+    (tree / ".git").write_text("gitdir: fixture")
+    detector = SimpleNamespace(
+        is_valid_worktree_link=lambda path: path == str(tree),
+        resolve_workdir_or_main=lambda path: path,
+        detect_git=lambda path: path,
+        is_worktree=lambda path: path == str(tree),
+        get_main_repo_path=lambda path: str(main),
+    )
+    monkeypatch.setattr(dependencies, "git_worktree", SimpleNamespace(GitWorktreeDetector=detector))
+    memory = Mock()
+    backend = SimpleNamespace(memory_manager=memory, current_project="default", tool_resources=Mock())
+    assert _activation_workspace(backend, {"project": "P", "worktree_path": str(tree)}, str(main)) == (
+        str(tree), str(tree), False
+    )
+    memory.assert_not_called()
+    assert _activation_workspace(backend, {"project": "P"}, str(tree)) == (str(main), "", True)
+
+
+def test_workspace_activation_rejects_directory_outside_default_root(tmp_path, monkeypatch):
+    import pytest
+    from plugins.session_backend import dependencies
+    from plugins.session_backend.services.clients import _activation_workspace
+
+    monkeypatch.setattr(dependencies, "git_worktree", SimpleNamespace(GitWorktreeDetector=Mock()))
+    monkeypatch.setattr(dependencies, "base_paths", SimpleNamespace(get_default_workspaces_dir=lambda _: str(tmp_path)))
+    monkeypatch.setattr(
+        dependencies, "base_settings", lambda: SimpleNamespace(default_workspaces_dir=SimpleNamespace(value=""))
+    )
+    backend = SimpleNamespace(memory_manager=None, current_project="default", tool_resources=Mock())
+    with pytest.raises(ValueError, match="无效的项目目录"):
+        _activation_workspace(backend, {"project": "../outside"}, None)
+    assert _activation_workspace(backend, {"project": "P"}, None) == (str(tmp_path / "P"), "", True)
+
+
+def test_kept_running_retirement_rechecks_when_activity_changes():
+    from plugins.qt_frontend.widgets.conversation.message_batches_mixin import MessageBatchMixin
+
+    callbacks = []
+    entry = {"running": True}
+    class Host:
+        def __init__(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    host = Host(
+        _kept_session_tabs={"sid": entry},
+        backend=SimpleNamespace(query_history_pinned=lambda sid, done: callbacks.append(done)),
+        _load_tab_keep_secs=lambda: 0,
+        _expire_kept_session=Mock(),
+    )
+    host._retire_kept_running_if_idle = lambda sid, **kw: MessageBatchMixin._retire_kept_running_if_idle(host, sid, **kw)
+    host._retire_kept_running_if_idle("sid")
+    assert len(callbacks) == 1
+    entry["activity_revision"] = 1
+    callbacks[0](False, None)
+    host._expire_kept_session.assert_not_called()
+    assert len(callbacks) == 2
+    callbacks[1](True, None)
+    host._expire_kept_session.assert_not_called()
+    host._retire_kept_running_if_idle("sid")
+    callbacks[2](False, None)
+    host._expire_kept_session.assert_called_once_with("sid")

@@ -618,7 +618,9 @@ def test_above_batches_decrement_on_recycle(monkeypatch):
     )
     win.chat_layout = MagicMock()
     win.chat_layout.indexOf.return_value = 0
-    win._try_detach_card_viewer = lambda c, *, distance_h: True
+    # 硬配额的第二阶段也必须运行真实卸载逻辑，不能使用 _make_window 的空操作桩。
+    win._unload_batch = OpenAIChatToolWindow._unload_batch.__get__(win)
+    win._try_detach_card_viewer = lambda c, **kwargs: True
 
     win._recycle_out_of_view_batches()
 

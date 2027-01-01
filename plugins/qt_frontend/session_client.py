@@ -239,6 +239,12 @@ class SessionClient(QObject):
                         return deepcopy(projection["snapshot"])
                     if name == "runner":
                         return deepcopy(projection["runner"])
+                    if name == "is_session_pinned" and "pinned" in projection:
+                        return bool(projection["pinned"])
+                    if name == "worker" and "worker" in projection:
+                        return deepcopy(projection["worker"])
+                if name == "worker" and args == (receipt["session_id"],) and kwargs == {"details": "retry"} and "retry" in projection:
+                    return deepcopy(projection["retry"])
             return self._transport.state(self._key, name, *args, **kwargs)
 
     def display_state(self, sid):
@@ -373,10 +379,13 @@ class SessionClient(QObject):
     def supports_history_activation(self):
         return self._read("supports_history_activation") is True
 
-    def activate_history_async(self, sid, *, expected_session_id, navigation, ticket, settled):
+    def query_history_pinned(self, sid, settled):
+        return self._transport.command(self._key, "query_history_pinned", settled, sid)
+
+    def activate_history_async(self, sid, *, expected_session_id, navigation, ticket, settled, dirty=False, pinned=False, workdir_hint=None):
         return self._transport.command(
             self._key, "submit_history_activation", settled, sid,
-            expected_session_id=expected_session_id, navigation=navigation, ticket=ticket,
+            expected_session_id=expected_session_id, navigation=navigation, ticket=ticket, dirty=dirty, pinned=pinned, workdir_hint=workdir_hint,
         )
 
     resolve_session_for_runner = partialmethod(_read, "resolve_session_for_runner")

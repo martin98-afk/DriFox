@@ -183,6 +183,42 @@ def _closing_stop(backend, closing):
     return save
 
 
+def _activation_workspace(backend, record, hint):
+    """在执行端解析项目目录。会话工作树不修改全局项目根。"""
+    import os
+    from pathlib import Path
+
+    from ..dependencies import base_paths, base_settings, git_worktree
+
+    project = record.get("project") or "默认项目"
+    detector = git_worktree.GitWorktreeDetector
+    tree = str(record.get("worktree_path") or (record.get("metadata") or {}).get("worktree_path") or "")
+    if tree and os.path.isdir(tree) and (
+        not os.path.isfile(os.path.join(tree, ".git")) or detector.is_valid_worktree_link(tree)
+    ):
+        return tree, tree, False
+    memory = backend.memory_manager
+    candidate = str(hint or (memory.get_working_directory(project) if memory else "") or "")
+    if not candidate and project == (backend.current_project or "默认项目"):
+        candidate = str(backend.tool_resources.get_workdir() or "")
+    if candidate:
+        resolved = detector.resolve_workdir_or_main(candidate)
+        if resolved and os.path.isdir(resolved):
+            root = detector.detect_git(resolved)
+            if root and detector.is_worktree(root):
+                main = detector.get_main_repo_path(root)
+                if main and os.path.isdir(main):
+                    return str(main), "", True
+            return str(resolved), "", resolved != candidate
+    # 和桌面默认项目目录规则一致：只允许预设根的直接子目录。
+    base = Path(base_paths.get_default_workspaces_dir(str(base_settings().default_workspaces_dir.value or "")))
+    directory = base / project
+    if not project or project in (".", "..") or directory.parent != base or directory.resolve().parent != base.resolve():
+        raise ValueError("无效的项目目录")
+    directory.mkdir(parents=True, exist_ok=True)
+    return str(directory), "", True
+
+
 class Client:
     """只为绑定的会话保留订阅。无活动接收者时，模型由已保存的选择解析。"""
 
@@ -423,9 +459,15 @@ class Client:
                         "current_matches": current is not None and current.session_id == expected,
                         "selected_matches": backend._ui_session_id in (None, "", expected),
                     }
-                if backend._is_session_pinned(expected) or backend._is_session_pinned(sid):
-                    return {"status": "busy", "navigation": navigation}
+                if type(kwargs.get("dirty", False)) is not bool or type(kwargs.get("pinned", False)) is not bool:
+                    raise ValueError("无效的历史保存意图")
                 previous_session = current
+                previous_project = backend.current_project or "默认项目"
+                if not backend.tool_resources:
+                    return {"status": "incompatible", "navigation": navigation}
+                previous_workdir = backend.tool_resources.get_workdir()
+                old_running = backend._is_session_pinned(expected)
+                old_worker = self.state("worker", expected) if old_running else None
             if callable(is_archiving := getattr(history, "is_archiving", None)) and is_archiving(sid):
                 raise LookupError("会话正在归档")
             # 读盘期间最后一次写入可能刚好结束。记住读取开始时仍持有更新消息的执行器。
@@ -442,14 +484,38 @@ class Client:
             if activation:
                 project = (record.get("project") or "默认项目")
                 meta = restored.metadata or {}
-                # 首期只接管普通同项目历史。成员、工作树、忙会话仍有原有同步契约。
-                if (
-                    project != (backend.current_project or "默认项目")
-                    or record.get("team_run_id") or meta.get("team")
-                    or record.get("worktree_path") or meta.get("worktree_path")
-                    or restored.is_temp
-                ):
+                # 普通历史含跨项目、有效工作树和运行中切换；成员身份仍由原团队契约处理。
+                if record.get("team_run_id") or meta.get("team") or restored.is_temp:
                     return {"status": "incompatible", "navigation": navigation}
+                workdir_hint = kwargs.get("workdir_hint")
+                if workdir_hint is not None and not isinstance(workdir_hint, str):
+                    raise ValueError("无效的项目目录提示")
+                target_workdir, target_worktree, persist_workdir = _activation_workspace(backend, record, workdir_hint)
+                previous_saved = False
+                if kwargs.get("dirty") and not old_running and not previous_session.is_temp:
+                    from ..core.conversation.message_content import counts_as_session_input
+                    from .session_actions import persist
+
+                    has_delivery = any(
+                        isinstance(message, dict) and message.get("_hook_injected") is True and message.get("_delivery_id")
+                        for message in previous_session.messages
+                    )
+                    if (any(map(counts_as_session_input, previous_session.messages))
+                        or has_delivery or previous_session.metadata.get("_ephemeral_session")):
+                        # 正文始终取后端权威会话。仍在运行的会话不得被旧视图覆盖。
+                        from ..dependencies import git_worktree
+
+                        previous_tree = ""
+                        if previous_workdir:
+                            detector = git_worktree.GitWorktreeDetector
+                            root = detector.detect_git(previous_workdir)
+                            if root and detector.is_worktree(root):
+                                previous_tree = root
+                        persist(
+                            backend, expected, project=previous_project, worktree_path=previous_tree,
+                            pinned=kwargs.get("pinned", False),
+                        )
+                        previous_saved = True
                 history.flush_async()
             if live is not None and backend.session_runner(sid) is live:
                 selected = live.session
@@ -471,14 +537,23 @@ class Client:
                 from loguru import logger
 
                 try:
+                    # 旧后台 run 自己持有显式会话/工作目录，不随着前台 executor 切换。
+                    backend._current_project = project
+                    backend.tool_resources.set_current_project(project)
+                    backend.tool_resources.set_workdir(target_workdir)
                     backend.set_session_context(sid)
                     if self._background_runner(sid) is None:
                         backend.bind_ui_session(sid, current)
+                    if persist_workdir and not target_worktree and backend.memory_manager:
+                        backend.memory_manager.set_working_directory(project, target_workdir)
                 except Exception:
                     # 未完成提交不允许把半绑定状态冒充为已激活；尽力恢复原会话。
                     logger.exception("交互会话绑定失败")
                     try:
                         backend.set_current_session(previous_session)
+                        backend._current_project = previous_project
+                        backend.tool_resources.set_current_project(previous_project)
+                        backend.tool_resources.set_workdir(previous_workdir)
                         backend.set_session_context(expected)
                         backend.bind_ui_session(expected, previous_session)
                         return {"status": "rolled_back", "navigation": navigation}
@@ -510,12 +585,21 @@ class Client:
                     "simple": simple,
                     "snapshot": backend.session_snapshot(sid),
                     "runner": self.state("runner", sid),
+                    "pinned": backend._is_session_pinned(sid),
+                    "worker": self.state("worker", sid) if backend._is_session_pinned(sid) else None,
+                    "retry": self.state("worker", sid, details="retry") if backend._is_session_pinned(sid) else None,
                     "recovered": self.settlement(sid).get("recovered", False),
                     "team_scope": team_scope, "team_scope_known": team_scope_known,
                 }
                 return {
                     "status": "activated", "navigation": navigation, "session_id": sid,
                     "previous_session_id": expected, "project": project,
+                    "workdir": target_workdir, "worktree": target_worktree,
+                    "workspace_roots": [target_workdir, *(backend.memory_manager.additional_workspaces(project, target_workdir)
+                        if backend.memory_manager and not target_worktree else [])],
+                    "previous_saved": previous_saved,
+                    "previous_running": bool(old_running and backend._is_session_pinned(expected)),
+                    "previous_worker_messages": old_worker.get("messages") if old_worker else None,
                     "session_ids": ids, "display": self.display_state(sid), "projection": projection,
                 }
             return current

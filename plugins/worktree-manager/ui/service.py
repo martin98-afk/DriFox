@@ -386,7 +386,7 @@ class WorktreeService:
         except Exception:
             pass
 
-    def update_branch(self, mw: Any, *, after_turn=False) -> None:
+    def update_branch(self, mw: Any, *, after_turn=False, workspace_roots=None) -> None:
         """刷新分支标签（原 main_widget._update_branch 迁入）。
 
         检测状态（request_id/signals）挂在 per-window 的 BranchChip 上，
@@ -405,7 +405,8 @@ class WorktreeService:
         key = (mw._current_project, workdir, bool(getattr(mw, "_is_temp_scope", False)))
         was_multiple = getattr(bw, "_multiple_workspaces", False)
         if not after_turn or getattr(bw, "_workspace_key", None) != key:
-            roots = WorkspaceSelector.roots(mw._current_project, workdir, getattr(mw, "backend", None), mw)
+            roots = workspace_roots if workspace_roots is not None else WorkspaceSelector.roots(
+                mw._current_project, workdir, getattr(mw, "backend", None), mw)
             bw._multiple_workspaces = len(roots) > 1
             bw._workspace_key = key
 

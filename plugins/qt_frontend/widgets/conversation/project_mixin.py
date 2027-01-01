@@ -339,7 +339,7 @@ class ProjectMixin(ConversationHost):
 
         return UIPluginRegistry.get_instance().get_service("service.worktree-manager:worktree")
 
-    def _update_branch(self, *, after_turn=False):
+    def _update_branch(self, *, after_turn=False, workspace_roots=None):
         """门面：刷新分支标签（实现在 WorktreeService.update_branch）
 
         可能在 QTimer.singleShot 回调里被调用（轮次结束校准），窗口已销毁时直接返回。
@@ -348,6 +348,13 @@ class ProjectMixin(ConversationHost):
             return
         svc = self._worktree_service()
         if svc is not None:
+            if workspace_roots is not None:
+                try:
+                    svc.update_branch(self, workspace_roots=workspace_roots)
+                    return
+                except TypeError as exc:
+                    if "workspace_roots" not in str(exc):
+                        raise
             if after_turn:
                 try:
                     svc.update_branch(self, after_turn=True)

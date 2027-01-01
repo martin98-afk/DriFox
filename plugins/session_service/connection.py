@@ -432,6 +432,8 @@ class SessionViews:
                         if isinstance(result, dict) and result.get("status") == "activated":
                             result = {**result, "view_revision": self.versions.get(token, 0)}
                         sent, queued = result, None
+                    elif name == "is_session_pinned":
+                        sent, queued = bool(result), None
                     elif name == "commit_generated_title":
                         sent, queued = bool(result), False
                     else:
@@ -439,9 +441,9 @@ class SessionViews:
                             raise ValueError("无效的会话提交回执")
                         sent, queued = result
                 except Exception as error:
-                    settled(None if name == "activate_history" else False, error)
+                    settled(None if name in ("activate_history", "is_session_pinned") else False, error)
                 else:
-                    if name == "activate_history":
+                    if name in ("activate_history", "is_session_pinned"):
                         settled(sent, None)
                     else:
                         settled(sent, None, queued)
@@ -566,6 +568,9 @@ class SessionViews:
                 return False
             if sessions[index].session_id != expected:
                 return False
+        if name == "query_history_pinned":
+            settled, sid = args
+            return self._request("state", token, "is_session_pinned", (sid,), {}, settled=settled)
         if name == "submit_history_activation":
             settled, *payload = args
             client = self.clients[token]

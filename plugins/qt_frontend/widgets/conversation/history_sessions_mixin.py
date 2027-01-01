@@ -2049,7 +2049,9 @@ class HistorySessionMixin(ConversationHost):
         # 临时会话不落盘：切走前登记到窗口保留表，历史列表「最近」可显示并切回
         self._remember_temp_session(current_session)
         current_sid = str(getattr(current_session, "session_id", "") or self._current_session_id or "")
-        was_streaming = False if activation else (self._is_streaming or (current_sid and self._session_is_running(current_sid)))
+        was_streaming = bool(activation.get("previous_running")) if activation else (
+            self._is_streaming or (current_sid and self._session_is_running(current_sid))
+        )
         if self._is_streaming or self._ai_state != "idle":
             self._set_ai_state("idle")
             self._is_streaming = False
@@ -2089,10 +2091,22 @@ class HistorySessionMixin(ConversationHost):
         previous_frame = self._capture_session_frame(session_id) if current_sid else None
         # 离开旧会话：运行中会话驻留卡片树（切回零重建），否则走原销毁链
         if activation:
+            if activation.get("previous_saved") and current_session is not None:
+                current_session.pin_on_first_save = False
+                self._session_dirty = False
             self._reset_search_on_session_leave()
-            self._cache_current_session_cards(
-                previous_session=current_session, known_ids=activation.get("session_ids")
+            kept = self._keep_previous_session_tab(
+                running_hint=bool(activation.get("previous_running")),
+                stream_snapshot=activation.get("previous_worker_messages"),
+                known_ids=activation.get("session_ids"),
             )
+            if not kept:
+                self._cache_current_session_cards(
+                    previous_session=current_session, known_ids=activation.get("session_ids")
+                )
+            elif activation.get("previous_running"):
+                # 运行可能恰好在 Worker 回执和 UI 挂活动监听之间结束；异步对账一次。
+                QTimer.singleShot(0, lambda sid=current_sid: self._retire_kept_running_if_idle(sid))
         else:
             self._park_or_cache_current_session_cards()
 
@@ -2149,7 +2163,7 @@ class HistorySessionMixin(ConversationHost):
             if not context_bound:
                 self._release_inactive_session_messages()
             # 同步项目；默认项目跟随更新（下次启动落在该会话项目）
-            session_project = session_record.get("project", "默认项目") or "默认项目"
+            session_project = (activation.get("project") if context_bound else session_record.get("project")) or "默认项目"
             self._current_project = session_project
             base_state.set("current_project", session_project)
             if not context_bound:
@@ -2164,7 +2178,20 @@ class HistorySessionMixin(ConversationHost):
             # executor._workdir → 上下文 project_root/工具 cwd 串到旧项目，
             # 且发消息时 metadata["workdir"] 被写成旧项目目录（对齐
             # _apply_loaded_history 的同款同步）。
-            self._sync_working_directory()
+            if context_bound and "workdir" in activation:
+                # 执行端已提交项目、cwd 和会话；桌面仅应用投影并通知本地界面。
+                workdir = activation["workdir"]
+                previous_workdir = self._current_workdir.get(session_project)
+                self._current_workdir[session_project] = workdir
+                self._last_synced_wd_key = (session_project, workdir or None)
+                self._last_known_worktree = activation.get("worktree") or ""
+                if previous_workdir != workdir:
+                    self._rerender_welcome_card()
+                self._update_branch(workspace_roots=activation.get("workspace_roots"))
+                self._push_workbench_project(session_project, workdir)
+                self._publish_project_changed(session_project, workdir)
+            else:
+                self._sync_working_directory()
             # 工作目录定稿后再刷新托盘，避免插件先读到上个会话的路径。
             self._refresh_project_branch_style()
             # 🐛 修复（团队标记同步）：加载团队会话后必须恢复 _team_run_id /
@@ -2176,7 +2203,7 @@ class HistorySessionMixin(ConversationHost):
             self._ensure_team_session_start_hooks(restored)
             # 自动切换到该会话关联的 worktree（规则内聚在 WorktreeService.on_session_loaded）
             _wt_svc = self._worktree_service()
-            if _wt_svc is not None:
+            if _wt_svc is not None and not (context_bound and "workdir" in activation):
                 _wt_svc.on_session_loaded(self, session_record)
             self._display_current_session(
                 history_first_paint=True, prepared_history=prepared_history, previous_frame=previous_frame,

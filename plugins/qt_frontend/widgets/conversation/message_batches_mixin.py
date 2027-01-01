@@ -2511,7 +2511,7 @@ class MessageBatchMixin(ConversationHost):
                     continue
         return total
 
-    def _remember_session_card_cache_meta(self, session_id: str, has_widgets: bool) -> None:
+    def _remember_session_card_cache_meta(self, session_id: str, has_widgets: bool, *, known_ids=None) -> None:
         cache = self.__dict__.get("_session_card_cache")
         if cache is None or not session_id:
             return
@@ -2523,7 +2523,7 @@ class MessageBatchMixin(ConversationHost):
             "cached_at": time.time(),
         }
         try:
-            self._cleanup_session_card_cache()
+            self._cleanup_session_card_cache(known_ids=known_ids) if known_ids is not None else self._cleanup_session_card_cache()
         except Exception:  # noqa: BLE001
             pass
 
@@ -2565,6 +2565,7 @@ class MessageBatchMixin(ConversationHost):
         entry = (self.__dict__.get("_kept_session_tabs") or {}).get(sid)
         if entry is None or not entry.get("running"):
             return
+        entry["activity_revision"] = entry.get("activity_revision", 0) + 1
         # 推迟一拍：行移除后宿主还会尝试排队续发（新 run 可能立刻开始）。
         try:
             QTimer.singleShot(
@@ -2574,11 +2575,42 @@ class MessageBatchMixin(ConversationHost):
         except Exception:  # noqa: BLE001
             pass
 
-    def _retire_kept_running_if_idle(self, session_id: str) -> None:
+    def _retire_kept_running_if_idle(self, session_id: str, *, pinned_hint=None) -> None:
         entry = (self.__dict__.get("_kept_session_tabs") or {}).get(session_id)
         if entry is None or not entry.get("running"):
             return
-        if self._session_is_running(session_id):
+        if pinned_hint is None:
+            backend = self.__dict__.get("backend")
+            query = getattr(backend, "query_history_pinned", None)
+            if callable(query):
+                if entry.get("retire_pending"):
+                    return
+                entry["retire_pending"] = True
+                revision = entry.get("activity_revision", 0)
+                from weakref import ref
+
+                owner = ref(self)
+
+                def settled(pinned, error):
+                    host = owner()
+                    if host is None or host.__dict__.get("_is_destroyed"):
+                        return
+                    if (host.__dict__.get("_kept_session_tabs") or {}).get(session_id) is not entry:
+                        return
+                    entry.pop("retire_pending", None)
+                    if entry.get("activity_revision", 0) != revision:
+                        host._retire_kept_running_if_idle(session_id)
+                    elif error is None and pinned is False:
+                        host._retire_kept_running_if_idle(session_id, pinned_hint=False)
+
+                try:
+                    query(session_id, settled)
+                except Exception:  # noqa: BLE001
+                    entry.pop("retire_pending", None)
+                return
+            if self._session_is_running(session_id):
+                return
+        elif pinned_hint:
             return
         keep = self._load_tab_keep_secs()
         if keep <= 0:
@@ -2601,7 +2633,7 @@ class MessageBatchMixin(ConversationHost):
         timer.start(keep * 1000)
         entry["timer"] = timer
 
-    def _keep_previous_session_tab(self) -> bool:
+    def _keep_previous_session_tab(self, *, running_hint=None, stream_snapshot=None, known_ids=None) -> bool:
         """切走时保留当前会话的卡片 widget（多槽）。
 
         - 运行中会话（_session_is_running）：常驻，不设过期，可同时驻留多个。
@@ -2611,7 +2643,7 @@ class MessageBatchMixin(ConversationHost):
         if not self._displayed_session_id or not self.chat_layout.count():
             return False
         sid = self._displayed_session_id  # _take_chat_widgets 会置空它，先取
-        running = self._session_is_running(sid)
+        running = self._session_is_running(sid) if running_hint is None else running_hint
         if not running and keep <= 0:
             return False
         self._hook_kept_activity()
@@ -2656,14 +2688,17 @@ class MessageBatchMixin(ConversationHost):
             "full_range": self.__dict__.get("_history_drag_full", False),
             "window": (self._visible_batch_start, self._visible_batch_end),
             "running": running,
-            "stream_snapshot": self._capture_kept_stream_snapshot(sid) if running else None,
+            "stream_snapshot": (self._capture_kept_stream_snapshot(sid) if running_hint is None else stream_snapshot) if running else None,
             "active_card": active_card,
             "pending_lazy_cards": tuple(self._pending_lazy_cards),
         }
         # 占位登记随驻留树归档：当前会话上下文已不复用这些占位控件
         self._batch_placeholders = {}
         self._batch_placeholder_overhead = {}
-        self._remember_session_card_cache_meta(sid, has_widgets=True)
+        if known_ids is None:
+            self._remember_session_card_cache_meta(sid, has_widgets=True)
+        else:
+            self._remember_session_card_cache_meta(sid, has_widgets=True, known_ids=known_ids)
         # 状态重置段：与 _clear_chat_area 头部语义保持同步（widget 已由
         # _take_chat_widgets 摘出，这里只复位窗口状态，供新会话干净重建）
         self._visible_batch_start = 0

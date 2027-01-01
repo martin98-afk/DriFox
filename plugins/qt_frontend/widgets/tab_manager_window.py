@@ -7214,7 +7214,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 after_bind()
 
     def _submit_projected_history_activation(self, view, prepared, request, *, member=False):
-        """普通同项目历史进入有回执的能力池提交；同步插件入口仍走 _bind_session。"""
+        """普通历史（含跨项目、工作树与运行中会话）走有回执的能力池；同步插件入口仍走 _bind_session。"""
         if prepared is None or member:
             return False
         record = prepared[0]
@@ -7225,11 +7225,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         old = view.session_manager.get_current_session()
         if (
             old is None or old.is_temp or view.__dict__.get("_is_temp_scope")
-            or view.__dict__.get("_is_streaming") or view.__dict__.get("_session_dirty")
-            or view.__dict__.get("_team_run_id") or view.__dict__.get("_last_known_worktree")
-            or record.get("team_run_id") or record.get("worktree_path")
-            or (record.get("project") or "默认项目") != (view._current_project or "默认项目")
-            or view._load_tab_keep_secs() > 0
+            or getattr(old, "_empty_history_cleanup_pending", False)
+            or (view.__dict__.get("_is_streaming") and _waiting_for_submit(view))
+            or view.__dict__.get("_team_run_id")
+            or record.get("team_run_id")
         ):
             return False
 
@@ -7308,6 +7307,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             backend.activate_history_async(
                 request.session_id, expected_session_id=old.session_id, navigation=nonce,
                 ticket=record.get("_open_ticket"), settled=settled,
+                dirty=bool(view.__dict__.get("_session_dirty")),
+                pinned=getattr(old, "pin_on_first_save", False) is True,
+                workdir_hint=view.__dict__.get("_current_workdir", {}).get(record.get("project") or "默认项目"),
             )
         except Exception as exc:
             settled(None, exc)
