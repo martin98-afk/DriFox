@@ -280,6 +280,19 @@ def test_model_profiles_card_writes_through_two_argument_capability(qapp, monkey
     card._remove_profile(profiles[-1]["id"])
     assert len(json.loads(values["model_profiles"])) == 1
 
+    # 对话新增档案和修改开关时，设置卡应更新并保留用户手上的新建草稿。
+    card._start_add()
+    card._editor._id_edit.setText("draft")
+    latest = json.loads(values["model_profiles"])
+    latest.append(dict(id="audit", label="审查", description="审查代码", model="Demo:fast"))
+    values.update(tiered_models=True, model_profiles=json.dumps(latest))
+    before = len(writes)
+    card.sync_assistant_changes({"plugin_name": "system-subagent", "source": "assistant"})
+    assert len(writes) == before and card._enabled.isChecked()
+    assert card._editor._id_edit.text() == "draft"
+    assert card.reveal_setting("model_audit").currentData() == "Demo:fast"
+    assert [p["id"] for p in card._profiles] == [p["id"] for p in latest]
+
 
 def test_list_model_profiles_hides_models_and_respects_toggle():
     """工具侧只需 id/名称/场景；分级关闭时一律不给档案。"""

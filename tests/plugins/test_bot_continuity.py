@@ -968,3 +968,94 @@ def test_format_revisions_and_missing_material_keep_the_same_thread(bot, request
     act = bot.api.activity
     job = dict(id="new", activityId="old", targetId="chief", task=request_text, topicSource="automatic")
     assert not act.independent_result(job, [dict(activityId="old", who="User", text="汇总周报"), {}], reply)
+
+
+@pytest.mark.skipif(servo_host_path() is None, reason="需要构建 drifox-servo-host")
+def test_repeated_empty_status_can_be_reanswered_from_the_main_chat(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    b = c.primary
+    question = "整理我当前软件的架构"
+    old = _exchange(c, question, bot.tool_reply.NOTICE)
+    again = _exchange(c, question, bot.tool_reply.NOTICE, old["id"])
+    saved = c.primary["chat"].copy()
+    for j in (old, again):
+        j.update(toolCalls=0, topicSource="automatic", at=saved[0]["at"])
+    c.store._saved_replies = bot.tool_reply.SavedReplies(c.data)
+    asked = []
+
+    def stream(cfg, messages, tools, *_):
+        asked.append([m["content"] for m in messages[1:]])
+        yield StreamEvent("content_delta", text="入口是 main.py，模型由运行时调用。")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    chat = bot.webview.Chat()
+    chat.resize(880, 680)
+    qtbot.addWidget(chat)
+    chat.show()
+    wait_web(qtbot, chat)
+
+    def js(code):
+        return evaluate(qtbot, chat, "const $=s=>root.querySelector(s),all=s=>[...root.querySelectorAll(s)];" + code)
+
+    assert not asked
+    assert js("return all('#transcript .bt-urow').length===1 && all('[data-reanswer]').length===1")
+    assert js("return !$('#transcript').innerText.includes('上次未能生成总结')")
+    assert js("return $('[data-reanswer]').textContent") == "重新回答"
+    js("$('[data-reanswer]').click();return true")
+    qtbot.waitUntil(lambda: bool(asked) and not c.active)
+    qtbot.waitUntil(lambda: bool(js("return $('#transcript').innerText.includes('main.py')")))
+    assert asked == [[question]]
+    assert js("return all('#transcript .bt-urow').length===1 && !$('#transcript .dri-system')")
+    assert c.data["jobs"][-1]["recoveryOf"] == again["id"]
+    assert c.primary["chat"][:4] == saved and len(c.primary["chat"]) == 6
+    assert json.loads(c.store.path.read_bytes())["bots"][0]["chat"][1]["text"] == bot.tool_reply.NOTICE
+    js("$('.dri-activity-link').click();return true")
+    qtbot.waitUntil(lambda: bool(js("return all('#transcript .bt-urow').length===3")))
+    assert not js("return !!$('[data-reanswer]')")
+
+
+def test_no_fast_reanswer_after_tools_or_when_a_newer_result_exists(bot):
+    c = bot.controller()
+    old = _exchange(c, "回顾项目", bot.tool_reply.NOTICE)
+    later = _exchange(c, "再看下", bot.tool_reply.NOTICE, old["id"])
+    later["toolCalls"] = 1
+    later["topicSource"] = "automatic"
+    c.store._saved_replies = bot.tool_reply.SavedReplies(c.data)
+    assert "canReanswer" not in c.api.web_state("team.state")
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_reanswer_keeps_the_attempts_but_separates_an_unrelated_automatic_activity(bot, qtbot, monkeypatch, pinned):
+    c = bot.controller()
+    b = c.primary
+    first = _exchange(c, "清理当前电脑垃圾", "已列出分档。")
+    task = "整理我当前软件的架构"
+    a = _exchange(c, task, bot.tool_reply.NOTICE, first["id"])
+    z = _exchange(c, task, bot.tool_reply.NOTICE, first["id"])
+    for j in (a, z):
+        j.update(
+            toolCalls=0,
+            topicSource="selected" if pinned else "automatic",
+            at=b["chat"][0]["at"],
+            activityTitle=first["activityTitle"],
+        )
+    c.store._saved_replies = bot.tool_reply.SavedReplies(c.data)
+
+    def stream(cfg, messages, *_):
+        assert messages[-1]["content"] == task
+        yield StreamEvent("content_delta", text="入口是 main.py，由它启动插件管理器和主窗口。")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    c.api.invoke("team.recovery", dict(action="retry", jobId=z["id"], confirm=True))
+    qtbot.waitUntil(lambda: not c.active)
+    current = c.data["jobs"][-1]
+    assert current["status"] == "completed"
+    topic = first["id"] if pinned else a["id"]
+    assert current["activityId"] == topic
+    assert {row["activityId"] for row in b["chat"][2:]} == {topic}
+    assert {j["activityId"] for j in (a, z, current)} == {topic}
+    assert current["activityTitle"] == (first["activityTitle"] if pinned else task)
+    assert first["activityTitle"] == "清理当前电脑垃圾"
+    assert not any(r["activityId"] != first["id"] for r in b["chat"][:2])
+    stored = json.loads(c.store.path.read_bytes())["bots"][0]["chat"]
+    assert stored[3]["text"] == stored[5]["text"] == bot.tool_reply.NOTICE

@@ -12,7 +12,7 @@
 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtGui import QColor
-from PyQt5.QtWidgets import QHBoxLayout, QPushButton, QVBoxLayout
+from PyQt5.QtWidgets import QHBoxLayout, QPushButton, QScrollArea, QVBoxLayout
 from ..qt.controls import BodyLabel, LineEdit, PrimaryPushButton, PushButton
 from ..qt.dialogs import MaskDialogBase
 from ..qt.config import themeColor
@@ -114,8 +114,11 @@ class ConfirmDialog(MaskDialogBase):
         confirm_text: str = "确认",
         cancel_text: str = "取消",
         parent=None,
+        *,
+        fit_parent: bool = False,
     ):
         super().__init__(parent)
+        self._body_scroll = QScrollArea(self.widget) if fit_parent else None
         self._init_ui(title, content, confirm_text, cancel_text)
 
     def _init_ui(self, title: str, content: str, confirm_text: str, cancel_text: str):
@@ -147,7 +150,16 @@ class ConfirmDialog(MaskDialogBase):
             f"color: {Colors.TEXT_PRIMARY}; background: transparent; "
             f"{get_font_family_css()} {font_size_css(13)}; line-height: 1.6;"
         )
-        layout.addWidget(content_label)
+        if self._body_scroll is None:
+            layout.addWidget(content_label)
+        else:
+            scroll = self._body_scroll
+            scroll.setStyleSheet("QScrollArea {border: none; background: transparent;}")
+            scroll.viewport().setAutoFillBackground(False)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            scroll.setWidget(content_label)
+            content_label.setAutoFillBackground(False)
+            layout.addWidget(scroll)
         layout.addSpacing(20)
 
         # 按钮行
@@ -220,6 +232,23 @@ class ConfirmDialog(MaskDialogBase):
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
+        if self._body_scroll is not None:
+            # 侧栏内的确认框只滚动说明，保留标题和操作按钮。
+            scroll = self._body_scroll
+            layout = self.widget.layout()
+            width = max(1, min(self.DEFAULT_MAX_WIDTH, self.width() - 24))
+            self.widget.setMinimumWidth(min(self.DEFAULT_WIDTH, width))
+            scroll.setFixedHeight(0)
+            fixed = layout.heightForWidth(width)
+            available = max(1, min(self.DEFAULT_MAX_HEIGHT, self.height() - 24) - fixed)
+            margins = layout.contentsMargins()
+            text_width = max(1, width - margins.left() - margins.right())
+            label = scroll.widget()
+            if label.heightForWidth(text_width) > available:
+                text_width = max(1, text_width - scroll.verticalScrollBar().sizeHint().width())
+            label.resize(text_width, label.heightForWidth(text_width))
+            scroll.setFixedHeight(min(available, label.height()))
+            self.widget.resize(width, fixed + scroll.height())
         self._center_widget()
 
 

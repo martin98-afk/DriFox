@@ -6,6 +6,7 @@ import threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -58,12 +59,18 @@ def test_first_show_decodes_local_avatars_without_inlining_panel(bot, qtbot, mon
     side.show()
     wait_web(qtbot, side)
     qtbot.waitUntil(
-        lambda: bool(evaluate(qtbot, side, """
+        lambda: bool(
+            evaluate(
+                qtbot,
+                side,
+                """
             const images = [...root.querySelectorAll('img.bt-raster')];
             return ['01.png', 'custom-079.webp'].every(name => images.some(
                 image => image.src.endsWith('/assets/avatars/' + name) && image.naturalWidth === 256
             ));
-        """))
+        """,
+            )
+        )
     )
     assert sizes and max(sizes) < 64 * 1024
 
@@ -202,7 +209,9 @@ def test_collapse_toggle_keeps_avatar_nodes(bot, qtbot):
     qtbot.waitUntil(
         lambda: bool(
             evaluate(
-                qtbot, side, "return !!root.querySelector('.bt-tile .bt-mark') && !!root.querySelector('.pi-section-toggle')"
+                qtbot,
+                side,
+                "return !!root.querySelector('.bt-tile .bt-mark') && !!root.querySelector('.pi-section-toggle')",
             )
         )
     )
@@ -1379,6 +1388,7 @@ def test_fetch_local_preview(bot, qtbot, monkeypatch, fmt):
 
         assert not hasattr(bot.api.hosttools.available("preview")["webfetch"][1], "impl")
         entry = ToolRegistry.get_instance().get("webfetch")
+        assert entry is not None and entry.impl is not None
         monkeypatch.setitem(entry.impl.__globals__, "_tinyfish_fetch", lambda *a: pytest.fail("本机链接不应提交给远端"))
         try:
             assert c.start(b, "查看本机预览")
@@ -3137,7 +3147,7 @@ def test_web_reference_shares_only_confirmed_excerpt(bot, qtbot, monkeypatch):
     assert "交付物正文" in histories[-1] and "已更新的原文" not in histories[-1]
 
 
-def review_room(bot):
+def review_room(bot) -> dict[str, Any]:
     c = bot.controller()
     people = [c.current, *(bot.store.new_bot(name) for name in ("文档", "分析", "核查"))]
     c.data["bots"] = people

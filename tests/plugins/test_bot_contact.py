@@ -145,33 +145,45 @@ def test_empty_team_does_not_invent_contacts(bot, monkeypatch, qtbot):
     assert not c.data["jobs"][-1].get("autoTeam")
 
 
-def test_followup_to_member_receipt_or_independent_code_task(bot,qtbot,monkeypatch):
+def test_followup_to_member_receipt_or_independent_code_task(bot, qtbot, monkeypatch):
     c = _team(bot)
     captured = []
-    def stream(cfg,messages,tools,*_):
-        if cfg["模型名称"]=="Chief":
+
+    def stream(cfg, messages, tools, *_):
+        if cfg["模型名称"] == "Chief":
             captured.append(messages)
-            yield StreamEvent("content_delta",text="# DriFox 当前架构梳理\n\nDriFox 是一个桌面 AI 智能体工作台，入口在 main.py，业务通过插件注册。")
+            yield StreamEvent(
+                "content_delta",
+                text="# DriFox 当前架构梳理\n\nDriFox 是一个桌面 AI 智能体工作台，入口在 main.py，业务通过插件注册。",
+            )
         else:
-            yield StreamEvent("content_delta",text="你好，已经收到你的问候。")
-    monkeypatch.setattr(bot.model,"stream",stream)
-    send(c,"和其他智能体打招呼")
-    qtbot.waitUntil(lambda:not c.active)
-    first=c.data["jobs"][-1]
+            yield StreamEvent("content_delta", text="你好，已经收到你的问候。")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    send(c, "和其他智能体打招呼")
+    qtbot.waitUntil(lambda: not c.active)
+    first = c.data["jobs"][-1]
     assert "noTools" not in c.primary["chat"][0]
     for query in ("整理他们的回复", "刚才他们说了什么？", "请给我分析一下 leader 的回答"):
-        assert bot.api.activity.related(c.data["jobs"],query,rows=c.primary["chat"]) == first
-    second=send(c,"整理我当前软件的架构")
-    qtbot.waitUntil(lambda:not c.active)
-    assert first["activityId"]!=second["activityId"]==c.data["jobs"][-1]["activityId"]
-    assert len(captured)==1 and "收到 3 位成员" in str(captured[0])
-    assert c.data["jobs"][-1]["activityTitle"]=="整理我当前软件的架构"
+        assert bot.api.activity.related(c.data["jobs"], query, rows=c.primary["chat"]) == first
+    second = send(c, "整理我当前软件的架构")
+    qtbot.waitUntil(lambda: not c.active)
+    assert first["activityId"] != second["activityId"] == c.data["jobs"][-1]["activityId"]
+    assert len(captured) == 1 and "收到 3 位成员" in str(captured[0])
+    assert c.data["jobs"][-1]["activityTitle"] == "整理我当前软件的架构"
 
 
 def test_repeated_chinese_word_only_in_report_cannot_join_unrelated_work(bot):
-    act=bot.api.activity
-    job=dict(id="new",activityId="old",targetId="chief",task="整理我当前软件的架构",topicSource="automatic",activityTitle="和其他智能体打招呼")
-    rows=[dict(activityId="old",who="User",text="和其他智能体打招呼"),dict(who="User",text=job["task"])]
-    summary="DriFox 当前架构梳理。DriFox 是桌面 AI 智能体工作台，入口在 main.py，业务通过插件注册。"
-    assert act.independent_result(job,rows,summary)
-    assert not act.independent_result(dict(job,task="整理他们的回复和架构建议"),rows,summary)
+    act = bot.api.activity
+    job = dict(
+        id="new",
+        activityId="old",
+        targetId="chief",
+        task="整理我当前软件的架构",
+        topicSource="automatic",
+        activityTitle="和其他智能体打招呼",
+    )
+    rows = [dict(activityId="old", who="User", text="和其他智能体打招呼"), dict(who="User", text=job["task"])]
+    summary = "DriFox 当前架构梳理。DriFox 是桌面 AI 智能体工作台，入口在 main.py，业务通过插件注册。"
+    assert act.independent_result(job, rows, summary)
+    assert not act.independent_result(dict(job, task="整理他们的回复和架构建议"), rows, summary)

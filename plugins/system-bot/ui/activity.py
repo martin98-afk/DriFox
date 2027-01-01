@@ -2,7 +2,7 @@
 
 import json
 import re
-from itertools import islice
+from itertools import chain, islice
 
 from . import recall, tool_reply
 from .memory import _terms, preference
@@ -653,6 +653,41 @@ def label_work(job, target, data, title, needs_input, new_activity):
         job["needsInput"] = needs_input
     if title or needs_input:
         job.pop("chatOnlyTurn", None)
+
+
+def label_reanswered(job, target, data):
+    """显式重试成功后，只把同一目标连续的空答复与新交付一起归档。"""
+    if not job.get("recoveryOf") or job.get("needsInput") or job.get("scheduleId"):
+        return
+    task = job["task"].strip()
+    if not _INDEPENDENT.match(task) or _CONTEXT.search(task) or _LAST_REPLY.search(task) or _STEER.search(task):
+        return
+    words = _terms(task[:512]) - COMMON_TERMS
+    if len(words) < 5 or _overlap(words, job.get("activityTitle", "")) >= 2:
+        return
+    attempts = [job]
+    for prior in reversed(data["jobs"]):
+        if prior is job or prior.get("targetId") != target["id"]:
+            continue
+        if (
+            prior.get("activityId") != job["activityId"]
+            or not provisional(prior)
+            or prior.get("attention") != tool_reply.NO_ANSWER
+            or prior.get("task", "").strip() != task
+            or prior.get("toolCalls")
+            or prior.get("directIds")
+        ):
+            break
+        attempts.append(prior)
+    if len(attempts) < 3 or attempts[1]["id"] != job["recoveryOf"]:
+        return
+    key = attempts[-1]["id"]
+    moved = {j["id"] for j in attempts}
+    for item in attempts:
+        item.update(activityId=key, activityTitle=title(task))
+    for row in chain(lines(target), data["questions"], data["views"]):
+        if row.get("runId") in moved:
+            row["activityId"] = key
 
 
 def note_outcome(job, replies):

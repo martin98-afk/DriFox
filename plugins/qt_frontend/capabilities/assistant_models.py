@@ -211,7 +211,9 @@ def inventory(cfg, plugin, query, page, scope, *, snapshot=None):
         result["app"] = _provider_summary(cfg)
     result["revision"] = store.revision()
     if plugin == "system-subagent" and "model_profiles" in store.values.get(plugin, {}):
-        result["add_profile"] = "新增等级用 manage_settings(plugin=system-subagent,key=add_model_profile,profile=新ID,label=名称,description=用途,expected=本次revision,value=候选原值或空串)。分级开关 tiered_models 独立控制。"
+        result["add_profile"] = (
+            "新增等级用 manage_settings(plugin=system-subagent,key=add_model_profile,profile=新ID,label=名称,description=用途,expected=本次revision,value=候选原值或空串)。分级开关 tiered_models 独立控制。"
+        )
     result["change"] = (
         "多页时先按 next 查全，确认各页 revision 一致。查目标用 drifox_settings(scope=model_options,query=供应商和模型名)。"
         "明确要求全部统一时用 manage_settings(key=plugin_models,expected=本次 revision,value=候选原值)，"

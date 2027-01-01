@@ -702,6 +702,7 @@ class Controller(QObject):
         if status == "completed" and turn.job.get("activityId"):
             replies = [r for r in lines(target) if r.get("runId") == turn.job["id"] and r.get("botId")]
             activity.note_outcome(turn.job, replies)
+            activity.label_reanswered(turn.job, target, self.data)
         if status != "completed" and turn.job.get("activityId"):
             turn.job.pop("needsInput", None)
             for queued, user in list(self.queue):

@@ -13,6 +13,7 @@ from .recovery import ISSUES, blocked, receipt, resume_plan, segment
 from .services import Services, latest_matches
 from .store import line, lines, normalize, now, uid, write_json
 from .teamwork import direct_members
+from .tool_reply import NO_ANSWER
 from .turn import Turn
 
 global_cards = use("service.qt_frontend:global_card_controller")
@@ -101,9 +102,18 @@ class Api(Services):
                 job["needsInput"] = True
             job["persisted"] = True
             job.setdefault("task", "")
-        state["primaryNeedsInput"] = any(
-            job.get("needsInput") for job in activity.latest_jobs(state["jobs"], state["primaryId"])
-        )
+        latest = list(activity.latest_jobs(state["jobs"], state["primaryId"]))
+        state["primaryNeedsInput"] = any(job.get("needsInput") for job in latest)
+        reanswer = {
+            j["id"]
+            for j in latest
+            if blocked(j)
+            and j["attention"] == NO_ANSWER
+            and not j.get("dismissed")
+            and not j.get("scheduleId")
+            and not j.get("toolCalls")
+            and not j.get("directIds")
+        }
         state["reviewActivities"] = [
             self.c.active[k].job["activityId"]
             for k, q in self.c.pending.items()
@@ -130,9 +140,11 @@ class Api(Services):
                     row.get("attachments") or row.get("toolEvents") or "](" in row.get("text", "")
                 ):
                     assets = delivery.files(row)
+                empty = row.get("text") == NO_ANSWER and row.get("botId") == state["primaryId"] and row.get("runId")
                 if borrowed:
                     if not (
-                        assets
+                        empty
+                        or assets
                         or row.get("recoveryId")
                         or "suggestMemory" in row
                         or "aside" in row
@@ -142,6 +154,10 @@ class Api(Services):
                     row = rows[i] = row.copy()
                     if row.get("toolEvents"):
                         row["toolEvents"] = [event.copy() for event in row["toolEvents"]]
+                if empty:
+                    row["unanswered"] = True
+                    if empty in reanswer:
+                        row["canReanswer"] = True
                 if assets:
                     row["deliveries"] = assets
                 if row.get("recoveryId") in recoverable and row.get("recoveryId"):

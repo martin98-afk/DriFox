@@ -12,7 +12,7 @@ def _profile_document(raw):
     # 保留外层结构、顺序及未知字段。禁止用 SDK 兜底生成的四档覆盖损坏原文。
     try:
         doc = json.loads(raw) if raw else []
-    except (ValueError, TypeError):
+    except ValueError, TypeError:
         raise ValueError("子代理档案格式异常，请在设置页核对") from None
     rows = doc.get("profiles", doc.get("items")) if isinstance(doc, dict) else doc
     if not isinstance(rows, list):
@@ -29,7 +29,11 @@ def _profile_document(raw):
 def add_profile(cfg, plugin, profile, label, description, expected, value):
     from drifox_zero.sdk import MODEL_TIERS, normalize_model_profiles
 
-    if plugin != "system-subagent" or not isinstance(profile, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,47}", profile):
+    if (
+        plugin != "system-subagent"
+        or not isinstance(profile, str)
+        or not re.fullmatch(r"[a-z][a-z0-9_-]{0,47}", profile)
+    ):
         raise ValueError("子代理档案 ID 须以小写字母开头，可含小写字母、数字、下划线和短横线，最长 48 字符")
     for text, limit in ((label, 80), (description, 240)):
         if not isinstance(text, str) or not text.isprintable() or text != text.strip() or len(text) > limit:
@@ -50,17 +54,27 @@ def add_profile(cfg, plugin, profile, label, description, expected, value):
         raise ValueError("档案 ID 已存在，请选择不同 ID 或修改原档案")
     rows.append(dict(id=profile, label=label or profile, description=description, model=value))
     raw = json.dumps(doc, ensure_ascii=False)
-    if config_schemas.get(plugin) is not schema or not snapshot.store.set_values(plugin, {"model_profiles":raw}, expected=old):
+    if config_schemas.get(plugin) is not schema or not snapshot.store.set_values(
+        plugin, {"model_profiles": raw}, expected=old
+    ):
         raise RuntimeError("未能保存子代理档案，请重新查询")
     if snapshot.store.get(plugin, "model_profiles") != raw:
         raise RuntimeError("档案回读不一致，请重新查询")
-    event_bus().publish("plugin.config.changed", plugin_name=plugin, key="model_profiles", keys=("model_profiles",), source="assistant")
+    event_bus().publish(
+        "plugin.config.changed", plugin_name=plugin, key="model_profiles", keys=("model_profiles",), source="assistant"
+    )
     after = models.inventory(cfg, plugin, "", None, "models")
     row = next((r for r in after["items"] if r.get("profile") == profile), None)
     if not row or row.get("value") != value:
         raise RuntimeError("未能核实新增档案，请重新查询")
-    return dict(added=row, revision=after["revision"], verified=1,
-                effect="可用 model_profile 指定新档案" if row["tiered_models"] else "档案已保存，分级仍关闭。用户要求启用时另改 key=tiered_models，expected=false，value=true，使用布尔值")
+    return dict(
+        added=row,
+        revision=after["revision"],
+        verified=1,
+        effect="可用 model_profile 指定新档案"
+        if row["tiered_models"]
+        else "档案已保存，分级仍关闭。用户要求启用时另改 key=tiered_models，expected=false，value=true，使用布尔值",
+    )
 
 
 def _profiles(schema, old, updates, changes):

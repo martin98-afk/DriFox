@@ -142,6 +142,14 @@ def inspect_settings(*, scope="auto", plugin="", query="", page=1):
         raise ValueError("请使用正整数页码")
     cfg = base_settings()
     query = query.strip().casefold()
+    if (
+        not plugin
+        and scope in ("auto", "plugins", "models")
+        and re.search(
+            r"子(?:代理|智能体).{0,8}(?:等级|分级|档案|档位)|(?:等级|分级|档案|档位).{0,8}子(?:代理|智能体)", query
+        )
+    ):
+        plugin, scope = "system-subagent", "models"
     if scope == "model_options":
         data = assistant_models.options(cfg, query, page)
     elif scope == "models" or assistant_models.model_query(query):

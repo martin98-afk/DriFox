@@ -409,7 +409,7 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
           && !run.job.scheduleCreated && (run.job.status === "completed" || live(run.job))) {
         messageIndex.set(row.id, row);
       }
-      if (!run.hasReply && row.who !== "User" && row.who !== "System" && !delegated(row)) {
+      if (!run.hasReply && !row.unanswered && row.who !== "User" && row.who !== "System" && !delegated(row)) {
         run.hasReply = true;
         if (lastTopic !== run.id && !run.job.chatOnlyTurn) leading.add(row.id);
         lastTopic = run.id;
@@ -418,15 +418,25 @@ window.createBotActivity = function ({app, $, el, icon, avatar, invoke, refresh,
     }
     // 没有产出就停止或被拒的请求，重试后只在活动详情保留原始记录。
     // 有任何正文、工具操作或分工时都保留，避免隐去已完成的部分。
-    for (const {job, rows} of byRun.values()) {
-      if (!job.recoveryOf) continue;
-      const previous = byRun.get(job.recoveryOf);
+    let preceding;
+    for (const run of byRun.values()) {
+      const {job, rows} = run;
+      const previous = job.recoveryOf ? byRun.get(job.recoveryOf) : preceding;
+      preceding = run;
       const old = previous?.job;
-      if (!old?.dismissed || old.toolCalls || old.activityId !== job.activityId) continue;
+      if (!old || old.toolCalls || old.activityId !== job.activityId) continue;
       const original = previous.rows.find(row => row.who === "User");
-      if (!original || original.text !== rows.find(row => row.who === "User")?.text) continue;
+      const user = rows.find(row => row.who === "User");
+      if (!original || !user || original.text !== user.text) continue;
+      if (job.recoveryOf) {
+        if (!old.dismissed) continue;
+      } else {
+        // 旧版可能把空结果原样写入数次。只在主对话折叠相邻、无附件和无操作的重复尝试。
+        if (!previous.rows.some(row => row.unanswered) || old.directIds?.length ||
+            [original, user].some(row => row.attachments?.length || row.references?.length || row.replyTo)) continue;
+      }
       if (previous.rows.some(row => row.who !== "User" && row.who !== "System" &&
-          (row.text || row.toolEvents?.length || row.assignments?.length || row.updates?.length))) continue;
+          ((!row.unanswered && row.text) || row.toolEvents?.length || row.assignments?.length || row.updates?.length))) continue;
       replaced.add(old.id);
     }
     for (const plan of getState().upcoming || []) {

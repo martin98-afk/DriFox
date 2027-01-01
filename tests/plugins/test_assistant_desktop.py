@@ -108,7 +108,9 @@ def test_plugin_discovery_commit_notify_and_live_form(env, qtbot):
     for key, old, new in (("wave", True, False), ("fps", 12, 24), ("title", "Hello", "你好"), ("color", "red", "blue")):
         result = service.configure(plugin=plugin, key=key, expected=old, value=new)
         assert result["changed"] and result["value"] == new
-        bus.publish.assert_called_with("plugin.config.changed", plugin_name=plugin, key=key, keys=(key,), source="assistant")
+        bus.publish.assert_called_with(
+            "plugin.config.changed", plugin_name=plugin, key=key, keys=(key,), source="assistant"
+        )
     assert not form._rows["wave"].isChecked() and form._rows["fps"].value() == 24
     assert form._rows["title"].text() == "你好" and store.get(plugin, "color") == "blue"
     assert not service.configure(plugin=plugin, key="fps", expected=24, value=24)["changed"]
@@ -323,6 +325,39 @@ def test_bulk_checks_every_page_and_skips_no_profiles(model_config):
     result = service.configure(key="plugin_models", expected=current["revision"], value="MiniMax:DeepSeek-Flash")
     assert result["verified"] == current["total"] == 39
     assert store.get("many", "model_33") == "MiniMax:DeepSeek-Flash"
+
+
+def test_add_profile_preserves_metadata_and_switch(model_config):
+    cfg, store, profiles = model_config
+    name = "system-subagent"
+    inventory = service.inspect_settings(scope="models", plugin=name)
+    assert service.inspect_settings(query="子代理等级")["revision"] == inventory["revision"]
+    params = dict(
+        plugin=name,
+        key="add_model_profile",
+        expected=inventory["revision"],
+        value="MiniMax:DeepSeek-Flash",
+        label="编码",
+        description="前端实现",
+        profile="coding",
+    )
+    before = store.get(name, "model_profiles")
+    for override in (dict(value="Demo:bad"), dict(profile="top"), dict(profile="bad id"), dict(expected="")):
+        with pytest.raises(ValueError):
+            service.configure(**(params | override))
+        assert store.get(name, "model_profiles") == before
+    receipt = service.configure(**params)
+    assert receipt["added"]["profile"] == "coding" and not receipt["added"]["tiered_models"]
+    stored = json.loads(store.get(name, "model_profiles"))
+    assert stored["profiles"].pop() == dict(id="coding", label="编码", description="前端实现", model=params["value"])
+    assert stored == profiles
+    with pytest.raises(ValueError):
+        service.configure(**(params | dict(profile="another")))
+    assert not store.get(name, "tiered_models")
+    cfg.ai_capability_management.value = False
+    assert "add_profile" not in service.inspect_settings(scope="models", plugin=name)
+    with pytest.raises(PermissionError):
+        service.configure(**params)
 
 
 def test_individual_profile_and_plugin_scope(model_config):

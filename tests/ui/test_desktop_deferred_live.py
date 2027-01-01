@@ -260,12 +260,38 @@ def test_model_discovers_model_settings_without_files(desktop_case, send_model):
         assert any(term in answer.casefold() for term in labels), labels
 
 
+def test_deferred_add_profile_and_enable(desktop_case):
+    _, dispatch, _, _ = desktop_case
+    name = "system-subagent"
+    ok, output = dispatch("drifox_settings", dict(scope="models", plugin=name))
+    assert ok
+    args = dict(
+        plugin=name,
+        key="add_model_profile",
+        profile="coding",
+        label="编码",
+        expected=json.loads(output)["revision"],
+        value="MiniMax:DeepSeek-Flash",
+    )
+    ok, output = dispatch("tool_execute", dict(tool_name="manage_settings", arguments=args))
+    assert ok and json.loads(output)["added"]["tiered_models"] is False, output
+    args = dict(plugin=name, key="tiered_models", expected=False, value=True)
+    ok, output = dispatch("tool_execute", dict(tool_name="manage_settings", arguments=args))
+    assert ok, output
+    _check_profile()
+
+
 @pytest.mark.skipif(os.getenv("DRIFOX_DESKTOP_LIVE") != "1", reason="需显式开启真实模型测试")
 def test_model_adds_subagent_profile(desktop_case, send_model):
     tools, dispatch, trace, _ = desktop_case
-    _ask(send_model, tools, dispatch, trace,
-         "给子代理加一个新等级，ID 是 coding，名称叫编码，适合前端实现，用 MiniMax 的 DeepSeek Flash。"
-         "开启按任务难度分级，原来四档保持不变，直接设置好并核对。")
+    _ask(
+        send_model,
+        tools,
+        dispatch,
+        trace,
+        "给子代理加一个新等级，ID 是 coding，名称叫编码，适合前端实现，用 MiniMax 的 DeepSeek Flash。"
+        "开启按任务难度分级，原来四档保持不变，直接设置好并核对。",
+    )
     assert trace.count("manage_settings") >= 2
     assert not {"read", "grep", "glob", "bash", "write", "edit"}.intersection(trace)
     _check_profile()

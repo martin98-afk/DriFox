@@ -1665,10 +1665,26 @@
             rows.add(line, wrap2);
             continue;
           }
-          if (line.who === "System" && !line.botId) {
+          if (line.unanswered || (line.who === "System" && !line.botId)) {
             const note = el("div", line.text, "dri-system");
             note.dataset.lineId = line.id;
             note.setAttribute("role","status");
+            if (line.canReanswer && activity?.enabled()) {
+              const retry = el("button", "重新回答", "dri-action");
+              retry.type = "button";
+              retry.dataset.reanswer = line.runId;
+              retry.title = "使用当前模型重新处理这条请求";
+              retry.onclick = async () => {
+                if (retry.disabled) return;
+                retry.disabled = true;
+                try {
+                  await call("team.recovery", {action:"retry", jobId:line.runId, confirm:true});
+                  await refresh();
+                  transcriptNavigation.latest();
+                } catch { retry.disabled = false; }
+              };
+              note.append(retry);
+            }
             if (line.canRecover && line.modelIssue && activity?.enabled()) {
               const pick = el("button", "换模型重试", "dri-action");
               pick.type = "button";
