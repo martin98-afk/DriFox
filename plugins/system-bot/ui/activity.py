@@ -68,6 +68,9 @@ _NEW = re.compile(
     r"^(?:另一个(?:任务|话题|项目)|另一件事|另起|新任务|换个(?:话题|任务)|还有一件事|new (?:topic|task)\b)", re.I
 )
 _ADDITIONAL = re.compile(r"^(?:另外|再帮我|顺便|同时|还有个|also\b|separately\b)", re.I)
+_LAST_REPLY = re.compile(
+    r"刚才|刚刚|上一(?:轮|条)|上面(?:那|的)|\b(?:previous|last) (?:answer|reply|message|response)\b", re.I
+)
 _REPLACE_FILE = re.compile(
     r"^(?:请|帮我)?(?:继续|接着|还是|补充|再加|再看|追加|改用|换成|用这.{0,6}(?:替换|更新|重做|重算)|"
     r"对比|和上|跟上|刚才|上次|这是你要|按这.{0,6}(?:改|重)|continue\b|replace\b|compare\b)",
@@ -327,8 +330,10 @@ def related(jobs, text, requested="", rows=(), materials=None):
         score = _overlap(words, topic)
         if score >= 2 and score > high:
             best, high = runs[0], score
-    if additional and not best:
-        return None
+    # “另外”也可能是在补充要求。先看明确的回指、材料及答复里新出现的专名。
+    if additional and not best and _LAST_REPLY.search(query):
+        if previous := next((runs[0] for runs in recent.values() if runs[0]["status"] == "completed"), None):
+            return previous
     # 最近一次交付仍在等待选择时，主对话直接承接。无需枚举序号、答案或同音字。
     if rows and not additional and not recall.explicit_reference(query) and not _INDEPENDENT.match(query):
         if latest.get("status") == "completed" and not latest.get("resolved"):
@@ -352,6 +357,8 @@ def related(jobs, text, requested="", rows=(), materials=None):
         return match
     if prior := _from_replies(recent, rows, words, query):
         return prior
+    if additional:
+        return None
     if len(query) <= 48 and re.search(r"(?:[呢吗么？?]|多少|几点|哪里|哪个|哪天|多久|几位)$", query):
         # 简短的时间、数量、地点追问可能只与附件中的一个词重叠。只沿用最近一项材料。
         upload = next(

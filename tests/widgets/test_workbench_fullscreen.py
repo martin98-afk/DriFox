@@ -60,7 +60,9 @@ def test_fullscreen_toggle(tm_window, add_chat, qtbot):
 
     tm_window.toggle_workbench_fullscreen()
     sizes = tm_window._splitter.sizes()
-    assert sizes[1] <= 1, f"对话区应让位，实际 {sizes}"
+    assert tm_window._chat_frame.isHidden()
+    assert tm_window._splitter.handle(1).isHidden()
+    assert sizes[1] == 0
     assert sizes[2] == sum(sizes) - sizes[0] - sizes[1], f"工作台应吃掉对话区，实际 {sizes}"
     assert abs(sizes[0] - left_before) <= 1, f"左栏宽度不得变化 {left_before}->{sizes[0]}"
     assert btn.text() == "退出全屏"
@@ -111,10 +113,27 @@ def test_fullscreen_chat_tab_tracks_view_and_returns_to_chat(tm_window, add_chat
     chat._ai_state = "streaming"
     chat.ai_state_changed.emit(chat._ai_state)
     assert scroll.value() == 0
+    arrow = panel._chat_exit_button
+    assert tab.geometry().right() < arrow.x() < panel._tab_scroll.x()
     qtbot.mouseClick(tab, Qt.LeftButton)
-    assert not tm_window.is_workbench_fullscreen() and tab.isHidden()
-    assert tm_window._splitter.sizes()[1] > 1
+    qtbot.wait(40)
+    assert tm_window.is_workbench_fullscreen() and tab.isVisible()
+    assert chat.isVisible() and tm_window._workbench_frame.isHidden()
+    assert panel._stack.isHidden() or not panel._stack.isVisible()
+    assert tab._active and not any(b._active for b in panel._tab_buttons)
+    assert not panel._indicator_ctl.indicator.isVisible()
     assert panel.current_tab_id() == "card-11"
+    assert arrow.isVisible()
+    qtbot.mouseClick(panel._tab_buttons[0], Qt.LeftButton)
+    qtbot.wait(40)
+    assert tm_window.is_workbench_fullscreen() and tm_window._chat_frame.isHidden()
+    assert not tab._active and panel._tab_buttons[0]._active
+    assert panel._stack.currentWidget().isVisible()
+    assert panel.current_tab_id() == "card-0"
+    qtbot.mouseClick(arrow, Qt.LeftButton)
+    assert not tm_window.is_workbench_fullscreen() and tab.isHidden() and arrow.isHidden()
+    assert tm_window._splitter.sizes()[1] > 1
+    assert panel.current_tab_id() == "card-0"
 
 
 @pytest.mark.parametrize("animate", [True, False])

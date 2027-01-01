@@ -340,6 +340,7 @@ class SettingsWebPage(QWidget):
     _CHANNEL_OBJECT = "settings"
     _CONNECT_FUNCTION = "connectSettings"
     _VIEW_RETENTION_MS = 8000
+    _RENDERER_START_MS = 10000
     _FIRST_CONTENT_MS = 2000
     _viewport_scroll = False
 
@@ -385,6 +386,7 @@ class SettingsWebPage(QWidget):
         self._menu_space_timer.setInterval(40)
         self._menu_space_timer.timeout.connect(self.push_menu_space)
         self._loading = False
+        self._waiting_for_renderer = False
         self._pending_load = False
         # 切走后短暂保留 view：快速返回可复用，超时后销毁以回收资源
         self._suspended = False
@@ -452,6 +454,7 @@ class SettingsWebPage(QWidget):
         self._bridge.setParent(self._channel)
         self._channel.registerObject(self._CHANNEL_OBJECT, self._bridge)
         self._transport = LocalDocumentTransport(self._view, self._channel, self._CONNECT_FUNCTION)
+        self._view.loadStarted.connect(self._on_load_started)
         self._view.loadFinished.connect(self._on_load_finished)
 
     def _on_initial_frame(self) -> None:
@@ -466,7 +469,8 @@ class SettingsWebPage(QWidget):
             return
         if not self._waiting_for_content or self._view is None or not self.isVisible():
             return
-        if self._load_retried:
+        if self._waiting_for_renderer or self._load_retried:
+            # 宿主尚未开始加载文档时，重启最后一个视图也会中断共享进程的冷启动。
             self._load_stalled = True
             self.update()
             return
@@ -531,6 +535,7 @@ class SettingsWebPage(QWidget):
         self.menu_open = False
         self._suspended = True
         self._loading = False
+        self._waiting_for_renderer = False
         self._pending_load = False
         self._placeholder_height = self._committed_height or self._placeholder_height
         self._committed_height = 0
@@ -612,7 +617,8 @@ class SettingsWebPage(QWidget):
             if not visible:
                 self._placeholder_timer.stop()
             elif not self._load_stalled and not self._placeholder_timer.isActive():
-                self._placeholder_timer.start(self._FIRST_CONTENT_MS)
+                timeout = self._RENDERER_START_MS if self._waiting_for_renderer else self._FIRST_CONTENT_MS
+                self._placeholder_timer.start(timeout)
 
     def _run_js(self, script: str) -> None:
         """执行页面脚本（view 已销毁时静默跳过）"""
@@ -680,15 +686,32 @@ class SettingsWebPage(QWidget):
         if self._view is None:
             return
         self._loading = True
+        self._waiting_for_renderer = self._waiting_for_content
         self._view.setHtml(self.document())
-        self._transport.bind_document(self._view.url())
+        url = self._view.url()
+        if url.isEmpty():
+            self._waiting_for_renderer = False
+        self._transport.bind_document(url)
 
     def document(self) -> str:
         return _document(self._schema)
 
+    def _on_load_started(self) -> None:
+        if self._view is None or self.sender() is not self._view or not self._waiting_for_renderer:
+            return
+        # 首次启动宿主时多个视图一起等。文档真正开始加载后再计正文超时，避免反复销毁冷启动进度。
+        self._waiting_for_renderer = False
+        if self._load_stalled:
+            self._load_stalled = False
+            self.update()
+            self._sync_render_visibility()
+        elif not self._content_height and self._placeholder_timer.isActive():
+            self._placeholder_timer.start(self._FIRST_CONTENT_MS)
+
     def _on_load_finished(self, ok: bool) -> None:
         if self._view is None or self.sender() is not self._view:
             return
+        self._on_load_started()
         self._loading = False
         if self._saved_inner_scroll and self._view is not None:
             # 内滚页面：重建后恢复到切走时的 scrollTop

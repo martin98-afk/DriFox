@@ -70,6 +70,25 @@ def test_delayed_completion_cannot_overwrite_new_resize(window):
     assert window._resize_timer.isActive() and window._tab_panel._auto_collapse_suppressed
 
 
+@pytest.mark.parametrize("collapsed", [True, False])
+def test_sidebar_changed_after_resize_keeps_its_new_width(window, qtbot, collapsed):
+    """用户在缩放收尾阶段打开或退出 Bot。旧分栏宽度不能覆盖新选择。"""
+    panel = window._tab_panel
+    panel.set_collapsed(not collapsed)
+    window._on_sidebar_toggled(not collapsed, animate=False, auto=True)
+    window.resize(window.width() + 40, window.height())
+    window._resize_timer.stop()
+    window._on_resize_finished()
+    previous = window._splitter.sizes()[0]
+    panel.set_collapsed(collapsed)
+    window._on_sidebar_toggled(collapsed, animate=False, auto=True)
+    current = window._splitter.sizes()[0]
+    assert previous != current
+    qtbot.waitUntil(lambda: not panel._auto_collapse_suppressed)
+    assert window._splitter.sizes()[0] == current
+    assert panel._collapsed is collapsed
+
+
 def test_resize_completion_waits_for_drag_and_discards_old_width(window, qtbot):
     old = window._splitter.sizes()
     window._set_chat_splitter_drag(window._splitter, True)

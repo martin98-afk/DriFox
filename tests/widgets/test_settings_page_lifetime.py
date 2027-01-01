@@ -137,6 +137,8 @@ def test_stalled_local_settings_recovers_in_servo(qtbot, monkeypatch):
     qtbot.addWidget(widget)
     widget.resize(660, 460)
     widget.show()
+    qtbot.waitUntil(lambda: len(received) == 2, timeout=3000)
+    qtbot.waitUntil(lambda: not widget._waiting_for_renderer, timeout=10000)
     qtbot.waitUntil(lambda: widget._content_height > 0 and not widget._waiting_for_content, timeout=5000)
     assert len(received) == 2 and received[-1] is widget._view
     assert widget.height() == widget._committed_height
@@ -156,3 +158,37 @@ def test_settings_retry_preserves_previous_scroll_until_the_new_document_is_read
     page._view.loadFinished.emit(True)
     assert any("__restoreScroll(348)" in callback for callback in restored)
     assert page._saved_inner_scroll == 0
+
+
+def test_cold_renderer_gets_its_own_deadline_before_the_document(page, qtbot, monkeypatch):
+    def accept_local_document(view, html):
+        view._url = "file:///settings.html"
+
+    monkeypatch.setattr(ServoView, "setHtml", accept_local_document)
+    page._FIRST_CONTENT_MS = 60
+    page.show()
+    first = page._view
+    # 宿主收到建页请求，还没有开始载入。此时重建会浪费冷启动进度。
+    assert page._placeholder_timer.interval() == 10000
+    qtbot.wait(130)
+    assert page._view is first and page._waiting_for_renderer
+    assert not page._load_retried and not page._load_stalled
+    # 系统首次启动可能很慢。到期提示用户，但保留正在启动的进程和这次建页请求。
+    page._placeholder_timer.stop()
+    page._on_placeholder_timeout()
+    assert page._view is first and page._load_stalled and not page._load_retried
+    first.loadStarted.emit()
+    assert not page._waiting_for_renderer and not page._load_stalled
+    assert page._placeholder_timer.isActive() and page._placeholder_timer.interval() == 60
+    # 在 Qt 执行 deleteLater 之前同步交付旧信号。
+    page._placeholder_timer.stop()
+    page._on_placeholder_timeout()
+    assert page._view is not first and page._waiting_for_renderer
+    first.loadStarted.emit()
+    assert page._waiting_for_renderer
+    page._view.loadStarted.emit()
+    page._view.loadFinished.emit(True)
+    page._bridge.reportHeight(315)
+    page._view.framePresented.emit()
+    assert not page._waiting_for_renderer and not page._waiting_for_content
+    assert not page._placeholder_timer.isActive()

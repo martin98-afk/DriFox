@@ -30,7 +30,9 @@ def test_settings_navigation(ui_app, qtbot, ui_capture):
         assert not card._nav_search.text() and card.isVisible()
     section = card.appearanceWebSection
     assert section.height() > 1
-    qtbot.waitUntil(lambda: section._content_height > 0 and not section._waiting_for_content)
+    # 全新副本要先启动共享宿主。文档开始加载后仍需在五秒内交付内容。
+    qtbot.waitUntil(lambda: not section._waiting_for_renderer, timeout=10000)
+    qtbot.waitUntil(lambda: section._content_height > 0 and not section._waiting_for_content, timeout=5000)
     assert section.height() == section._committed_height
     ui_capture(card, "settings")
 

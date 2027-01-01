@@ -19,8 +19,8 @@ from drifox_zero.sdk import (
     use,
 )
 from loguru import logger
-from PyQt5.QtCore import QEvent, QIODevice, QPoint, QRect, QSaveFile, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QFont, QFontMetrics, QKeyEvent, QKeySequence
+from PyQt5.QtCore import QEvent, QIODevice, QPoint, QRect, QRectF, QSize, QSaveFile, Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QBrush, QColor, QFont, QFontMetrics, QKeyEvent, QKeySequence, QPainter, QPen
 from PyQt5.QtWidgets import (
     QAbstractButton,
     QAbstractScrollArea,
@@ -424,6 +424,39 @@ def _ctx_font(ctx: dict) -> tuple:
     return ff, fs or 14
 
 
+def _to_qcolor(value: str, fallback: QColor) -> QColor:
+    """把主题里的 #hex / rgba() 文本解析成 QColor，键帽自绘需要真实颜色。"""
+    text = (value or "").strip()
+    match = re.fullmatch(r"rgba?\(([^)]+)\)", text)
+    if match:
+        try:
+            parts = [part.strip() for part in match.group(1).split(",")]
+            red, green, blue = (int(round(float(part))) for part in parts[:3])
+            alpha = int(round(float(parts[3]) * 255)) if len(parts) > 3 else 255
+            return QColor(max(0, min(255, red)), max(0, min(255, green)), max(0, min(255, blue)), max(0, min(255, alpha)))
+        except (ValueError, TypeError):
+            return fallback
+    color = QColor(text)
+    return color if color.isValid() else fallback
+
+
+def _shortcut_palette(tc: str, tcs: str, border_c: str, accent: str, dark: bool) -> dict:
+    text = _to_qcolor(tc, QColor(255, 255, 255, 230) if dark else QColor(0, 0, 0, 216))
+    secondary = _to_qcolor(tcs, QColor(255, 255, 255, 140) if dark else QColor(0, 0, 0, 115))
+    border = _to_qcolor(border_c, QColor(255, 255, 255, 38) if dark else QColor(0, 0, 0, 30))
+    return {
+        "text": text,
+        "secondary": secondary,
+        "border": border,
+        "accent": _to_qcolor(accent, text),
+        "chip_bg": QColor(255, 255, 255, 22) if dark else QColor(128, 128, 128, 20),
+        "chip_border": QColor(255, 255, 255, 46) if dark else QColor(0, 0, 0, 34),
+        "conflict_fg": QColor("#ff9393") if dark else QColor("#b63030"),
+        "conflict_bg": QColor(224, 82, 82, 28 if dark else 20),
+        "conflict_border": QColor(224, 82, 82, 120),
+    }
+
+
 # ── 按键捕获弹窗 ─────────────────────────────────────
 
 
@@ -455,14 +488,14 @@ class _KeyCapturePopup(QWidget):
         frame.setObjectName("captureFrame")
         frame.setStyleSheet("""
             #captureFrame {
-                background: rgba(40, 40, 50, 0.95);
-                border: 2px solid rgba(100, 140, 255, 0.6);
-                border-radius: 12px;
+                background: rgba(26, 27, 36, 0.97);
+                border: 1px solid rgba(120, 148, 255, 0.75);
+                border-radius: 14px;
             }
         """)
         fl = QVBoxLayout(frame)
-        fl.setContentsMargins(14, 10, 14, 10)
-        fl.setSpacing(4)
+        fl.setContentsMargins(16, 12, 16, 12)
+        fl.setSpacing(5)
 
         # 覆盖层始终深色背景，白色文字；与深浅主题无关
         self._hint = QLabel(frame)
@@ -478,9 +511,11 @@ class _KeyCapturePopup(QWidget):
         layout.addWidget(frame)
 
     def update_font_size(self, font_size: int):
-        self._hint.setStyleSheet(f"color: white; font-size: {font_size}px; font-weight: 500; background: transparent;")
+        self._hint.setStyleSheet(
+            f"color: white; font-size: {font_size + 1}px; font-weight: 600; background: transparent;"
+        )
         esc_fs = max(11, font_size - 2)
-        self._esc.setStyleSheet(f"color: #c9cbd6; font-size: {esc_fs}px; background: transparent;")
+        self._esc.setStyleSheet(f"color: #b8bccb; font-size: {esc_fs}px; background: transparent;")
         self.ensurePolished()
         title = f"设置 /{self._command} 的快捷键" if self._command else "设置快捷键"
         title_width = self._hint.fontMetrics().horizontalAdvance(title) + 40
@@ -526,6 +561,122 @@ class _KeyCapturePopup(QWidget):
 # ── 命令行控件 ─────────────────────────────────────────
 
 
+def _shortcut_tokens(display: str) -> list[str]:
+    """把显示文本拆成键帽：macOS 原生写法（⇧⌘N）也要逐个修饰键分开。"""
+    modifiers = "⇧⌘⌥⌃"
+    tokens: list[str] = []
+    for part in (display.split(" + ") if " + " in display else [display]):
+        part = part.strip()
+        if not part:
+            continue
+        index = 0
+        while index < len(part) - 1 and part[index] in modifiers:
+            tokens.append(part[index])
+            index += 1
+        rest = part[index:]
+        if rest:
+            tokens.append(rest)
+    return tokens
+
+
+class _ShortcutLabel(QLabel):
+    """快捷键徽标：普通组合键拆成独立键帽自绘。
+
+    text() 保持纯文本（搜索与无障碍读屏依赖它），只有绘制层负责键帽造型。
+    """
+
+    _GAP = 4
+    _PAD = 6
+    _MIN_KEY_WIDTH = 22
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("cmdRowShortcut")
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._kind = "empty"
+        self._tokens: list[str] = []
+        self._colors: Optional[dict] = None
+
+    def set_shortcut(self, text: str, kind: str):
+        super().setText(text)
+        self._kind = kind
+        if kind == "normal":
+            self._tokens = _shortcut_tokens(text)
+        else:
+            self._tokens = []
+        self.updateGeometry()
+        self.update()
+
+    def apply_theme(self, colors: Optional[dict]):
+        if not colors:
+            return
+        self._colors = colors
+        self.update()
+
+    def _shape_metrics(self) -> tuple[int, int, list[int]]:
+        fm = self.fontMetrics()
+        height = fm.height() + 8
+        if self._kind == "normal" and self._tokens:
+            widths = [max(self._MIN_KEY_WIDTH, fm.horizontalAdvance(token) + self._PAD * 2) for token in self._tokens]
+            width = sum(widths) + self._GAP * (len(widths) - 1)
+            return width, height, widths
+        width = max(self._MIN_KEY_WIDTH, fm.horizontalAdvance(self.text()) + (20 if self._kind == "conflict" else 8))
+        return width, height, []
+
+    def sizeHint(self):
+        width, height, _ = self._shape_metrics()
+        return QSize(width + 2, height)
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
+    def paintEvent(self, a0):
+        event = a0
+        colors = self._colors or {}
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        fm = self.fontMetrics()
+        rect = self.rect()
+        text_color = colors.get("text", self.palette().windowText().color())
+        secondary = colors.get("secondary", text_color)
+        border = colors.get("border", QColor(128, 128, 128, 60))
+
+        if self._kind == "empty":
+            painter.setPen(secondary)
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, self.text())
+            painter.end()
+            return
+
+        _width, height, widths = self._shape_metrics()
+        top = rect.center().y() - height / 2.0
+        if self._kind == "conflict":
+            width = max(widths) if widths else self._shape_metrics()[0]
+            box = QRectF(rect.right() - width - 0.5, top + 0.5, width, height - 1)
+            painter.setPen(QPen(colors.get("conflict_border", border), 1))
+            painter.setBrush(QBrush(colors.get("conflict_bg", QColor(224, 82, 82, 20))))
+            painter.drawRoundedRect(box, 6, 6)
+            painter.setPen(colors.get("conflict_fg", text_color))
+            painter.drawText(box, Qt.AlignmentFlag.AlignCenter, self.text())
+            painter.end()
+            return
+
+        tokens = self._tokens or [self.text()]
+        total = sum(widths) + self._GAP * (len(widths) - 1) if widths else self.sizeHint().width()
+        x = rect.right() - total + 1.5
+        for index, token in enumerate(tokens):
+            chip_width = widths[index] if index < len(widths) else max(self._MIN_KEY_WIDTH, fm.horizontalAdvance(token) + self._PAD * 2)
+            box = QRectF(x + 0.5, top + 0.5, chip_width - 1, height - 1)
+            painter.setPen(QPen(colors.get("chip_border", border), 1))
+            painter.setBrush(QBrush(colors.get("chip_bg", QColor(128, 128, 128, 24))))
+            painter.drawRoundedRect(box, 5, 5)
+            painter.setPen(text_color)
+            painter.drawText(box, Qt.AlignmentFlag.AlignCenter, token)
+            x += chip_width + self._GAP
+        painter.end()
+
+
 class _RowData(NamedTuple):
     name: str
     shortcut: str
@@ -546,6 +697,7 @@ class _CommandRow(QFrame):
         self._cmd_name = data.name
         self._shortcut = data.shortcut
         self.setObjectName("cmdRow")
+        self.setProperty("conflict", "true" if data.conflict else "false")
         self.ready = False
 
     def _scope_badge(self) -> tuple:
@@ -567,8 +719,8 @@ class _CommandRow(QFrame):
 
         # 垂直主布局：上行=名称+快捷键+按钮，下行=描述
         vly = QVBoxLayout(self)
-        vly.setContentsMargins(12, 6, 12, 6)
-        vly.setSpacing(2)
+        vly.setContentsMargins(14, 7, 8, 7)
+        vly.setSpacing(1)
 
         # ── 上行 ──
         hly = QHBoxLayout()
@@ -602,21 +754,15 @@ class _CommandRow(QFrame):
             hly.addWidget(scope_lb)
 
         # 用样式选择器区分冲突和未配置状态，主题变更不需要逐个读写标签。
-        shortcut_lb = QLabel(self)
-        shortcut_lb.setTextFormat(Qt.TextFormat.PlainText)
-        shortcut_lb.setObjectName("cmdRowShortcut")
+        shortcut_lb = _ShortcutLabel(self)
         if self.data.conflict:
-            shortcut_lb.setProperty("state", "conflict")
-            shortcut_lb.setText(f"冲突 · {_display_keys(self._shortcut)}")
+            shortcut_lb.set_shortcut(f"冲突 · {_display_keys(self._shortcut)}", "conflict")
             shortcut_lb.setToolTip("快捷键冲突：多条命令共用同一按键，全部不会触发")
         elif self._shortcut:
-            shortcut_lb.setText(_display_keys(self._shortcut))
+            shortcut_lb.set_shortcut(_display_keys(self._shortcut), "normal")
             shortcut_lb.setToolTip(scope_tooltip)
         else:
-            shortcut_lb.setProperty("state", "empty")
-            shortcut_lb.setText("—")
-        shortcut_lb.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        shortcut_lb.setMinimumWidth(60)
+            shortcut_lb.set_shortcut("—", "empty")
         hly.addWidget(shortcut_lb)
         self._shortcut_lb = shortcut_lb
 
@@ -651,8 +797,12 @@ class _CommandRow(QFrame):
     def apply_fonts(self, name: QFont, shortcut: QFont, secondary: QFont):
         self._name_lb.setFont(name)
         self._shortcut_lb.setFont(shortcut)
+        self._shortcut_lb.updateGeometry()
         for label in self._secondary_labels:
             label.setFont(secondary)
+
+    def apply_theme(self, palette: Optional[dict]):
+        self._shortcut_lb.apply_theme(palette)
 
 
 # ── 主卡片 ──────────────────────────────────────────────
@@ -740,6 +890,7 @@ class ShortcutManagerCard(QWidget):
             return
         self._theme = theme
         self._cached_font_size = font_size
+        self._shortcut_palette = _shortcut_palette(tc, tcs, border_c, accent, isDarkTheme())
         # 换字号只更新文字，不让所有行和按钮重新解析样式表。
         if (font_family, font_size) != getattr(self, "_font_key", None):
             self._font_key = (font_family, font_size)
@@ -758,29 +909,37 @@ class ShortcutManagerCard(QWidget):
                     row.apply_fonts(*self._row_fonts)
                 else:
                     row.setMinimumHeight(self._row_heights[bool(row.data.description)])
+        for row in self._rows:
+            if row.ready:
+                row.apply_theme(self._shortcut_palette)
         family = f"font-family: '{font_family}';" if font_family else ""
-        self._edit_hint.setStyleSheet(f"color: {tcs}; {family} font-size: {font_size}px; background: transparent;")
-        self._empty.setStyleSheet(self._edit_hint.styleSheet())
+        hint_style = f"color: {tcs}; {family} font-size: {max(9, font_size - 2)}px; background: transparent;"
+        self._edit_hint.setStyleSheet(hint_style)
+        self._count_lb.setStyleSheet(hint_style)
+        self._empty.setStyleSheet(hint_style + f" padding: 28px 12px; font-size: {font_size + 1}px;")
         if not self._embedded:
             self._title.setStyleSheet(f"color: {tc}; {family} font-size: {font_size}px; background: transparent;")
+        search_secondary = QColor(255, 255, 255, 150) if isDarkTheme() else QColor(0, 0, 0, 120)
+        self._search_action.setIcon(icons.SEARCH.icon(color=search_secondary))
         self._search.setStyleSheet(f"""
-            QLineEdit {{ background: rgba(128,128,128,0.08); border: 1px solid {border_c};
-                border-radius: 8px; padding: {self._search_padding}; color: {tc}; {family} font-size: {font_size}px; }}
-            QLineEdit:focus {{ border-color: {accent}; }}
+            QLineEdit {{ background: rgba(128,128,128,0.07); border: 1px solid {border_c};
+                border-radius: 9px; padding: {self._search_padding}; color: {tc}; {family} font-size: {font_size}px;
+                selection-background-color: {accent}; }}
+            QLineEdit:hover {{ border-color: {accent}; }}
+            QLineEdit:focus {{ border-color: {accent}; background: rgba(128,128,128,0.04); }}
         """)
         self._separator.setStyleSheet(f"background: {border_c}; border: none;")
         # 只有内容区接收行样式，录入浮层与标题栏不受影响。
         style = f"""
-            QFrame#cmdRow {{ background: transparent; border: 1px solid {border_c}; border-radius: 8px; }}
-            QFrame#cmdRow:hover {{ background: rgba(128,128,128,0.06); }}
+            QFrame#cmdRow {{ background: transparent; border: 1px solid transparent; border-radius: 10px; }}
+            QFrame#cmdRow:hover {{ background: rgba(128,128,128,0.07); }}
+            QFrame#cmdRow[conflict="true"] {{ background: rgba(224,82,82,0.055);
+                border-color: rgba(224,82,82,0.16); }}
+            QFrame#cmdRow[conflict="true"]:hover {{ background: rgba(224,82,82,0.09); }}
             QLabel {{ background: transparent; color: {tc}; }}
-            QLabel#cmdRowDesc, QLabel#cmdRowScope {{ color: {tcs}; }}
-            QLabel#cmdRowScope {{ background: rgba(128,128,128,0.08); border-radius: 4px; padding: 1px 6px; }}
-            QLabel#cmdRowShortcut {{ background: rgba(128,128,128,0.08);
-                border: 1px solid {border_c}; border-radius: 6px; padding: 2px 10px; }}
-            QLabel#cmdRowShortcut[state="empty"] {{ color: {tcs}; background: transparent; border: none; }}
-            QLabel#cmdRowShortcut[state="conflict"] {{ color: {"#ff9393" if isDarkTheme() else "#b63030"};
-                background: rgba(224,82,82,0.10); border-color: rgba(224,82,82,0.45); }}
+            QLabel#cmdRowDesc {{ color: {tcs}; }}
+            QLabel#cmdRowScope {{ color: {tcs}; background: rgba(128,128,128,0.10);
+                border-radius: 5px; padding: 1px 7px; }}
         """
         if self._content.styleSheet() != style:
             self._content.setStyleSheet(style)
@@ -803,14 +962,14 @@ class ShortcutManagerCard(QWidget):
         hly = QHBoxLayout(header)
         if self._embedded:
             # 设置页上方已有宿主标题与间距，这里贴紧标题、左右对齐列表
-            hly.setContentsMargins(12, 0, 12, 4)
+            hly.setContentsMargins(12, 8, 12, 6)
         else:
-            hly.setContentsMargins(16, 12, 16, 4)
+            hly.setContentsMargins(16, 12, 16, 8)
         hly.setSpacing(8)
 
         if self._embedded:
-            # 设置页顶部已有页面标题，这里只留搜索与刷新，靠右对齐
-            hly.addStretch(1)
+            # 设置页顶部已有页面标题，这里放命令计数、搜索与刷新
+            pass
         else:
             ic = IconWidget(icons.COMMAND_PROMPT, header)
             ic.setFixedSize(22, 22)
@@ -819,7 +978,11 @@ class ShortcutManagerCard(QWidget):
 
             self._title = StrongBodyLabel("快捷键管理器", header)
             hly.addWidget(self._title)
-            hly.addStretch(1)
+        self._count_lb = QLabel("", header)
+        self._count_lb.setObjectName("shortcutCount")
+        self._count_lb.setTextFormat(Qt.TextFormat.PlainText)
+        hly.addWidget(self._count_lb)
+        hly.addStretch(1)
 
         self._edit_hint = QLabel("回车修改", header)
         self._edit_hint.hide()
@@ -828,12 +991,14 @@ class ShortcutManagerCard(QWidget):
         self._search.setPlaceholderText("搜索命令或快捷键")
         self._search.setAccessibleName("搜索命令或快捷键")
         self._search.setClearButtonEnabled(True)
-        self._search.setMaximumWidth(260)
-        self._search_padding = "2px 8px" if self._embedded else "4px 8px"
+        self._search.setMaximumWidth(360)
+        self._search.setMinimumHeight(32)
+        self._search_padding = "4px 10px 4px 4px" if self._embedded else "5px 10px 5px 4px"
         self._search.textChanged.connect(self._on_search)
         self._search.installEventFilter(self)
         self._search.returnPressed.connect(self._edit_unique_match)
         self._search.setToolTip("搜索命令、说明、快捷键、冲突或自定义。上下键选择，回车修改，Esc 返回搜索或清空。")
+        self._search_action = self._search.addAction(icons.SEARCH.icon(), QLineEdit.LeadingPosition)
         hly.addWidget(self._search, 1)
 
         self._refresh_btn = TransparentToolButton(icons.SYNC, header)
@@ -1043,6 +1208,9 @@ class ShortcutManagerCard(QWidget):
             self._sync_tab_order()
         if self._pending_rows and self.isVisible():
             self._fill_timer.start()
+        total = len(self._rows)
+        self._count_lb.setText(f"{matches} / {total} 条" if query.strip() else f"{total} 条命令")
+        self._count_lb.setVisible(total > 0)
         self._edit_hint.setVisible(bool(query) and matches == 1)
         self._empty.setText("没有匹配的命令或快捷键" if query else "暂无命令数据")
         self._empty.setVisible(not matches)
@@ -1054,6 +1222,7 @@ class ShortcutManagerCard(QWidget):
             return
         row._setup_ui()
         row.apply_fonts(*self._row_fonts)
+        row.apply_theme(getattr(self, "_shortcut_palette", None))
         row.edit_clicked.connect(self._on_edit)
         row.restore_clicked.connect(self._on_restore)
         row.edit_btn.installEventFilter(self)

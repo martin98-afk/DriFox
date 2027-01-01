@@ -698,7 +698,16 @@ def test_model_choice_controls_accept_multiselect_and_regular_input(bot, qtbot, 
 
 @pytest.mark.parametrize(
     "prompt",
-    ["第一二挡", "就你说的两个挡", "另外，把刚才那些选项放在表格里。", "再帮我把需要另外确认的列一下。", "另一个呢？"],
+    [
+        "第一二挡",
+        "就你说的两个挡",
+        "另外，把刚才那些选项放在表格里。",
+        "再帮我把需要另外确认的列一下。",
+        "另一个呢？",
+        "另外，能延续刚才的结果吗？",
+        "再帮我把刚才前两项里需要另外确认的列一下",
+        "Also, put the previous answer into a table.",
+    ],
 )
 def test_new_message_after_a_cancelled_question_sees_the_last_real_offer(bot, qtbot, monkeypatch, prompt):
     c = bot.controller()
@@ -716,8 +725,7 @@ def test_new_message_after_a_cancelled_question_sees_the_last_real_offer(bot, qt
     qtbot.waitUntil(lambda: not c.active)
     assert calls == [["列出材料", _OFFER, prompt]]
     assert result["activityId"] != orphan["id"]
-    if prompt == "第一二挡":
-        assert result["activityId"] == offer["id"]
+    assert result["activityId"] == offer["id"] == c.data["jobs"][-1]["activityId"]
 
 
 def test_named_old_fact_without_magic_words_keeps_recent_text_and_corrections(bot, qtbot, monkeypatch):
@@ -896,3 +904,14 @@ def test_activity_reassignment_cannot_break_an_explicit_or_pending_reply(bot):
     act.label_work(job, c.primary, c.data, "骑车", None, True)
     assert job["activityId"] == user["activityId"] == card["activityId"] == job["id"]
     assert "needsInput" not in job
+
+
+def test_separate_deliverables_and_additions_to_the_last_answer(bot):
+    c = bot.controller()
+    act = bot.api.activity
+    job = _exchange(c, "列出物料", "玻璃瓶要用软木塞。可折叠纸盒需要另外确认。")
+    job["topicSource"] = "automatic"
+    for prompt in ("另外帮我确认软木塞的数量。", "再帮我把玻璃瓶的单价也列出来。", "另外，上面那张表做成文件"):
+        assert act.related(c.data["jobs"], prompt, rows=c.primary["chat"]) == job
+    for prompt in ("另外写一首诗", "再帮我做一份黄山旅游攻略。", "新任务，把刚才的结果做成三页幻灯片"):
+        assert act.related(c.data["jobs"], prompt, rows=c.primary["chat"]) is None

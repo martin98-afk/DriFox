@@ -46,6 +46,7 @@ def visible_rect(saved, areas: list[QRect], minimum) -> QRect:
 
 class DesktopState(QObject):
     enabled = True
+    _stopped = False
 
     def __init__(self, window):
         super().__init__(window)
@@ -100,11 +101,21 @@ class DesktopState(QObject):
             self.timer.start()
 
     def stop(self):
+        if self._stopped:
+            return
+        self._stopped = True
+        self.enabled = False
         self._setting = None
-        self.parent().removeEventFilter(self)
         self.timer.stop()
-        self.parent().activeTabChanged.disconnect(self.schedule)
-        self.parent().tabCountChanged.disconnect(self.schedule)
+        window = self.parent()
+        if window is not None:
+            window.removeEventFilter(self)
+            for signal in (window.activeTabChanged, window.tabCountChanged):
+                try:
+                    signal.disconnect(self.schedule)
+                except TypeError, RuntimeError:
+                    # 热更新或退出时，某一条连接可能已先于状态对象被移除。
+                    pass
         self.deleteLater()
 
     def restore_geometry(self):
@@ -159,6 +170,8 @@ class DesktopState(QObject):
             self.schedule()
 
     def save(self):
+        if self._stopped:
+            return
         self.timer.stop()
         window = self.parent()
         if not self.enabled or not window._geometry_applied:

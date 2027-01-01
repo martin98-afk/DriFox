@@ -255,3 +255,25 @@ def test_disabled_ignores_saved_session_geometry_and_old_sidebar_preferences(des
     window._draft_window = None
     window.close()
     assert storage["desktop_window"] == {}
+
+
+@pytest.mark.parametrize("disconnected", [False, True])
+def test_stop_desktop_state_allows_duplicate_or_partial_teardown(desktop, qtbot, disconnected):
+    from PyQt5 import sip
+
+    storage, launch = desktop
+    window = launch()
+    state = window._desktop_state
+    state.schedule()
+    if disconnected:
+        window.activeTabChanged.disconnect(state.schedule)
+    window._desktop_state = None
+    state.stop()
+    state.stop()
+    state.schedule()
+    assert not state.timer.isActive()
+    storage.clear()
+    state.save()
+    assert storage == {}
+    qtbot.waitUntil(lambda: sip.isdeleted(state))
+    state.stop()

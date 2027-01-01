@@ -49,7 +49,8 @@ def test_sendable_text_edit_close_event_disables_drops(qapp):
     assert edit.acceptDrops() is False
 
 
-def test_project_selector_card_close_event_disables_all_drops(qtbot, monkeypatch):
+@pytest.mark.parametrize("desktop", ["legacy", "normal", "save_error", "stop_error"])
+def test_project_selector_card_close_event_disables_all_drops(qtbot, monkeypatch, desktop):
     """项目投放已由主窗口接管，关窗必须注销历史、原生列表和工作区三处热区。"""
     from plugins.qt_frontend import dependencies
     from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
@@ -78,9 +79,20 @@ def test_project_selector_card_close_event_disables_all_drops(qtbot, monkeypatch
         _splitter_corners=None,
         close=lambda: closed.append(tuple(target.acceptDrops() for target in targets)),
     )
+    state = MagicMock()
+    if desktop != "legacy":
+        host._desktop_state = state
+    if desktop == "save_error":
+        state.save.side_effect = OSError("写入失败")
+    if desktop == "stop_error":
+        state.stop.side_effect = RuntimeError("旧信号已经断开")
     release = MagicMock(wraps=panel.release_project_drop_targets)
     monkeypatch.setattr(panel, "release_project_drop_targets", release)
     TabManagerWindow.cleanup(host)
+    if desktop != "legacy":
+        state.save.assert_called_once_with()
+        state.stop.assert_called_once_with()
+    assert host._desktop_state is None
     release.assert_called_once_with()
     assert closed == [(False, False, False)]
     assert not any(target.acceptDrops() for target in targets)

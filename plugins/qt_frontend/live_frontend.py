@@ -153,6 +153,8 @@ class _Handoff:
         tm._content_stack.setCurrentIndex(self.overlay)
 
     def geometry(self, tm):
+        if tm.is_workbench_fullscreen():
+            tm._enter_fullscreen_layout(tm.workbench_panel._chat_active)
         for splitter, sizes in zip((tm._splitter, tm._sidebar_splitter, tm._chat_vsplitter), self.sizes):
             splitter.setSizes(sizes)
         for bar, value in self.scroll:
