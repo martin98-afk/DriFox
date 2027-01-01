@@ -282,7 +282,7 @@ class SessionEventsMixin(ConversationHost):
         )
         if not meta:
             return False
-        if payload.get("pending") or meta.get("starts_reply"):
+        if payload.get("pending") or meta.get("starts_reply") or meta.get("reply_group"):
             # 收信事件先于 run_started，不要把新来信粘在上一张已结束的卡尾。
             return False
         target = None
@@ -944,8 +944,12 @@ class SessionEventsMixin(ConversationHost):
         session = self.session_manager.get_current_session()
         if session is None or session.session_id != self._current_session_id:
             return
-        message = next((m for m in reversed(session.messages) if m.get("_delivery_id") == delivery_id), None)
-        if message is None:
+        messages = session.messages
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            if message.get("_delivery_id") == delivery_id:
+                break
+        else:
             return
         # 已由本会话的新请求唤醒。切换哨兵只拦旧请求，不能再吞掉这次回复。
         self._session_switched = False
@@ -953,7 +957,18 @@ class SessionEventsMixin(ConversationHost):
         card._turn_id = delivery_id
         meta = engine_messages.extract_subagent_quote_meta(message)
         if meta and meta.get("starts_reply"):
-            card.append_subagent_mail(meta, delivery_id)
+            from ..subagent_mail import append_mail_custom_block
+
+            # 只接本次预写的连续引用，不能跨过工具或把流式中途才到的信移到回复开头。
+            quotes = [(meta, delivery_id)]
+            for pos in range(index + 1, len(messages)):
+                following = messages[pos]
+                if (following.get("_subagent_mail") or {}).get("reply_group") != delivery_id:
+                    break
+                if quote := engine_messages.extract_subagent_quote_meta(following):
+                    quotes.append((quote, following["_delivery_id"]))
+            for i, (quote, key) in enumerate(quotes):
+                append_mail_custom_block(card, quote, key, immediate_end=i == len(quotes) - 1)
         self._reply_token = object()
         self._current_assistant_card = card
         self._response_start_time = time.time()

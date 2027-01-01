@@ -105,6 +105,7 @@ def clean_quote_envelope(raw: Any) -> Optional[Dict[str, Any]]:
         "event_id": str(raw.get("event_id") or "").strip(),
         "terminal": str(raw.get("terminal") or "").strip(),
         **({"starts_reply": True} if raw.get("starts_reply") is True else {}),
+        **({"reply_group": str(raw["reply_group"])} if raw.get("reply_group") else {}),
         **({"answered": True} if kind == "question" and raw.get("answered") is True else {}),
         **({"ts_ms": int(raw["ts_ms"])} if isinstance(raw.get("ts_ms"), (int, float)) else {}),
     }

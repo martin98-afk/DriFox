@@ -882,10 +882,10 @@ class SubAgentManager:
             live_ts = self._last_activity_ts(current.messages)
             if live_ts is not None and (activity_ts is None or live_ts > activity_ts):
                 activity_ts = live_ts
+        batch = []
+        size = 0
         for event in pending:
             key = event["event_id"]
-            label = self._preset_label(event["agent"])
-            envelope, text, hook_event = build_subagent_inbox_delivery(event, label=label)
             if key in saved:
                 store.acknowledge(key)
                 continue
@@ -919,28 +919,33 @@ class SubAgentManager:
                 )
                 store.acknowledge(key)
                 continue
-            if not store.claim(key):
-                continue
+            # 同一父会话的一批来信只唤醒一次。限制单次主循环工作量，超长单封仍完整投递。
+            envelope, text, hook_event = build_subagent_inbox_delivery(event, label=self._preset_label(event["agent"]))
+            if batch and size + len(text) > 65536:
+                break
+            if store.claim(key):
+                batch.append(dict(text=text, event_id=key, hook_event=hook_event, subagent_mail=envelope))
+                size += len(text)
+                if len(batch) >= 16:
+                    break
+        if batch:
             send = self._get_session_send()
             accepted = False
             if send:
                 try:
-                    accepted = bool(
-                        send(
-                            text,
-                            expected_session_id=sid,
-                            event_id=key,
-                            hook_event=hook_event,
-                            **({"subagent_mail": envelope} if envelope else {}),
-                        )
-                    )
+                    first, *rest = batch
+                    accepted = bool(send(
+                        first["text"], expected_session_id=sid, event_id=first["event_id"],
+                        hook_event=first["hook_event"], subagent_mail=first["subagent_mail"],
+                        **({"subagent_batch": rest} if rest else {}),
+                    ))
                 except Exception as exc:  # noqa: BLE001 - 通知留在收件箱重试
-                    logger.warning(f"[SubAgentManager] 父会话通知入队失败，保留待重试 {key}: {exc}")
-            if not accepted:
-                store.release(key)
-            else:
-                store.extend_lease(key)
-            break
+                    logger.warning(f"[SubAgentManager] 父会话通知入队失败，保留待重试 {sid}: {exc}")
+            for item in batch:
+                if accepted:
+                    store.extend_lease(item["event_id"])
+                else:
+                    store.release(item["event_id"])
         # 本轮刚确认的记录下一轮自然消失。只要还在投递或等保存，就保留当前服务实例。
         return any(event["event_id"] not in deferred for event in pending)
 

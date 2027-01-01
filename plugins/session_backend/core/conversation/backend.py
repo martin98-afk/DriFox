@@ -696,22 +696,51 @@ class ChatBackend:
         hook_event: str = "SessionSend",
         expected_session_id: str,
         subagent_mail: Optional[Dict[str, Any]] = None,
+        subagent_batch: list[dict] | None = None,
         team_mail: Optional[Dict[str, Any]] = None,
         reply_options: Optional[Dict[str, Any]] = None,
     ) -> bool:
-        """投递一条父会话内部 mailbox 消息。
+        """投递父会话内部消息，允许同一会话的子代理来信合并唤醒。
 
         这条链对应父子 agent 的 mailbox 语义。父 worker 忙时消息进入可靠
         hook 队列，由当前轮消费。父 worker 空闲时直接追加隐藏消息并同步
         持久化。显式提供 reply_options 时，在同一临界区内决定是否需要唤醒，
         避免重复通知开启两次回复，或投递前后的忙态变化使消息无人消费。
         """
-        delivery_id = str(event_id or "").strip()
         session_id = str(expected_session_id or "").strip()
-        body = str(text or "")
-        event = str(hook_event or "SessionSend").strip() or "SessionSend"
-        if not delivery_id or not session_id or not body.strip():
+        if not session_id:
             return False
+        from .subagent_quote import QUOTE_HOOK_EVENTS, public_delivery, public_mail_content
+
+        # 批内仍是独立的隐藏消息，不能把问题拼成一封信，否则无法单独回答、去重或恢复。
+        first = dict(text=text, event_id=event_id, hook_event=hook_event, subagent_mail=subagent_mail)
+        items = {}
+        for entry in (first, *(subagent_batch or ())):
+            key = str(entry.get("event_id") or "").strip()
+            body = str(entry.get("text") or "")
+            event = str(entry.get("hook_event") or "SessionSend").strip() or "SessionSend"
+            raw = entry.get("subagent_mail")
+            mail = dict(raw) if isinstance(raw, dict) and raw else None
+            if not key or key in items or not body.strip():
+                return False
+            if subagent_batch and (event not in QUOTE_HOOK_EVENTS or not mail or reply_options is None):
+                return False
+            if mail or event in QUOTE_HOOK_EVENTS:
+                body, mail = public_mail_content(body, mail)
+            item = {
+                "role": "user", "content": body, "_hook_event": event,
+                "_delivery_id": key, "_delivery_session_id": session_id, "_hook_injected": True,
+            }
+            if mail:
+                mail["event_id"] = key
+                for flag in ("pending", "starts_reply", "reply_group"):
+                    mail.pop(flag, None)
+                item["_subagent_mail"] = mail
+            if event == "TeamMail" and team_mail:
+                from .message_content import team_mail_envelope
+
+                item["_team_mail"] = team_mail_envelope(team_mail)
+            items[key] = item
 
         with self._internal_delivery_lock:
             # [统一会话] 按 session_id 定位目标会话：并发对话下子代理结果可投给
@@ -725,126 +754,97 @@ class ChatBackend:
                 return False
 
             existing = session.messages
-            previous = next(
-                (m for m in reversed(existing) if isinstance(m, dict) and m.get("_delivery_id") == delivery_id
-                 and m.get("_hook_injected") is True), None
-            )
-            previous_mail = previous.get("_subagent_mail") if previous else None
-            pending = isinstance(previous_mail, dict) and previous_mail.get("pending")
+            from .message_content import invalidate_consolidate_cache
+            from .subagent_quote import is_pending_mail
+
             busy = self._internal_delivery_is_busy(session_id)
-            if previous is not None and not pending:
-                # 旧库消息可能刚由 normalize_message 迁移到内存，原始 DB
-                # 仍没有内部身份字段。对重复 delivery 做一次同步保存，
-                # 让收件箱下一拍能够确认，而不是永久 hold_live。
+            previous = {
+                m["_delivery_id"]: m for m in existing
+                if isinstance(m, dict) and m.get("_hook_injected") is True and m.get("_delivery_id") in items
+            }
+            # 旧库回执可能刚迁移到内存。只补存已读消息，不能因此重发同批其他来信。
+            read = {key for key, message in previous.items() if not is_pending_mail(message)}
+            if read:
                 try:
-                    persisted = self._persist_internal_delivery(session)
+                    if not self._persist_internal_delivery(session):
+                        return False
                 except Exception as exc:  # noqa: BLE001 - 保留收件箱重试
                     logger.warning(f"[ChatBackend] 既有 mailbox 消息迁移保存失败: {exc}")
                     return False
-                if not persisted:
-                    return False
-                self._internal_delivery_pending.discard(delivery_id)
+                self._internal_delivery_pending.difference_update(read)
+                for key in read:
+                    del items[key]
+            retry = items.keys() & (previous.keys() | self._internal_delivery_pending)
+            if retry:
+                # 接管上次排空之后到达或启动失败的占位。用户主动停止的消息留待下次真实输入。
+                deferred = retry if busy or reply_options is None else self.deferred_mail(session_id)
+                for key in retry & deferred:
+                    del items[key]
+                for key in retry - deferred:
+                    self._take_pending_delivery(session_id, key)
+                    self._internal_delivery_pending.discard(key)
+                    if key in previous:
+                        existing.remove(previous[key])
+                        invalidate_consolidate_cache(existing)
+                        session.bump_messages_version()
+            if not items:
                 return True
-            if pending or delivery_id in self._internal_delivery_pending:
-                if busy or reply_options is None:
-                    return True
-                # 最后一次排空之后才入队，或原进程在写入占位后退出。此时由空闲会话接手。
-                if delivery_id in self.deferred_mail(session_id):
-                    return True
-                self._take_pending_delivery(session_id, delivery_id)
-                self._internal_delivery_pending.discard(delivery_id)
-                if pending:
-                    from .message_content import invalidate_consolidate_cache
 
-                    existing.remove(previous)
-                    invalidate_consolidate_cache(existing)
-                    session.bump_messages_version()
+            delivery_id = next(iter(items))
+            if not busy:
+                for key, item in items.items():
+                    if mail := item.get("_subagent_mail"):
+                        if key == delivery_id:
+                            mail["starts_reply"] = True
+                        else:
+                            mail["reply_group"] = delivery_id
 
-            def notify_subscribers(item):
+            def notify_subscribers():
                 service = getattr(self, "_service", None)
                 if service is None:
                     return
-                from ...dependencies import event_types as ev
-                from .subagent_quote import public_delivery
+                for message in items.values():
+                    payload = public_delivery(message)
+                    if payload is not None:
+                        if busy:
+                            payload["pending"] = True
+                        service.publish(session_id, ev.SUBAGENT_MAIL_DELIVERED, {"payload": payload})
 
-                payload = public_delivery(item)
-                if payload is not None:
-                    if busy:
-                        payload["pending"] = True
-                    service.publish(session_id, ev.SUBAGENT_MAIL_DELIVERED, {"payload": payload})
+            def append_message(message):
+                extra = {}
+                if mail := message.get("_subagent_mail"):
+                    # 预写只保证可恢复。正式阅读位置由工作线程或空闲会话接手时确定。
+                    extra["_subagent_mail"] = {**mail, "pending": True} if busy or reply_options is not None else mail
+                if message.get("_team_mail"):
+                    extra["_team_mail"] = message["_team_mail"]
+                session.add_user_message(
+                    message["content"], _hook_event=message["_hook_event"], _delivery_id=message["_delivery_id"],
+                    _hook_injected=True, **extra,
+                )
 
-            clean_mail = dict(subagent_mail) if isinstance(subagent_mail, dict) and subagent_mail else None
-            # 热重载前已产生的旧回信也可能尚在收件箱中，入队和预写必须用同一份正文。
-            if clean_mail or event in ("SubAgentFinished", "SubAgentMessage"):
-                from .subagent_quote import public_mail_content
-
-                body, clean_mail = public_mail_content(body, clean_mail)
-            if event == "TeamMail" and team_mail:
-                from .message_content import team_mail_envelope
-
-                team_mail = team_mail_envelope(team_mail)
-            else:
-                team_mail = None
-            mail_item = {
-                "role": "user",
-                "content": body,
-                "_hook_event": event,
-                "_delivery_id": delivery_id,
-                "_delivery_session_id": session_id,
-                "_hook_injected": True,
-                **({"_subagent_mail": clean_mail} if clean_mail else {}),
-                **({"_team_mail": team_mail} if team_mail else {}),
-            }
-            if clean_mail:
-                clean_mail.pop("pending", None)
-                clean_mail["event_id"] = delivery_id
-                # 忙时由工作线程在工具边界内联消费。空闲时单独续轮，引用应属于新回复。
-                if not busy:
-                    clean_mail["starts_reply"] = True
-                else:
-                    clean_mail.pop("starts_reply", None)
             if busy:
-                accepted = _put_hook_message(self._hook_message_queue, dict(mail_item))
-                if accepted:
-                    if clean_mail:
-                        # 预写只保证可恢复，不决定显示位置。worker 在工具或正文结束后
-                        # 消费独立的队列项，以相同投递号替换占位并确定实际阅读顺序。
-                        try:
-                            session.add_user_message(
-                                body,
-                                _hook_event=event,
-                                _delivery_id=delivery_id,
-                                _hook_injected=True,
-                                _subagent_mail={**clean_mail, "pending": True},
-                            )
-                            if not self._persist_internal_delivery(session):
-                                # 内存占位仍不可见。最后一次排空恰好错过时，下一拍无需等待租约到期。
-                                logger.debug("[ChatBackend] 内部消息占位未保存，保留队列与收件箱")
-                        except Exception as exc:  # noqa: BLE001
-                            logger.debug(f"[ChatBackend] busy prewrite session failed: {exc}")
-                    self._internal_delivery_pending.add(delivery_id)
-                    if len(self._internal_delivery_pending) > 2048:
-                        self._internal_delivery_pending = set(list(self._internal_delivery_pending)[-1024:])
-                    notify_subscribers(mail_item)
-                return accepted
+                for key, item in items.items():
+                    if not _put_hook_message(self._hook_message_queue, dict(item)):
+                        return False
+                    self._internal_delivery_pending.add(key)
+                if len(self._internal_delivery_pending) > 2048:
+                    self._internal_delivery_pending = set(list(self._internal_delivery_pending)[-1024:])
+                try:
+                    if any("_subagent_mail" in item for item in items.values()):
+                        for item in items.values():
+                            append_message(item)
+                        if not self._persist_internal_delivery(session):
+                            logger.debug("[ChatBackend] 内部消息占位未保存，保留队列与收件箱")
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(f"[ChatBackend] busy prewrite session failed: {exc}")
+                notify_subscribers()
+                return True
 
             before_len = len(existing)
             try:
-                add_kwargs = {"_team_mail": team_mail} if team_mail else {}
-                if clean_mail:
-                    # 先保存未读占位。启动被拒或在启动前退出时，磁盘上不能出现虚假的已读记录。
-                    add_kwargs["_subagent_mail"] = (
-                        {**clean_mail, "pending": True} if reply_options is not None else clean_mail
-                    )
-                session.add_user_message(
-                    body,
-                    _hook_event=event,
-                    _delivery_id=delivery_id,
-                    _hook_injected=True,
-                    **add_kwargs,
-                )
-                persisted = self._persist_internal_delivery(session)
-                if not persisted:
+                for item in items.values():
+                    append_message(item)
+                if not self._persist_internal_delivery(session):
                     raise OSError("内部 mailbox 消息未确认落库")
             except Exception as exc:  # noqa: BLE001 - 失败必须回滚，收件箱稍后重试
                 del existing[before_len:]
@@ -854,27 +854,29 @@ class ChatBackend:
                 return False
 
             if reply_options is not None:
-                if clean_mail:
-                    # 工作线程与前端只能读到正式消息。另建一份，避免修改存储层持有的浅快照。
-                    self._set_mail_pending(session, delivery_id, False)
+                # 首封标记回复边界。所有来信必须在构建本轮模型请求前一起可见。
+                for key in items:
+                    self._set_mail_pending(session, key, False)
+                head = items[delivery_id]
                 try:
                     started = self.send_to_session(
-                        session_id, body, session=session, **reply_options,
-                        _hook_event=event, _delivery_id=delivery_id, _hook_injected=True,
+                        session_id, head["content"], session=session, **reply_options,
+                        _hook_event=head["_hook_event"], _delivery_id=delivery_id, _hook_injected=True,
                     )
                 except Exception as exc:  # noqa: BLE001 - 保留收件箱重试
                     logger.warning(f"[ChatBackend] 内部消息启动失败: {exc}")
                     started = None
                 if not started:
-                    self._set_mail_pending(session, delivery_id, True)
+                    for key in items:
+                        self._set_mail_pending(session, key, True)
                     return False
-                if clean_mail:
+                if "_subagent_mail" in head:
                     # 已启动后即使保存失败也不能再次发送。收件箱等到落盘再确认。
                     try:
                         self._persist_internal_delivery(session)
                     except Exception as exc:  # noqa: BLE001 - 保留实时事件，等待空闲补存
                         logger.warning(f"[ChatBackend] 内部消息回执保存失败: {exc}")
-            notify_subscribers(mail_item)
+            notify_subscribers()
             return True
 
     def mark_mail_answered(self, session_id: str, delivery_id: str) -> None:

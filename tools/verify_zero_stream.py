@@ -32,7 +32,7 @@ def _is_follow_up(request):
 @contextmanager
 def loopback(
     project, root, *, handoff=False, subagent=False, mailbox=False, team_mail=False, team=False,
-    context=False, chunks_count=_CHUNKS, handler_class=_Handler
+    context=False, chunks_count=_CHUNKS, handler_class=_Handler, delegate=None
 ):
     """在临时数据目录安装一个普通下游平台。仅监听本机随机端口。"""
     if team or team_mail:
@@ -41,7 +41,6 @@ def loopback(
         write(config, json.dumps({"enabled": True}))
     posts, requests, follow_ups = [], [], []
     request_lock = threading.Lock()
-    delegate = None
     if context:
         from tools.verify_zero_context import ContextRun
 
