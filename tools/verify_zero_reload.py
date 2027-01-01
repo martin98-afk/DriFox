@@ -43,6 +43,7 @@ def verify(
     scenario=None,
     scenario_timeout: int = 65,
     scenario_servo: bool = False,
+    scenario_restart: bool = False,
     application_root: Path | None = None,
 ):
     if zero_preview and (not scenario or zero_desktop):
@@ -175,7 +176,7 @@ def verify(
             timeout=scenario_timeout + 20 if scenario is not None else (180 if stress else 85),
         )
         result = root / "result.json"
-        if (handoff or mailbox or team_mail) and result.exists() and not run.returncode:
+        if (handoff or mailbox or team_mail or scenario_restart) and result.exists() and not run.returncode:
             if handoff:
                 from tools.verify_zero_stream import resume_in_js
 

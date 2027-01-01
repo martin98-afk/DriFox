@@ -34,7 +34,7 @@ def _start(store, monkeypatch, tmp_path):
     monkeypatch.setattr(RuntimeConnection, "start", lambda self: None)
     engine._start_worker([], {}, [], runtime=SimpleNamespace(id="test"))
     port = engine.get_current_worker()
-    port._session_events = SimpleNamespace(turn_id="turn", review=None, evidence=None)
+    port._session_events = SimpleNamespace(turn_id="turn", review=None, evidence=None, readback_only=False)
     port._runtime_audit = lambda: None
 
     def read():

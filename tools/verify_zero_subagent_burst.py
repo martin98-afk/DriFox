@@ -4,6 +4,7 @@ import argparse
 import json
 import re
 import shutil
+import sqlite3
 import threading
 import time
 from contextlib import contextmanager
@@ -91,8 +92,10 @@ def scenario(project, root):
     from tools.verify_zero_stream import loopback
 
     shutil.copy2(__file__, root / "tools/verify_zero_scenario.py")
-    with loopback(project, root, delegate=Burst()):
+    burst = Burst()
+    with loopback(project, root, delegate=burst):
         yield
+    print("父模型业务请求", burst.parents)
 
 
 def drive(app, root):
@@ -106,6 +109,39 @@ def drive(app, root):
         if chat and getattr(chat, "_current_model_name", "") == "fake-llm" and (root / "data/connected").exists():
             break
         yield 100
+    def cards():
+        widgets = [chat.chat_layout.itemAt(i).widget() for i in range(chat.chat_layout.count())]
+        return [c for c in widgets if getattr(c, "role", "") == "assistant"]
+
+    previous = root / "mailbox-first.json"
+    if previous.exists():
+        result = json.loads(previous.read_bytes())
+        sid = (root / "burst-sid").read_text()
+        record = chat.history_manager.get_session_by_session_id(sid, cache_messages=False)
+        assert record
+        start = time.monotonic()
+        if chat.backend.selected_session_id != sid:
+            chat._load_session_from_record(record)
+        while time.monotonic() - start < 15:
+            yield 50
+            if chat.backend.selected_session_id != sid or not cards():
+                continue
+            card = cards()[-1]
+            if not getattr(card.viewer, "_is_js_ready", False):
+                continue
+            seen = []
+            card.viewer.page().runJavaScript("document.body.innerText", seen.append)
+            while not seen and time.monotonic() - start < 15:
+                yield 20
+            if seen and DONE in str(seen[0]) and "RECHECK_07" in str(seen[0]):
+                result["restore_dom_s"] = round(time.monotonic() - start, 3)
+                break
+        assert "restore_dom_s" in result, result
+        yield 500
+        assert not chat._is_streaming
+        windows["TabManagerWindow"].grab().save(str(root / "stage-restored.png"))
+        write(root / "result.json", json.dumps(result))
+        return
     yield 500
     process = psutil.Process()
     samples = []
@@ -141,8 +177,6 @@ def drive(app, root):
     elapsed = time.monotonic() - ticks[0]
     timer.stop()
     gaps = sorted((b - a) * 1000 for a, b in zip(ticks, ticks[1:]))
-    import sqlite3
-
     db = next((root / "data").rglob("sessions.db"))
     conn = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)
     try:
@@ -166,13 +200,12 @@ def drive(app, root):
     assert not any(m["_subagent_mail"].get("pending") for m in mail)
     assert sum(bool(m["_subagent_mail"].get("answered")) for m in mail) == 10
     assert any(DONE in str(m.get("content")) for m in saved)
-    widgets = [chat.chat_layout.itemAt(i).widget() for i in range(chat.chat_layout.count())]
-    cards = [c for c in widgets if getattr(c, "role", "") == "assistant"]
-    quotes = [b for c in cards for b in (c._content_data or c._pending_content or [])
+    write(root / "burst-sid", sid)
+    quotes = [b for c in cards() for b in (c._content_data or c._pending_content or [])
               if b.get("custom_type") == "subagent_mail"]
     result = dict(elapsed_s=round(elapsed, 3), peak_rss_mib=max(samples), end_rss_mib=samples[-1],
                   gap_p95_ms=round(gaps[int((len(gaps)-1)*0.95)], 2), gap_max_ms=round(max(gaps), 2),
-                  saved=len(mail), quotes=len(quotes), cards=len(cards),
+                  saved=len(mail), quotes=len(quotes), cards=len(cards()), gaps_over_50=sum(g > 50 for g in gaps),
                   wakes=sum(bool(m["_subagent_mail"].get("starts_reply")) for m in mail))
     windows["TabManagerWindow"].grab().save(str(root / "stage-burst.png"))
     write(root / "result.json", json.dumps(result))
@@ -185,5 +218,5 @@ if __name__ == "__main__":
     parser.add_argument("--application-root", type=Path)
     parser.add_argument("--artifacts", type=Path)
     args = parser.parse_args()
-    print(verify(args.artifacts, scenario=scenario, scenario_timeout=85, scenario_servo=True,
+    print(verify(args.artifacts, scenario=scenario, scenario_timeout=85, scenario_servo=True, scenario_restart=True,
                  application_root=args.application_root))

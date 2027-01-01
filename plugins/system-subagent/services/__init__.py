@@ -21,6 +21,15 @@ class Managers:
         self.active = {}
         self.closed = False
         self.delivery = MainTimer(self._deliver, 1000, repeat=True)
+        self.burst = MainTimer(self._deliver, 180)
+
+    def _schedule_mail(self):
+        # 从首封开始计时，后续到达不延长窗口。原心跳继续兜底重启恢复、补存和跨进程来信。
+        if self.active and not self.closed and not self.burst.active:
+            self.burst.start()
+
+    def _mail_ready(self):
+        post_to_main(self._schedule_mail)
 
     def _started(self, scope_id, *_):
         if scope_id in self.active and scope_id not in self._holds:
@@ -32,6 +41,8 @@ class Managers:
             release()
 
     def _deliver(self):
+        if self.burst.active:
+            return
         for scope_id, (manager, _) in tuple(self.active.items()):
             try:
                 # 结束信号早于父会话的保存回执。等收件箱交付完成再允许服务换代。
@@ -86,7 +97,10 @@ class Managers:
         manager = module.create_manager(caps=self.pool, parent=parent)
         db = self.pool["storage.db"]
         store = module.SubAgentTaskStore(db)
-        threads = AgentThreadStore(db, module.SubAgentExecutor.process_id) if db is not None else None
+        threads = (
+            AgentThreadStore(db, module.SubAgentExecutor.process_id, on_mail=self._mail_ready)
+            if db is not None else None
+        )
         if first:
             if threads is not None:
                 threads.prepare_with_tasks(store)
@@ -121,6 +135,7 @@ class Managers:
                     self._release(scope_id)
         if not self.active:
             self.delivery.stop()
+            self.burst.stop()
 
     def close(self, *, persist=True):
         self.closed = True

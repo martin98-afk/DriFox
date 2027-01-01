@@ -24,7 +24,8 @@ class AgentThreadStore:
         with self.changed:
             self.changed.wait_for(lambda: self.revision != revision, timeout)
 
-    def __init__(self, db, owner):
+    def __init__(self, db, owner, *, on_mail=None):
+        self._on_mail = on_mail
         self.db = db
         self.turns = db.table("agent_turns")
         self.closed = db.table("closed_threads")
@@ -335,6 +336,8 @@ class AgentThreadStore:
         )
         if changed:
             self.notify()
+        if inserted and self._on_mail:
+            self._on_mail()
         return bool(inserted)
 
     def publish(self, turn_id, kind, message):
@@ -352,6 +355,8 @@ class AgentThreadStore:
         if not rows:
             raise ValueError("该轮次已关闭")
         self.notify()
+        if self._on_mail:
+            self._on_mail()
         return event_id
 
     def answer_question(self, session_id, turn_id, question_id, answer):
