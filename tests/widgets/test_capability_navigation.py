@@ -11,6 +11,54 @@ from plugins.qt_frontend.widgets.servo_view import servo_host_path
 page = import_module("plugins.capability-manager.ui.page")
 
 
+def test_management_requires_explicit_confirmation(qtbot, monkeypatch):
+    from types import SimpleNamespace
+    from PyQt5.QtWidgets import QLabel, QPushButton
+
+    calls = []
+
+    def change(cfg, enabled):
+        cfg.ai_capability_management.value = enabled
+        calls.append(enabled)
+
+    monkeypatch.setattr(page.CapabilityPage, "_create_view", lambda self: setattr(self, "_view", None))
+    monkeypatch.setattr(page, "capability_management", SimpleNamespace(set_management_enabled=change))
+    panel = page.CapabilityPage()
+    qtbot.addWidget(panel)
+    panel.cfg = SimpleNamespace(ai_capability_management=SimpleNamespace(value=False))
+    panel.resize(800, 640)
+    panel.show()
+    key = "ai_capability_management"
+
+    def click(text):
+        dialog = panel._management_dialog
+        next(b for b in dialog.findChildren(QPushButton) if b.text() == text).click()
+        qtbot.waitUntil(lambda: panel._management_dialog is None)
+
+    panel.write_value(key, "true")
+    first = panel._management_dialog
+    text = "".join(label.text() for label in first.findChildren(QLabel))
+    for term in ("常用技能", "工具", "钩子", "插件模型", "子代理", "MCP", "密钥", "保留"):
+        assert term in text
+    panel.write_value(key, "true")
+    assert panel._management_dialog is first and not calls
+    click("取消")
+    assert not calls
+    panel.write_value(key, "true")
+    panel._management_dialog.reject()
+    qtbot.waitUntil(lambda: panel._management_dialog is None)
+    assert not calls
+    panel.write_value(key, "true")
+    click("允许并开启")
+    panel.write_value(key, "true")
+    assert calls == [True] and panel._management_dialog is None
+    panel.write_value(key, "false")
+    assert calls == [True, False] and panel._management_dialog is None
+    panel.write_value(key, "true")
+    click("取消")
+    assert calls == [True, False]
+
+
 def test_overview_omits_token_estimation(monkeypatch):
     from types import SimpleNamespace
 

@@ -127,6 +127,8 @@ def register_ui(registry) -> None:
                 "search_items": ModelProfilesCard.search_items,
             },
         )
+        if "ui.events" in registry:
+            registry["ui.events"]()["subscribe"]("plugin.config.changed", ModelProfilesCard.sync_assistant_changes)
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[system-subagent] 模型档案设置卡注册失败: {e}")
     try:

@@ -1453,7 +1453,10 @@ def test_registered_skill_tool_and_batch(bot, qtbot, monkeypatch, tmp_path, skil
     call("team.capability.attach", change)
     call("team.capability.attach", change)
     assert b["capabilities"] == ["drifox-help", key] and other["capabilities"] == [key]
-    assert "DriFox 使用指南" not in c.store.path.read_text()
+    # 从已绑定的系统技能中取正文标识，文档标题调整不应破坏注入和移除检查。
+    source = (skill_library[0]["path"] / "drifox-help" / "SKILL.md").read_text(encoding="utf-8")
+    heading = next(line for line in source.splitlines() if line.startswith("# "))
+    assert heading not in c.store.path.read_text()
     results = []
 
     def stream(cfg, messages, tools, *args):
@@ -1467,7 +1470,7 @@ def test_registered_skill_tool_and_batch(bot, qtbot, monkeypatch, tmp_path, skil
     monkeypatch.setattr(bot.model, "stream", stream)
     assert c.start(b, "如何接入模型？")
     qtbot.waitUntil(lambda: bool(c.pending.get(b["id"])) or not c.active)
-    assert "本地内容" in results[0][0] and "DriFox 使用指南" in results[0][0]
+    assert "本地内容" in results[0][0] and heading in results[0][0]
     assert "skill" in results[0][2]
     request = c.pending[b["id"]][0]
     assert "models.md" in request["detail"]
@@ -1487,7 +1490,7 @@ def test_registered_skill_tool_and_batch(bot, qtbot, monkeypatch, tmp_path, skil
     assert b["capabilities"] == ["drifox-help"] and other["capabilities"] == []
     assert c.start(b, "继续")
     qtbot.waitUntil(lambda: not c.active)
-    assert "DriFox 使用指南" not in results[-1][0] and "skill" not in results[-1][2]
+    assert heading not in results[-1][0] and "skill" not in results[-1][2]
 
 
 def test_registered_skill_pack_and_project(bot, qtbot, monkeypatch, tmp_path, skill_library):

@@ -71,13 +71,22 @@ def _register_settings(registry):
     scalar = {"anyOf": [{"type": "boolean"}, {"type": "integer"}, {"type": "string", "minLength": 0}]}
     description = (
         "按用户要求修改软件设置或插件配置。先用 drifox_settings 查准确 key，expected 传当前值，"
-        "value 传新值，数值用整数，开关用布尔值，恢复默认传返回的 default。每次只改一项，插件须传 plugin。冲突时停止核对，勿强行覆盖。"
+        "value 传新值，数值用整数，开关用布尔值，恢复默认传返回的 default。普通字段每次一项，插件须传 plugin。冲突时停止核对。"
+        "修改模型先查 drifox_settings(scope=models)，再查 scope=model_options 确定候选 value。"
+        "用户明确要求全部统一时，key=plugin_models，expected 填 models 返回的 revision，value 填候选原值。"
+        "不传 plugin 修改全部公开插件模型（含备用和未启用档案），传 plugin 仅统一该插件。不会改变开关、默认供应商或当前会话。"
+        "只调一个模型用 plugin 和实际 key，档案另传 profile。"
+        "新增子代理等级用 plugin=system-subagent、key=add_model_profile、profile、label、description、"
+        "expected=该插件 scope=models 的 revision、value=候选或空串跟随统一模型。仅应用户要求另用 tiered_models 开启分级。"
     )
     params = {
         "type": "object",
         "properties": {
             "plugin": {"type": "string", "description": "仅改插件配置时填写准确插件 ID"},
-            "key": {"type": "string", "description": "设置项标识"},
+            "key": {"type": "string", "description": "设置项标识。统一全部插件模型用 plugin_models"},
+            "profile": {"type": "string", "description": "子代理档案 ID，小写字母开头，可含数字、下划线和短横线，最长48字符"},
+            "label": {"type": "string", "maxLength": 80, "description": "新增档案的显示名称"},
+            "description": {"type": "string", "maxLength": 240, "description": "新增档案适用的任务场景"},
             "expected": scalar,
             "value": scalar,
         },
@@ -89,7 +98,7 @@ def _register_settings(registry):
         "manage_settings", {"type": "function", "function": fn}, impl=_configure, danger="dangerous", icon="工具",
         cn_name="修改软件设置与插件配置", group="能力管理", description=description,
         metadata={"legacy_services": (), "permission_arg": "key", "discovery_terms": [
-            "切换深色模式", "调整聊天宽度", "关闭通知", "调整字体大小", "更换通知声音", "修改插件参数",
+            "切换深色模式", "调整聊天宽度", "关闭通知", "调整字体大小", "更换通知声音", "修改插件参数", "统一插件模型", "切换供应商和模型", "新增子代理等级", "创建模型档案",
         ]},
     )
 

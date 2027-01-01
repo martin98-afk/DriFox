@@ -233,6 +233,11 @@ def test_model_profiles_card_writes_through_two_argument_capability(qapp, monkey
 
     card = model_profiles_card.ModelProfilesCard()
 
+    values.update(subagent_model="Demo:fast", model_top="Demo:fast")
+    card.sync_assistant_changes({"plugin_name": "system-subagent", "source": "assistant"})
+    assert not writes and card._unified.currentData() == "Demo:fast"
+    assert card.reveal_setting("model_top").currentData() == "Demo:fast"
+
     # 新建：编辑行出现 → 填 ID/名称 → 保存，列表与配置同步
     card._start_add()
     assert card._editor is not None

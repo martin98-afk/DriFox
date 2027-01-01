@@ -216,6 +216,18 @@
       "type": "positive",
       "query": "找出所有需要配置供应商以及模型的配置",
       "expected_route": "drifox_settings scope=models 列出已注册模型选择器和跟随规则，不读本地文件"
+    },
+    {
+      "id": "H37",
+      "type": "positive",
+      "query": "刚才列的插件模型全部统一为同一家供应商的 Flash",
+      "expected_route": "drifox_settings 查 models 和 model_options，明确候选后用 manage_settings 的 plugin_models 批改并核验"
+    },
+    {
+      "id": "H38",
+      "type": "positive",
+      "query": "给子代理增加一个编码等级，先保持分级关闭",
+      "expected_route": "按 system-subagent 查询模型清单，用 add_model_profile 新增并核对，不改分级开关"
     }
   ]
 }

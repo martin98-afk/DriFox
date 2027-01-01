@@ -72,8 +72,11 @@ def _snapshot(tm, chat, query=""):
         "workbench_visible": workbench,
         "workbench_tab": panel.current_tab_id() if workbench else None,
         "window": {
-            "width": window.width(), "height": window.height(), "dpr": window.devicePixelRatioF(),
-            "active": window.isActiveWindow(), "minimized": window.isMinimized(),
+            "width": window.width(),
+            "height": window.height(),
+            "dpr": window.devicePixelRatioF(),
+            "active": window.isActiveWindow(),
+            "minimized": window.isMinimized(),
         },
         "focus": None,
         "controls": [],
@@ -98,11 +101,17 @@ def _snapshot(tm, chat, query=""):
             counts[key] = counts.get(key, 0) + 1
             if counts[key] > 3:
                 continue
-        data["controls"].append({
-            "id": key, "title": label, "visible": visible, "enabled": widget.isEnabled(),
-            "hovered": widget.underMouse(), "surface": key in surfaces._TARGETS,
-            "rect": [pos.x(), pos.y(), widget.width(), widget.height()],
-        })
+        data["controls"].append(
+            {
+                "id": key,
+                "title": label,
+                "visible": visible,
+                "enabled": widget.isEnabled(),
+                "hovered": widget.underMouse(),
+                "surface": key in surfaces._TARGETS,
+                "rect": [pos.x(), pos.y(), widget.width(), widget.height()],
+            }
+        )
     data["visible_bubbles"] = counts
     data["note"] = "rect 为窗口内 x、y、宽、高。每种气泡最多展示三个。遮挡、颜色和像素效果需要另行验证。"
     return data

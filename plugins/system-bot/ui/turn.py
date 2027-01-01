@@ -13,7 +13,7 @@ from threading import Event
 
 from drifox_zero.sdk import use
 
-from . import activity, hosttools, model, tool_reply
+from . import activity, contact, hosttools, model, tool_reply
 from .presets import fixed_steps
 from .store import line, now, uid
 from .teamwork import PLAN, SUMMARY, execute_steps, plan_from
@@ -97,7 +97,7 @@ def _history_row(row):
 
 def messages_for(history, bot, system, blocks):
     messages: list[dict] = [dict(role="system", content=system)]
-    for row in history:
+    for row in tool_reply.model_history(history):
         if row.get("who") == "System" or row.get("aside"):
             continue
         own = row.get("botId") == bot["id"]
@@ -177,6 +177,11 @@ def tool_context(tools, host, workspace):
             notes.append("终端可访问其他目录。查找和阅读文件优先使用可用的文件工具，避免连续调用终端反复探查。")
     if "list_files" in names:
         notes.append(f"额外工具 list_files、read_file、create_file 仅支持 {workspace} 内的相对路径。")
+    if set(names) & {"list_files", "read_file", "list", "read", "scan_repo"}:
+        notes.append(
+            "用户说当前软件或项目时，先从本轮工作目录核实。梳理架构时先看目录与项目清单，再读入口和关键调用。"
+            "依据实际读取的代码说明模块、数据流和文件位置，区分已核实的事实与推断。"
+        )
     return "\n" + "\n".join(notes)
 
 
@@ -188,7 +193,7 @@ class Turn:
     def __init__(self, home, target, history, members, configs, job, aside=False):
         self.home = home
         self.target = target
-        self.history = [_history_row(row) for row in history if not row.get("aside")]
+        self.history = [_history_row(row) for row in tool_reply.model_history(history) if not row.get("aside")]
         self.members = members
         self.configs = configs
         self.job = job
@@ -353,6 +358,10 @@ class Turn:
         automatic = bool(self.job.get("activityId") and not self.aside)
         if automatic and bot["id"] == self.target["id"]:
             system += "\n" + activity.ASSISTANT
+        elif self.job.get("messageBody"):
+            system += (
+                f"\n{self.target['name']} 代用户向你传话。请以你自己的身份简短回复这条消息，不调用工具或再次转发。"
+            )
         elif automatic:
             system += (
                 "\n你是本次分工中实际执行任务的助手。最后一条消息是交给你的具体分工。"
@@ -364,6 +373,8 @@ class Turn:
                 "需要长篇内容时先说简短摘要，再提供正文。用户指定格式或篇幅时按其要求。"
             )
         if kind == "plan":
+            if tools:
+                system += "\n需要工具时先按原生工具协议实际调用。以下答复格式仅用于不再需要工具的最终输出。"
             system += (
                 "\n" + (activity.plan_instructions(self.job, can_delegate=bool(task)) if automatic else PLAN) + task
             )
@@ -387,7 +398,7 @@ class Turn:
             row["updates"] = [dict(text=takeover, at=now())]
         if automatic:
             row["fileBase"] = str(workspace)
-            if bot["id"] != self.target["id"] and not self.job.get("directIds"):
+            if bot["id"] != self.target["id"] and (self.job.get("messageBody") or not self.job.get("directIds")):
                 row["delegated"] = True
             if bot.get("temporary"):
                 row["temporary"] = True
@@ -428,6 +439,7 @@ class Turn:
                 current[0] = dict(role="system", content=system + "\n本轮是最后一次工具机会。信息足够时直接交付。")
             repairing = False
             visible = tool_reply.TextGuard(examples=examples and request_no == 1 and not closing)
+            opening = tool_reply.ReplyStart()
             preface = tool_reply.ToolPreface() if automatic and tools else None
             thoughts = tool_reply.TextGuard()
             plan = _PlanReply() if kind == "plan" else None
@@ -458,7 +470,7 @@ class Turn:
                                 return
                     natural = not start.startswith("{")
                     delta, prefix = prefix, ""
-                shown = visible.feed(delta if plan is None or natural else plan.feed(delta))
+                shown = opening.feed(visible.feed(delta if plan is None or natural else plan.feed(delta)))
                 if preface and (natural or not plan):
                     shown = preface.feed(shown)
                 if shown:
@@ -528,8 +540,33 @@ class Turn:
                 )
                 return response
 
+            def echoed(reply):
+                if tool_reply.is_notice(reply):
+                    return True
+                if plan and not natural and first and (meta := activity.metadata(reply)):
+                    return tool_reply.is_notice(meta["reply"])
+                return False
+
             response = request(current, text, thinking)
-            tail = visible.finish()
+            repeated = echoed(response["text"])
+
+            # 首次只收到历史占位文字时没有任何调用待执行。保留原工具权限，给模型一次纠正机会。
+            # 已收到工具返回时只能据实收尾，绝不重新调用工具。内层重试也计入用量。
+            if request_no == 1 and not closing and not response["calls"] and repeated:
+                retry = [dict(current[0], content=current[0]["content"] + "\n" + tool_reply.RETRY), *current[1:]]
+                first, prefix = True, ""
+                natural = None if automatic and kind == "plan" else False
+                plan = _PlanReply() if kind == "plan" else None
+                opening = tool_reply.ReplyStart()
+                visible = tool_reply.TextGuard(examples=examples)
+                preface = tool_reply.ToolPreface() if automatic and tools else None
+                if self.token.tools_off.is_set():
+                    tools = []
+                response = request(retry, text, thinking)
+                repeated = echoed(response["text"])
+                if not response["calls"] and repeated:
+                    raise ValueError("模型连续返回旧状态，没有回答这条请求。未执行新操作，可在活动中重试。")
+            tail = opening.feed(visible.finish()) + opening.finish()
             if preface and (natural or not plan):
                 tail = preface.feed(tail)
             if tail:
@@ -539,11 +576,11 @@ class Turn:
             raw = response["text"]
             # 正文中的协议没有调用权限。即便同一响应里有正规调用，也不可把伪调用交给下一轮。
             clean, blocked = tool_reply.inspect_text(raw, examples=visible.examples)
-            invalid = blocked or visible.blocked
+            invalid = repeated or blocked or visible.blocked
             if thoughts.blocked:
                 response["reasoning"] = ""
             if invalid:
-                raw = response["text"] = clean if blocked and (natural or not plan) else ""
+                raw = response["text"] = clean if not repeated and blocked and (natural or not plan) else ""
             if (invalid and not (response["calls"] and tools)) or (closing and (response["calls"] or not raw.strip())):
                 if self.aside:
                     raise ValueError("模型未给出有效的文字答复，侧问不会执行工具请求。")
@@ -558,7 +595,7 @@ class Turn:
                 if meta := activity.metadata(raw):
                     raw = meta["reply"].strip()
                 raw, blocked = tool_reply.inspect_text(raw)
-                if blocked or response["calls"] or not raw:
+                if blocked or response["calls"] or not raw or tool_reply.is_notice(raw):
                     raise ValueError("未能生成总结，最后一条工具请求没有执行。请先核对已有记录，避免重复操作。")
                 self.send("replace", rid, raw)
                 answer = raw
@@ -661,6 +698,16 @@ class Turn:
             self.send("activity", activity.title(self.job["task"]), None, True)
 
     def dispatch(self):
+        if body := self.job.get("messageBody"):
+            steps = [dict(botId=key, task="", dependsOn=[]) for key in self.job["directIds"]]
+            replies, failures = execute_steps(self, [line("User", body)], steps)
+            if result := contact.receipt(self.job, replies):
+                row = line(self.target["name"], result, botId=self.target["id"], kind="summary")
+                self.send("begin", row)
+                self.send("settled", row["id"], 0)
+            if failures:
+                raise ValueError("\n".join(failures))
+            return
         lead = next(
             (m for m in self.members if m["id"] == self.target.get("adminId", self.target["id"])), self.members[0]
         )

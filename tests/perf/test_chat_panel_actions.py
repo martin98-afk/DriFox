@@ -25,23 +25,27 @@ def test_share_switching(qapp, qtbot):
 
     card = ShareCardContent()
     qtbot.addWidget(card)
-    card.resize(540, 300)
+    card.resize(760, 680)
     messages = [
-        {"role": "assistant", "timestamp": "2026-12-20 12:20:00", "content": f"第 {i} 组" + "界面测量 · 示例 " * 200}
+        {
+            "role": "user" if i % 2 == 0 else "assistant",
+            "timestamp": "2026-12-20 12:20:00",
+            "content": f"第 {i} 组" + "界面测量 · 示例 " * 200,
+        }
         for i in range(2400)
     ]
     card.set_messages({"title": "前端交互", "messages": messages})
     card.show()
-    card._preview_toggle.click()
-    for fmt in ("json", "markdown"):
 
-        def run(fmt=fmt):
-            card._format_btns["html"].click()
-            card._format_btns[fmt].click()
-            assert len(card._preview_content.text()) == 401
-            card.grab()
+    def run():
+        card._last.click()
+        card._all.click()
+        card._preview_toggle.click()
+        assert 0 < len(card._preview_content.toPlainText()) < 9000
+        card.grab()
+        card._preview_toggle.click()
 
-        _measure(f"2400 条消息从 HTML 切回 {fmt} 并抓图", run, qapp)
+    _measure("2400 条消息切换末轮、全选、预览并抓图", run, qapp)
 
 
 def test_activity_sync(qapp, qtbot):

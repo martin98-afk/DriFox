@@ -151,7 +151,14 @@ registerPage('capabilities', function (row) {
         const line=el('div','ca-loading');
         function control(label,key,enabled,tip){
             const field=el('div','ca-quick');
-            const box=makeSwitch({key},enabled,'');
+            // 等宿主明确授权后再显示开启，取消或关闭弹窗无需回滚开关。
+            const pending=key==='ai_capability_management'&&!enabled;
+            const box=pending?button('',()=>bridge.setValue(key,'true'),'switch'):makeSwitch({key},enabled,'');
+            if(pending){
+                box.dataset.key=key;
+                box.setAttribute('role','switch');
+                box.setAttribute('aria-checked','false');
+            }
             box.removeAttribute('aria-labelledby');
             box.setAttribute('aria-label',label);
             box.title=tip;

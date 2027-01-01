@@ -102,7 +102,10 @@ def execute_steps(turn, history, steps, plan_id=None):
             deps = step["dependsOn"]
             if not all(d in outputs for d in deps):
                 continue
-            if serial and not plan_id:
+            if turn.job.get("messageBody"):
+                # 传话不向下一位成员附送其他人的答复。
+                context = list(history)
+            elif serial and not plan_id:
                 # 串行直接回复续做时，不把排在后面的已完成答案提前交给前一位成员。
                 prior = []
                 for item in steps:

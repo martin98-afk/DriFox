@@ -734,7 +734,8 @@ def _search_impl(tool_ctx=None, **kw):
         return ToolResult(False, error="工具查询不支持 checks 或 experience_id，请只传查询条件。")
     tool_names = _as_str_list(kw.get("tool_names"))
     path = kw.get("schema_path") or ""
-    if isinstance(path, str) and not path.strip():
+    # 单查时有的模型把工具名也填进路径，等价于请求该定义的根节点。
+    if isinstance(path, str) and (not path.strip() or tool_names == [path]):
         path = ""
     if discover and (tool_names or path):
         return ToolResult(False, error="discover 用 queries 描述任务，精确查询请使用 search。")

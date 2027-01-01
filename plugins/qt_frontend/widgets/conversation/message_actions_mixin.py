@@ -36,10 +36,9 @@ from .window_host import ConversationHost
 
 class MessageActionsMixin(ConversationHost):
     def _on_share_clicked(self):
-        """分享当前对话：切换分享卡片显示"""
-        # 如果卡片正在关闭中（状态为 visible），直接 toggle 关闭
-        if self._card_manager.is_card_visible("share", self._window_id):
-            self._card_manager.hide_card("share", self._window_id)
+        """在主窗口遮罩中选择要分享的轮次。"""
+        if self._share_card_content is not None and self._share_card_content.isVisible():
+            self._share_card_content.reject()
             return
 
         session = self.session_manager.get_current_session()
@@ -68,11 +67,18 @@ class MessageActionsMixin(ConversationHost):
             )
             return
 
-        # 分享卡在打开时展示快照，实际导出前会重新读库，包含打开卡片后到达的流式片段。
+        def refresh_record():
+            current = self.session_manager.get_current_session()
+            if current is None or current.session_id != session.session_id:
+                return {}
+            return self._load_session_export_record(current)
+
         self._ensure_share_card()
-        self._share_card_content.set_record_provider(lambda: self._load_session_export_record(session))
+        self._share_card_content.set_record_provider(refresh_record)
         self._share_card_content.set_messages(record, session.name or "")
-        self._card_manager.toggle_card("share", self._window_id)
+        # macOS 的 QDialog.open() 会将嵌入遮罩转换成独立的 Sheet。
+        self._share_card_content.show()
+        self._share_card_content.setFocus(Qt.PopupFocusReason)
 
     def _load_session_export_record(self, session) -> dict:
         """读取最新消息并构建分享记录，供打开分享卡及实际导出时共用。"""

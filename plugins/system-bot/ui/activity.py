@@ -4,7 +4,7 @@ import json
 import re
 from itertools import islice
 
-from . import recall
+from . import recall, tool_reply
 from .memory import _terms, preference
 from .presets import READ, WEB
 from .store import line, lines, now, uid
@@ -41,7 +41,8 @@ DIRECT_LABEL = (
 )
 TEAM_PLAN = (
     "复杂任务可交给助手独立取证和复核，避免重复执行操作。用户要求多人独立完成时，直接在 assignments 里分派。"
-    "系统会执行分派，不用调用工具查找助手。"
+    "系统会执行分派，不用调用工具查找助手。与团队助手交流或询问意见时，直接通过 assignments 交给相应成员。"
+    "不使用终端、文件或网页模拟发信。只有收到成员的实际回复后才能声称对方已回复。"
     "reply 面向用户，title 是简短活动标题，needsInput 仅在确实等待用户处理时为 true。"
     "助手只看到当前请求和分工，分派时补上必要的背景，避免带入无关对话。"
     "每位助手只分派一次，确需使用其他人结果时把上游成员 ID 加入 dependsOn，不得形成循环。"
@@ -393,6 +394,14 @@ def related(jobs, text, requested="", rows=(), materials=None):
     if recall.explicit_reference(query):
         # 未定位到旧事时仍有主对话。不要把一个不相关的旧附件重新发给模型。
         return None
+    # 传话是一次独立交付。已有成员名、引用和旧事匹配优先；明确的新工作不再等报告完成才分开。
+    if (
+        latest.get("messageBody")
+        and _INDEPENDENT.match(query)
+        and len(words) >= 4
+        and not (_LAST_REPLY.search(query) or _STEER.search(query) or _CONTEXT.search(query))
+    ):
+        return None
     if latest.get("status") in ACTIVE:
         return latest if _STEER.search(query) else None
     if latest.get("status") == "completed" and not (latest.get("needsInput") or latest.get("resolved")):
@@ -543,7 +552,7 @@ def history(target, job, jobs, *, before_user="", refs=()):
     rows = [r for r in lines(target) if r.get("runId") in order and not r.get("temporary") and not r.get("delegated")]
     rows.sort(key=lambda r: order[r["runId"]])
     quoted = {r.get("lineId") for r in refs or () if r.get("id") == target["id"] and not r.get("excerptOnly")}
-    return recall.relevant(rows, job.get("task", ""), COMMON_TERMS, quoted)
+    return recall.relevant(tool_reply.model_history(rows), job.get("task", ""), COMMON_TERMS, quoted)
 
 
 def aside_history(target, jobs, text, requested, materials):
@@ -563,13 +572,13 @@ def aside_history(target, jobs, text, requested, materials):
         and not r.get("delegated")
         and not r.get("aside")
     ]
-    return recall.relevant(current, text, COMMON_TERMS)
+    return recall.relevant(tool_reply.model_history(current), text, COMMON_TERMS)
 
 
-# 仅用于没有结构化归属的回复。指代或修改意味着需保留上下文，不能据此新分组。
+# 指代和修改都需要沿用原工作。
 _CONTEXT = re.compile(
     r"^(?:请|帮我|给我|麻烦你)?(?:再|先|只|仍|还|把|增加|加上|改|换|跟|按)|"
-    r"这(?!个?[周月年天])|那|同样|前面|其中|保留|分别|还是|换一|"
+    r"这(?!个?[周月年天])|那|同样|前面|其中|保留|分别|还是|换一|[他她它]们|对方|大家的|"
     r"^(?:请|帮我)?(?:(?:标题|语气|字号|字体|行距|颜色|段落|开头|结尾|长度)(?:太|有点|不够|再|更|[大小长短粗细]一)|"
     r"每[页行段][一二两三四五六七八九十\d]+[列行字栏])|"
     r"\b(?:it|its|this|that|them|these|those|instead|again|same|also|previous|former|latter)\b|"
@@ -616,6 +625,10 @@ def independent_result(job, history, reply):
             prior.update(terms(row["text"][:1500]))
             found = True
     # 只要正文仍在沿用原方案的内容，就保留原活动。
+    # 新要求与既有主题完全无交集时，报告中偶然出现的旧词不能把它绑回去。
+    # 例如「智能体」会贡献「智能」「能体」两个片段，但提问本身只要求整理软件架构。
+    if found and shared and not (prompt & prior) and _INDEPENDENT.match(text):
+        return True
     return found and not (shared & prior) and len((prompt | result) & prior) < 2
 
 

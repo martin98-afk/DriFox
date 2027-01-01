@@ -1,17 +1,12 @@
-"""预览只取首段，完整导出保留格式。检查切换中间帧和关闭动效。"""
+"""分享弹窗选区、预览与导出范围。"""
 
 import json
+from unittest.mock import Mock
 
 import pytest
+from PyQt5.QtCore import Qt
 
-from plugins.qt_frontend.utils.design_tokens import Animations
 from plugins.qt_frontend.widgets.cards.floating import share_card as ui
-
-
-@pytest.mark.parametrize("size", [0, 399, 400, 401, 5000])
-def test_preview_boundary(size):
-    text = "你" * size
-    assert ui._preview_prefix([text[:196], text[196:400], text[400:]]) == text[:400] + ("…" if size > 400 else "")
 
 
 def test_full_markdown_preserves_sections_and_metadata():
@@ -27,107 +22,133 @@ def test_full_markdown_preserves_sections_and_metadata():
     assert ui._export_markdown(messages).startswith("# 对话分享 — 问题\n\n## 👤 User")
 
 
-@pytest.mark.parametrize("fmt", ["json", "markdown"])
-def test_preview_reads_only_what_it_displays(qtbot, fmt):
-    class Tail(dict):
-        def get(self, *args, **kwargs):
-            raise AssertionError("预览越过可见片段")
-
-        def items(self):
-            raise AssertionError("JSON 预览触及末条")
-
+@pytest.fixture
+def dialog(qtbot):
     card = ui.ShareCardContent()
     qtbot.addWidget(card)
-    messages = [{"role": "user", "content": "问题与答案" * 250}, Tail(role="tool", content="尾部")]
-    record = {"title": "摘要", "messages": messages}
-    card.set_messages(record)
-    card._select_format(fmt)
+    card.resize(800, 720)
+    card._show_info = Mock()
+    card.set_messages(
+        {
+            "title": "不应带出未选标题",
+            "project": "未选项目",
+            "messages": [
+                {"role": "user", "content": "内部路径", "_hook_event": "SessionStart"},
+                {"role": "user", "content": "收到提醒", "_hook_event": "SessionSend", "_turn_id": "reminder"},
+                {"role": "user", "content": "内部指令", "_hook_injected": True, "_turn_id": "hidden"},
+                {"role": "assistant", "content": "确认收到"},
+                {"role": "user", "content": "第二个问题"},
+                {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "reasoning", "content": "思考详情"},
+                        {"type": "text", "text": "所选回答"},
+                    ],
+                },
+                {"role": "tool", "content": "工具详情"},
+                {"role": "system", "content": "系统消息"},
+                {"role": "user", "content": "最后一问"},
+                {"role": "assistant", "content": "最后回答"},
+            ],
+        }
+    )
+    card.show()
+    return card
+
+
+@pytest.mark.parametrize("fmt", ["markdown", "html"])
+def test_subset_and_details(dialog, qtbot, fmt):
+    card = dialog
+    assert card._selected() == [0, 1, 2]
+    all_text = card._render(card._snapshot(fmt), fmt)
+    assert "收到提醒" in all_text and "确认收到" in all_text
+    assert "内部路径" not in all_text and "内部指令" not in all_text
+    card._all.click()
+    assert not card._selected() and not card._upload_btn.isEnabled() and not card._copy_btn.isEnabled()
+    rect = card._list.visualRect(card._model.index(1))
+    qtbot.mouseClick(card._list.viewport(), Qt.LeftButton, pos=rect.center())
+    assert card._selected() == [1] and card._all.checkState() == Qt.PartiallyChecked
+    record = card._snapshot(fmt)
+    text = card._render(record, fmt)
+    assert "第二个问题" in text and "所选回答" in text
+    assert not any(
+        term in text for term in ("内部路径", "收到提醒", "最后一问", "思考详情", "工具详情", "未选", "系统消息")
+    )
+    card._details.click()
     card._preview_toggle.click()
-    messages[1] = dict(messages[1])
-    full = card._get_export_text()
-    assert "尾部" in full and card._preview_content.text() == full[:400] + "…"
-    if fmt == "json":
-        assert json.loads(full) == record
-
-
-def test_format_switch_retargets_and_respects_motion(qapp, qtbot, monkeypatch):
-    card = ui.ShareCardContent()
-    qtbot.addWidget(card)
-    monkeypatch.setattr(Animations, "motion_enabled", lambda: True)
-    card.resize(460, 300)
-    buttons = card._format_btns
-    control = card._format_indicator
-    card._select_format("json")
-    card.show()
-    qapp.processEvents()
-    assert control.indicator.geometry() == buttons["json"].geometry()
-    buttons["html"].click()
-    assert control.running
-    control._anim.setCurrentTime(control._anim.duration() // 3)
-    middle = control.indicator.geometry()
-    assert buttons["json"].x() < middle.x() < buttons["html"].x()
-    buttons["markdown"].click()
-    assert control.indicator.geometry() == middle
-    card.hide()
-    assert not control.running
-    card.resize(530, 320)
-    card.show()
-    qtbot.waitUntil(lambda: control.indicator.geometry() == buttons["markdown"].geometry())
-    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
-    buttons["html"].click()
-    assert not control.running and control.indicator.geometry() == buttons["html"].geometry()
-    assert buttons["html"].isChecked() and card._upload_btn.isVisible()
-
-
-def test_new_format_starts_at_top_and_same_content_preserves_position(qapp, qtbot):
-    card = ui.ShareCardContent()
-    qtbot.addWidget(card)
-    card.set_messages({"messages": [{"role": "user", "content": "内容"}] * 40})
+    text = card._render(card._snapshot(fmt), fmt)
+    assert "工具详情" in text and "思考详情" in text and "系统消息" not in text
+    preview = card._preview_content.toPlainText()
+    assert "工具详情" in preview and "所选回答" in preview and "最后回答" not in preview
+    assert not card._details.isEnabled() and not card._all.isEnabled()
     card._preview_toggle.click()
-    card.resize(460, 315)
-    card.show()
-    bar = card._preview_area.verticalScrollBar()
-    qtbot.waitUntil(lambda: bar.maximum() > 0)
-    bar.setValue(bar.maximum())
-    card._format_btns["json"].click()
-    assert bar.value() == bar.maximum() > 0
-    card._format_btns["markdown"].click()
-    qapp.processEvents()
-    assert bar.value() == 0 and bar.maximum() > 0
+    card._all.click()
+    assert card._selected() == [0, 1, 2]
+    card._last.click()
+    assert card._selected() == [2]
+    full = json.loads(card._render(card._snapshot("json"), "json"))
+    assert full == card._record
 
 
-def test_hidden_notifications_excluded_from_share_but_retained_in_backup(qtbot):
-    messages = [
-        {"role": "user", "content": "内部路径", "_hook_event": "SessionStart"},
-        {"role": "user", "content": "收到提醒", "_hook_event": "SessionSend", "_turn_id": "reminder"},
-        {"role": "user", "content": "内部指令", "_hook_injected": True, "_turn_id": "hidden"},
-        {"role": "assistant", "content": "确认收到"},
-    ]
-    card = ui.ShareCardContent()
-    qtbot.addWidget(card)
-    card.set_messages({"messages": messages})
-    assert card._title.text() == "收到提醒"
-    card._preview_toggle.setChecked(True)
-    for fmt in ("markdown", "html"):
-        card._select_format(fmt)
-        preview = card._preview_content.text()
-        text = card._get_export_text()
-        assert "收到提醒" in preview and "内部路径" not in preview
-        assert "内部路径" not in text and "内部指令" not in text
-        assert "收到提醒" in text and "确认收到" in text
-    card._select_format("json")
-    assert json.loads(card._get_export_text())["messages"] == messages
+def test_preview_is_incremental_and_preserves_selection(dialog, qtbot):
+    messages = [{"role": "user", "content": str(i) + "答" * 800} for i in range(120)]
+    dialog.set_messages({"messages": messages})
+    dialog._list.scrollToBottom()
+    bar = dialog._list.verticalScrollBar()
+    assert bar.value() > 0
+    dialog._preview_toggle.click()
+    preview = dialog._preview_content
+    assert len(preview.toPlainText()) < 9000
+    scroll = preview.verticalScrollBar()
+    for _ in range(24):
+        scroll.setValue(scroll.maximum())
+        if "119答" in preview.toPlainText():
+            break
+    assert "119答" in preview.toPlainText()
+    dialog._preview_toggle.click()
+    assert bar.value() == bar.maximum() and len(dialog._selected()) == 120
+
+
+def test_preview_keeps_snapshot_and_stale_selection_never_publishes(dialog, monkeypatch):
+    record = dict(dialog._record)
+    dialog.set_record_provider(lambda: record)
+    dialog._last.click()
+    dialog._preview_toggle.click()
+    record["messages"] = [*record["messages"], {"role": "user", "content": "新消息"}]
+    assert "新消息" not in dialog._render(dialog._snapshot("html"), "html")
+    dialog._preview_toggle.click()
+    worker = Mock()
+    monkeypatch.setattr(ui, "_EdgeOneDeployThread", worker)
+    dialog._upload_btn.click()
+    worker.assert_not_called()
+    assert not dialog._selected()
+    assert "重新选择" in dialog._show_info.call_args.args[0]
+
+
+def test_export_menu_separates_full_archive(dialog, monkeypatch):
+    clipboard = Mock()
+    monkeypatch.setattr(ui.QApplication, "clipboard", lambda: clipboard)
+    dialog._last.click()
+
+    def select(menu, pos):
+        items = {a.text(): a for a in menu.actions()}
+        assert not items["完整会话 · 含内部上下文"].isEnabled()
+        items["复制 HTML 源码"].trigger()
+        html = clipboard.setText.call_args.args[0]
+        assert "最后一问" in html and "收到提醒" not in html
+        items["复制完整 JSON"].trigger()
+        assert json.loads(clipboard.setText.call_args.args[0]) == dialog._record
+
+    monkeypatch.setattr(ui.ActionMenu, "exec_once", select)
+    dialog._save_btn.click()
 
 
 def test_extension_added_before_replacement_confirmation(qtbot, monkeypatch, tmp_path):
-    from unittest.mock import Mock
-
     from PyQt5.QtWidgets import QMessageBox
 
     card = ui.ShareCardContent()
     qtbot.addWidget(card)
     card.set_messages({"messages": [{"role": "user", "content": "示例"}]})
-    card._select_format("markdown")
     dest = tmp_path / "对话"
     monkeypatch.setattr(ui.QFileDialog, "getSaveFileName", lambda *_: (str(dest), ""))
     monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
@@ -145,3 +166,30 @@ def test_extension_added_before_replacement_confirmation(qtbot, monkeypatch, tmp
     card._on_save_file()
     cancel.assert_called_once()
     assert "示例" in target.read_text() and not dest.exists()
+
+
+def test_save_cancelled_if_dialog_switched_sessions(dialog, monkeypatch, tmp_path):
+    destination = tmp_path / "example.md"
+
+    def choose_path(*_):
+        dialog.set_messages({"session_id": "new", "messages": [{"role": "user", "content": "新对话"}]})
+        return str(destination), ""
+
+    monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(ui.QFileDialog, "getSaveFileName", choose_path)
+    monkeypatch.setattr(ui.subprocess, "Popen", Mock())
+    dialog._on_save_file()
+    assert not destination.exists()
+    assert "重新保存" in dialog._show_info.call_args.args[0]
+
+
+def test_narrow_controls_and_long_title(dialog, qtbot):
+    dialog.set_messages({"title": "很长的标题" * 50, "messages": [{"role": "user", "content": "正文"}] * 8})
+    dialog.resize(360, 440)
+    qtbot.waitUntil(lambda: dialog.widget.width() < 350)
+    for button in (dialog._all, dialog._last, dialog._preview_toggle, dialog._upload_btn, dialog._save_btn):
+        assert dialog.widget.rect().contains(button.geometry())
+        assert button.width() >= button.sizeHint().width()
+    assert dialog._list.height() >= dialog._list.sizeHintForRow(0)
+    assert dialog._all.geometry().right() < dialog._last.geometry().left()
+    assert dialog._last.geometry().right() < dialog._preview_toggle.geometry().left()

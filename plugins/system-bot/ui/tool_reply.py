@@ -7,6 +7,12 @@ import re
 _MARK = re.compile(r"<\s*(?:/\s*)?[|｜]{1,2}\s*DSML\s*[|｜]", re.I)
 _PARTIAL = re.compile(r"<\s*(?:/\s*)?(?:[|｜]{1,2}\s*(?:D|DS|DSM|DSML\s*)?)?", re.I)
 NOTICE = "上次未能生成总结，最后一条工具请求没有执行。"
+NO_ANSWER = "这条请求没有得到有效答复，未执行工具。"
+RETRY = (
+    "本轮还未执行工具。请处理用户最后一条请求，忽略此前的状态提示。"
+    "涉及本机项目或文件时先通过本轮提供的只读工具核对实际内容。"
+    "工具必须通过结构化调用通道使用，不能把工具格式或执行状态当作答复。"
+)
 DELIVER = (
     "本轮只能用自然语言作答。工具和分工均已关闭，不再提出调用请求，不输出工具标记。"
     "依据已有返回直接说明结果、关键数据和未完成的部分。没有回执的操作不能声称已完成。"
@@ -31,6 +37,46 @@ _SELF_TALK = (
     "user says ",
     "user asks ",
 )
+
+
+def is_notice(text):
+    """只识别被原样复述的界面占位信息，不吞掉用户原话或对报错的解释。"""
+    return text.strip() in (NOTICE, NO_ANSWER)
+
+
+def unavailable(row):
+    if not row.get("botId") or row.get("who") in ("System", "User"):
+        return False
+    text = row.get("text", "")
+    return is_notice(text) or bool((row.get("toolStop") or row.get("toolEvents")) and text.endswith("\n\n" + NOTICE))
+
+
+def model_history(rows):
+    """错误提示只供展示。按轮次排除无效问答，不能遗留一条似乎仍需执行的旧用户指令。"""
+    failed = {r["runId"] for r in rows if r.get("runId") and unavailable(r)}
+    return [r for r in rows if r.get("runId") not in failed and not (not r.get("runId") and unavailable(r))]
+
+
+class ReplyStart:
+    """只暂存与旧状态文字一致的开头，确保流式分片和分工 JSON 中的 reply 都不闪出旧提示。"""
+
+    def __init__(self):
+        self.pending = ""
+        self.started = False
+
+    def feed(self, delta):
+        if self.started:
+            return delta
+        self.pending += delta
+        start = self.pending.strip()
+        if NOTICE.startswith(start) or NO_ANSWER.startswith(start):
+            return ""
+        self.started = True
+        text, self.pending = self.pending, ""
+        return text
+
+    def finish(self):
+        return "" if is_notice(self.pending) else self.pending
 
 
 class ToolPreface:
@@ -126,7 +172,7 @@ class SavedReplies:
     def __init__(self, data):
         self.updates = {}
         self.originals = {}  # 保留对象引用，历史被移除后 Python 不能重用其 id。
-        affected = set()
+        affected = {}
         for group, field in self._groups:
             for target in data[group]:
                 for row in target.get(field, []):
@@ -137,16 +183,22 @@ class SavedReplies:
                         if len(shown) != len(row["updates"]):
                             self.updates[id(row)] = (row, shown.copy(), row["updates"])
                             row["updates"] = shown
-                    if not row.get("toolStop") and not (row.get("toolEvents") and _MARK.match(row["text"].lstrip())):
-                        continue
                     text = row["text"]
-                    prefix, blocked = inspect_text(text)
-                    if blocked:
-                        visible = (prefix.rstrip() + "\n\n" + NOTICE).strip()
-                        self.originals[id(row)] = (row, visible, text)
-                        row["text"] = visible
-                        if row.get("runId"):
-                            affected.add(row["runId"])
+                    if is_notice(text) and not row.get("toolEvents") and not row.get("toolStop"):
+                        # 旧模型曾把界面提示复述为成功答复。零次调用时不能暗示执行过命令。
+                        visible = note = NO_ANSWER
+                    elif row.get("toolStop") or (row.get("toolEvents") and _MARK.match(text.lstrip())):
+                        prefix, blocked = inspect_text(text)
+                        if not blocked:
+                            continue
+                        note = NOTICE
+                        visible = (prefix.rstrip() + "\n\n" + note).strip()
+                    else:
+                        continue
+                    self.originals[id(row)] = (row, visible, text)
+                    row["text"] = visible
+                    if row.get("runId"):
+                        affected[row["runId"]] = note
         if affected:
             for job in data["jobs"]:
                 if (
@@ -154,7 +206,7 @@ class SavedReplies:
                     and job.get("status") == "completed"
                     and not (job.get("dismissed") or job.get("resolved") or job.get("attention"))
                 ):
-                    job.update(needsInput=True, attention=NOTICE)
+                    job.update(needsInput=True, attention=affected[job["id"]])
 
     def snapshot(self, data):
         if not self.originals and not self.updates:

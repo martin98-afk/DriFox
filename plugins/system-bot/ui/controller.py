@@ -10,7 +10,7 @@ from threading import Thread
 from PyQt5.QtCore import QObject, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QApplication
 
-from . import activity, conversation, model
+from . import activity, contact, conversation, model
 from . import skills as host_skills
 from .memory import memory_for, suggestion
 from .presets import REVIEW_PROMPT, fixed_steps, missing_material
@@ -126,6 +126,7 @@ class Controller(QObject):
         job, user = activity.submission(
             target, self.data["jobs"], text, files, refs, client, no_tools, activity_id, self.materials
         )
+        contact.bind(target, self.members(target), self.data["jobs"], job, user)
         if spoken:
             job["spoken"] = True
         lines(target).append(user)
@@ -264,10 +265,19 @@ class Controller(QObject):
         restore_helpers = bool(recovery and recovery["job"].get("autoTeam") and resume)
         if restore_helpers:
             members = [target]
-        direct = [] if aside or resume else direct_members(target, members, prompt)
+        source_job = submitted[0] if submitted else recovery["job"] if recovery else {}
+        message = source_job.get("messageBody")
+        if message:
+            direct = source_job["directIds"]
+            available = {b["id"] for b in members if b["id"] != key and not b.get("private") and not b.get("temporary")}
+            if not set(direct) <= available:
+                raise ValueError("收件成员已变更，未发送。请重新核对。")
+            no_tools = True
+        else:
+            direct = [] if aside or resume else direct_members(target, members, prompt)
         if resume and resume.get("direct"):
             direct = [s["botId"] for s in resume["steps"]]
-        if direct:
+        if direct or message:
             pending = set(direct) - (set(resume["outputs"]) if resume else set())
             members = [b for b in members if b["id"] in pending]
         configs = {}
@@ -278,8 +288,10 @@ class Controller(QObject):
         for bot in members:
             profile = {k: v for k, v in bot.items() if k not in ("sessions", "chat")}
             profile["defaultWorkspace"] = workspace or str(self.store.workspace)
-            memory = "" if review else memory_for(self.data, bot, target if "members" in target else None, text)
-            assigned = dict.fromkeys(bot.get("capabilities") or [])
+            memory = (
+                "" if review or message else memory_for(self.data, bot, target if "members" in target else None, text)
+            )
+            assigned = {} if message else dict.fromkeys(bot.get("capabilities") or [])
             for item in self.data["capabilities"]:
                 if item.get("kind") == "pack" and item.get("name") in assigned:
                     assigned.update(dict.fromkeys(item.get("items") or []))
@@ -317,7 +329,9 @@ class Controller(QObject):
         log = lines(target)
         snapshot = {k: v for k, v in target.items() if k not in ("chat", "log", "sessions")}
         context = [] if review else recovery["context"] if recovery else log
-        if submitted:
+        if message:
+            context = []
+        elif submitted:
             context = conversation.history(target, job, self.data["jobs"], user, self.data["questions"])
         elif aside and target is self.primary:
             context = activity.aside_history(target, self.data["jobs"], text, activity_id, self.materials)
@@ -389,7 +403,9 @@ class Controller(QObject):
                 configs[helper["id"]] = configs[key]
         if review:
             job["materialReview"] = True
-        if review or no_tools or (recovery and recovery["job"].get("noTools")):
+        if message:
+            job.update(messageBody=message, noTools=True)
+        elif review or no_tools or (recovery and recovery["job"].get("noTools")):
             job["noTools"] = user["noTools"] = True
         if direct:
             job["directIds"] = direct

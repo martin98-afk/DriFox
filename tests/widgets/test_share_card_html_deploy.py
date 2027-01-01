@@ -1,21 +1,8 @@
-# -*- coding: utf-8 -*-
-"""
-分享卡片 HTML 走 EdgeOne 部署的回归测试
-
-覆盖：
-  - 按钮文案随格式切换（HTML → 发布网页，其它 → 生成链接）
-  - HTML 发布与普通上传的实际分派和结果见 test_share_history_standalone
-  - 部署线程类存在且继承 QThread（后台执行，不阻塞主线程）
-  - 部署成功提示含有效期说明（30 分钟）
-  - 失败时保留本地文件路径提示
-
-静态分析 + 轻量 import，不实例化 GUI。
-
-Run: pytest tests/widgets/test_share_card_html_deploy.py -v
-"""
+"""分享弹窗发布回执、链接过期与 HTML 页面回归。"""
 
 import re
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -26,11 +13,6 @@ SRC_SHARE = REPO_ROOT / "plugins" / "qt_frontend" / "widgets" / "cards" / "float
 @pytest.fixture(scope="module")
 def share_src() -> str:
     return SRC_SHARE.read_text(encoding="utf-8")
-
-
-def test_upload_button_text_switches_by_format(share_src: str):
-    """HTML 格式按钮文案为「发布网页」，其它格式为「生成链接」"""
-    assert '"发布网页" if fmt_id == "html" else "生成链接"' in share_src
 
 
 def test_deploy_thread_is_background_qthread(share_src: str):
@@ -44,20 +26,40 @@ def test_deploy_thread_calls_edgeone_deployer(share_src: str):
     assert "deployer().deploy_html(" in share_src
 
 
-def test_deploy_button_shows_pending_and_restores(share_src: str):
-    """发布期间按钮禁用并提示，完成后恢复可点"""
-    assert '"发布中…"' in share_src
-    assert '"发布网页"' in share_src
+def test_explicit_upload_and_copy_again(qtbot, monkeypatch, tmp_path):
+    from plugins.qt_frontend import dependencies
+    from plugins.qt_frontend.widgets.cards.floating import share_card as ui
 
-
-def test_success_message_mentions_expiry(share_src: str):
-    """成功提示必须说明链接有效期，不误导用户"""
-    assert "30 分钟内有效" in share_src
-
-
-def test_non_html_is_local_only(share_src: str):
-    assert 'self._upload_btn.setVisible(fmt_id == "html")' in share_src
-    assert 'notify(path=str(save_path), url="")' in share_src
+    monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
+    deploy = Mock()
+    deploy.deploy_html.return_value = ("https://example.org/shared", "")
+    monkeypatch.setattr(dependencies, "deployer", lambda: deploy)
+    clipboard = Mock()
+    monkeypatch.setattr(ui.QApplication, "clipboard", lambda: clipboard)
+    monkeypatch.setattr(ui, "_session_export_notice", Mock())
+    card = ui.ShareCardContent()
+    card._show_info = Mock()
+    qtbot.addWidget(card)
+    record = {"session_id": "test", "messages": [{"role": "user", "content": "问题"}]}
+    card.set_messages(record)
+    card.show()
+    assert "30 分钟" in card._notice.text()
+    card._copy_btn.click()
+    deploy.deploy_html.assert_not_called()
+    clipboard.reset_mock()
+    card._upload_btn.click()
+    assert not card._upload_btn.isEnabled() and "发布中" in card._upload_btn.text()
+    card._upload_btn.click()
+    qtbot.waitUntil(lambda: card._recopy.isVisible())
+    assert card._upload_btn.isEnabled()
+    deploy.deploy_html.assert_called_once()
+    clipboard.setText.assert_called_once_with("https://example.org/shared")
+    card.set_messages(record)
+    card._recopy.click()
+    assert clipboard.setText.call_count == 2
+    deploy.deploy_html.assert_called_once()
+    card._expiry.timeout.emit()
+    assert not card._recopy.isVisible() and not card._url.text()
 
 
 def test_theme_tokens_cover_role_and_code_colors(share_src: str):

@@ -32,16 +32,24 @@ def env(tmp_path, monkeypatch, qapp):
     monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr("plugins.qt_frontend.capabilities.ui_core._resolve_tab_window", lambda: None)
     reg = PluginConfigRegistry.get_instance()
-    reg.register(parse_config_schema("demo-p4", {"title": "动效", "fields": [
-        dict(key="fps", type="number", label="帧率", min=1, max=60, default="12"),
-        dict(key="wave", type="bool", label="波纹", default=True),
-        dict(key="color", type="select", label="颜色", options=["blue", "red"], default="red"),
-        dict(key="title", type="text", label="标题", default="Hello"),
-        dict(key="password", type="password", label="凭证", default="PRIVATE"),
-        dict(key="url", type="text", label="地址", default="PRIVATE"),
-        dict(key="internal", type="number", hidden=True, default=9),
-        dict(key="bound", type="bool", env="DEMO_P4_ENV"),
-    ]}))
+    reg.register(
+        parse_config_schema(
+            "demo-p4",
+            {
+                "title": "动效",
+                "fields": [
+                    dict(key="fps", type="number", label="帧率", min=1, max=60, default="12"),
+                    dict(key="wave", type="bool", label="波纹", default=True),
+                    dict(key="color", type="select", label="颜色", options=["blue", "red"], default="red"),
+                    dict(key="title", type="text", label="标题", default="Hello"),
+                    dict(key="password", type="password", label="凭证", default="PRIVATE"),
+                    dict(key="url", type="text", label="地址", default="PRIVATE"),
+                    dict(key="internal", type="number", hidden=True, default=9),
+                    dict(key="bound", type="bool", env="DEMO_P4_ENV"),
+                ],
+            },
+        )
+    )
     bus = Mock()
     monkeypatch.setattr(service, "event_bus", lambda: bus)
     yield cfg, bus
@@ -54,8 +62,13 @@ def test_read_app_and_compare_before_writing(env):
     assert row["key"] == "ctrl_enter_send" and row["value"] is False
     assert service.inspect_settings(query="深色模式")["items"][0]["options"] == ["auto", "light", "dark"]
     assert service.inspect_settings(query="通知声音")["items"][0]["labels"]["glass"]
+    assert service.inspect_settings(query="llm_notify_sound")["items"][0]["key"] == "llm_notify_sound"
     assert service.inspect_settings(query="ai_capability_management")["total"] == 0
     assert service.inspect_settings()["has_more"]
+    assert (
+        service.inspect_settings(**service.inspect_settings()["next"])["items"]
+        == service.inspect_settings(page=2)["items"]
+    )
     assert service.inspect_settings(page=2)["items"] == service.inspect_settings(page="2")["items"]
     for page in ("-1", "1.5", True, 0):
         with pytest.raises(ValueError):
@@ -65,8 +78,13 @@ def test_read_app_and_compare_before_writing(env):
     assert not service.configure(key="ctrl_enter_send", expected=True, value=True)["changed"]
     with pytest.raises(ValueError, match="已变化"):
         service.configure(key="ctrl_enter_send", expected=False, value=False)
-    for key, value in [("ctrl_enter_send", 0), ("ui_music_volume", 101), ("ui_chat_width", "huge"),
-                       ("ai_capability_management", False), ("llm_desktop_automation_enabled", True)]:
+    for key, value in [
+        ("ctrl_enter_send", 0),
+        ("ui_music_volume", 101),
+        ("ui_chat_width", "huge"),
+        ("ai_capability_management", False),
+        ("llm_desktop_automation_enabled", True),
+    ]:
         with pytest.raises(ValueError):
             service.configure(key=key, expected=getattr(cfg, key).value, value=value)
     cfg.ai_capability_management.value = False
@@ -90,7 +108,7 @@ def test_plugin_discovery_commit_notify_and_live_form(env, qtbot):
     for key, old, new in (("wave", True, False), ("fps", 12, 24), ("title", "Hello", "你好"), ("color", "red", "blue")):
         result = service.configure(plugin=plugin, key=key, expected=old, value=new)
         assert result["changed"] and result["value"] == new
-        bus.publish.assert_called_with("plugin.config.changed", plugin_name=plugin, key=key, keys=(key,))
+        bus.publish.assert_called_with("plugin.config.changed", plugin_name=plugin, key=key, keys=(key,), source="assistant")
     assert not form._rows["wave"].isChecked() and form._rows["fps"].value() == 24
     assert form._rows["title"].text() == "你好" and store.get(plugin, "color") == "blue"
     assert not service.configure(plugin=plugin, key="fps", expected=24, value=24)["changed"]
@@ -103,8 +121,14 @@ def test_plugin_invalid_stale_and_protected_values(env):
     store = PluginConfigStore()
     assert store.set_values(plugin, {"fps": 17})
     for key, old, new in [
-        ("fps", 12, 30), ("fps", 17, 61), ("color", "red", "invalid"), ("wave", True, 1),
-        ("password", "PRIVATE", "x"), ("internal", 9, 3), ("bound", False, True), ("url", "PRIVATE", "x"),
+        ("fps", 12, 30),
+        ("fps", 17, 61),
+        ("color", "red", "invalid"),
+        ("wave", True, 1),
+        ("password", "PRIVATE", "x"),
+        ("internal", 9, 3),
+        ("bound", False, True),
+        ("url", "PRIVATE", "x"),
     ]:
         with pytest.raises(ValueError):
             service.configure(plugin=plugin, key=key, value=new, expected=old)
@@ -129,9 +153,11 @@ def test_model_inventory_uses_runtime_schemas_and_never_exposes_secrets(env, mon
     cfg, _ = env
     reg = PluginConfigRegistry.get_instance()
     monkeypatch.setattr(reg, "_schemas", {})
-    monkeypatch.setattr(cfg.llm_saved_providers, "value", {
-        "demo": {"name": "Demo", "模型名称": "flash", "API_KEY": "PRIVATE", "API_URL": "PRIVATE"}
-    })
+    monkeypatch.setattr(
+        cfg.llm_saved_providers,
+        "value",
+        {"demo": {"name": "Demo", "模型名称": "flash", "API_KEY": "PRIVATE", "API_URL": "PRIVATE"}},
+    )
     monkeypatch.setattr(cfg.llm_selected_model, "value", "demo")
     fields = [
         dict(key="active_model", type="model", label="生成模型", default="Studio:chat:v1"),
@@ -164,11 +190,18 @@ def test_model_profiles_and_next_page_preserve_filter(env, monkeypatch):
     reg = PluginConfigRegistry.get_instance()
     monkeypatch.setattr(reg, "_schemas", {})
     profiles = [{"id": "special", "label": "自选", "model": "Studio:fast", "description": "PRIVATE"}]
-    reg.register(parse_config_schema("system-subagent", {"fields": [
-        dict(key="model_profiles", type="textarea", default=json.dumps(profiles)),
-        dict(key="model_top", type="model", default="OLD"),
-        dict(key="tiered_models", type="bool", default=True),
-    ]}))
+    reg.register(
+        parse_config_schema(
+            "system-subagent",
+            {
+                "fields": [
+                    dict(key="model_profiles", type="textarea", default=json.dumps(profiles)),
+                    dict(key="model_top", type="model", default="OLD"),
+                    dict(key="tiered_models", type="bool", default=True),
+                ]
+            },
+        )
+    )
     result = service.inspect_settings(scope="models")
     assert result["total"] == 1 and result["items"][0]["profile"] == "special"
     assert result["items"][0]["tiered_models"] is True and result["items"][0]["model"] == "fast"
@@ -180,6 +213,154 @@ def test_model_profiles_and_next_page_preserve_filter(env, monkeypatch):
         second = service.inspect_settings(**first["next"])
         assert first["has_more"] and not second["has_more"]
         assert len({r["plugin"] for r in first["items"] + second["items"]}) == 44
+
+
+@pytest.fixture
+def model_config(env, monkeypatch):
+    cfg, _ = env
+    reg = PluginConfigRegistry.get_instance()
+    monkeypatch.setattr(reg, "_schemas", {})
+    monkeypatch.setattr(
+        cfg.llm_saved_providers,
+        "value",
+        {
+            "demo": {
+                "provider_name": "MiniMax",
+                "模型名称": "DeepSeek-Flash",
+                "模型列表": ["DeepSeek-Flash", "Disabled"],
+                "模型关闭列表": ["Disabled"],
+                "API_KEY": "PRIVATE",
+            },
+            "demo2": {"provider_name": "MiniMax", "模型名称": "Other", "模型列表": ["Other"]},
+        },
+    )
+    for name in ("demo-review", "demo-title"):
+        reg.register(
+            parse_config_schema(
+                name,
+                {
+                    "title": name,
+                    "fields": [
+                        dict(key="choice", type="model", label="模型"),
+                        dict(key="visible", type="bool", default=True),
+                        dict(key="private", type="model", hidden=True, default="PRIVATE"),
+                    ],
+                },
+            )
+        )
+    reg.register(
+        parse_config_schema(
+            "system-subagent",
+            {
+                "fields": [
+                    dict(key="model_profiles", type="textarea"),
+                    dict(key="model_top", type="model"),
+                    dict(key="subagent_model", type="model"),
+                    dict(key="tiered_models", type="bool", default=False),
+                ]
+            },
+        )
+    )
+    store = PluginConfigStore()
+    profiles = {
+        "profiles": [
+            {"id": "special", "label": "自选", "description": "保留说明", "extra": 1, "model": ""},
+            {"id": "top", "label": "顶级", "model": "MiniMax #2:Other"},
+        ],
+        "version": 2,
+    }
+    assert store.set_values("system-subagent", {"model_profiles": json.dumps(profiles)})
+    return cfg, store, profiles
+
+
+def test_bulk_model_switch_validates_and_preserves_profiles(model_config):
+    cfg, store, profiles = model_config
+    result = service.inspect_settings(scope="model_options", query="minimax的deepseekflash")
+    assert result["total"] == 1
+    value = result["items"][0]["value"]
+    assert value == "MiniMax:DeepSeek-Flash"
+    options = service.inspect_settings(scope="model_options")
+    assert "PRIVATE" not in str(options) and "Disabled" not in str(options)
+    assert "MiniMax #2:Other" in str(options)
+    initial = service.inspect_settings(scope="models")
+    assert initial["total"] == 5 and "保留说明" not in str(initial)
+    params = {"key": "plugin_models", "expected": initial["revision"]}
+    for bad in ("MiniMax:Disabled", "Missing:Flash", "", "MiniMax:Other"):
+        with pytest.raises(ValueError):
+            service.configure(**params, value=bad)
+    assert not store.get("demo-review", "choice")
+    updated = service.configure(**params, value=value)
+    assert updated["verified"] == updated["changed"] == 5
+    assert all(r["value"] == value for r in service.inspect_settings(scope="models")["items"])
+    for row in profiles["profiles"]:
+        row["model"] = value
+    assert json.loads(store.get("system-subagent", "model_profiles")) == profiles
+    assert store.get("system-subagent", "model_top") == value
+    assert not store.get("system-subagent", "tiered_models")
+    assert store.get("demo-review", "private") == "PRIVATE"
+    assert store.get("demo-title", "visible")
+    assert not service.configure(key="plugin_models", expected=updated["revision"], value=value)["changed"]
+    with pytest.raises(ValueError, match="设置已变化"):
+        service.configure(**params, value="MiniMax #2:Other")
+    cfg.ai_capability_management.value = False
+    with pytest.raises(PermissionError):
+        service.configure(key="plugin_models", expected=updated["revision"], value="MiniMax #2:Other")
+    assert "change" not in service.inspect_settings(scope="models")
+
+
+def test_bulk_checks_every_page_and_skips_no_profiles(model_config):
+    _, store, _ = model_config
+    reg = PluginConfigRegistry.get_instance()
+    reg.register(parse_config_schema("many", {"fields": [dict(key=f"model_{i}", type="model") for i in range(34)]}))
+    first = service.inspect_settings(scope="models")
+    last = service.inspect_settings(**first["next"])
+    assert first["revision"] == last["revision"] and not last["has_more"]
+    assert store.set_values("many", {"model_33": "MiniMax #2:Other"})
+    with pytest.raises(ValueError, match="设置已变化"):
+        service.configure(key="plugin_models", expected=first["revision"], value="MiniMax:DeepSeek-Flash")
+    assert not store.get("demo-review", "choice")
+    current = service.inspect_settings(scope="models")
+    result = service.configure(key="plugin_models", expected=current["revision"], value="MiniMax:DeepSeek-Flash")
+    assert result["verified"] == current["total"] == 39
+    assert store.get("many", "model_33") == "MiniMax:DeepSeek-Flash"
+
+
+def test_individual_profile_and_plugin_scope(model_config):
+    _, store, _ = model_config
+    value = "MiniMax:DeepSeek-Flash"
+    receipt = service.configure(
+        plugin="system-subagent", key="model_profiles", profile="special", expected="", value=value
+    )
+    assert receipt["verified"] == 1 and not store.get("system-subagent", "subagent_model")
+    assert json.loads(store.get("system-subagent", "model_profiles"))["profiles"][1]["model"] == "MiniMax #2:Other"
+    scoped = service.inspect_settings(scope="models", plugin="demo-title")
+    assert (
+        service.configure(plugin="demo-title", key="plugin_models", expected=scoped["revision"], value=value)[
+            "verified"
+        ]
+        == 1
+    )
+    assert store.get("demo-title", "choice") == value and not store.get("demo-review", "choice")
+    assert service.configure(plugin="demo-title", key="choice", expected=value, value="")["verified"] == 1
+    assert store.get("demo-title", "choice") == ""
+
+
+def test_model_batch_reports_partial_failure_and_stops(model_config, monkeypatch):
+    _, store, _ = model_config
+    initial = service.inspect_settings(scope="models")
+    write = PluginConfigStore.set_values
+
+    def conflict(self, plugin, values, **kwargs):
+        if plugin == "demo-title":
+            write(self, plugin, {"choice": "MiniMax #2:Other"})
+        return write(self, plugin, values, **kwargs)
+
+    monkeypatch.setattr(PluginConfigStore, "set_values", conflict)
+    with pytest.raises(RuntimeError, match="demo-title.*demo-review"):
+        service.configure(key="plugin_models", expected=initial["revision"], value="MiniMax:DeepSeek-Flash")
+    assert store.get("demo-review", "choice") == "MiniMax:DeepSeek-Flash"
+    assert store.get("demo-title", "choice") == "MiniMax #2:Other"
+    assert not store.get("system-subagent", "subagent_model")
 
 
 def test_no_ambient_desktop_authority():

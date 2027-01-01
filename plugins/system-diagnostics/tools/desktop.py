@@ -32,28 +32,53 @@ def register(registry):
         params = {"type": "object", "properties": properties, "additionalProperties": False}
         fn = {"name": name, "description": description, "parameters": params}
         registry.register(
-            name, {"type": "function", "function": fn}, impl=impl, danger="safe", icon="工具",
-            cn_name=title, group="桌面设置", description=description,
+            name,
+            {"type": "function", "function": fn},
+            impl=impl,
+            danger="safe",
+            icon="工具",
+            cn_name=title,
+            group="桌面设置",
+            description=description,
             metadata={"discovery_terms": terms, "legacy_services": ()},
         )
 
     query = {"type": "string", "maxLength": 100, "description": "中文关键词或准确标识，省略看总览"}
     add(
-        "drifox_ui", "查看当前界面",
+        "drifox_ui",
+        "查看当前界面",
         "感知当前 DriFox 窗口、设置页、侧栏、工作台、可见控件和焦点。按 query 找控件位置、状态和装饰目标。"
         "不截屏，不读取草稿、消息或其他会话。位置是窗口内逻辑像素。",
-        {"query": query}, _ui, ["我在哪个页面", "当前界面有什么", "查看窗口布局", "按钮在哪里", "控件位置"],
+        {"query": query},
+        _ui,
+        ["我在哪个页面", "当前界面有什么", "查看窗口布局", "按钮在哪里", "控件位置"],
     )
     add(
-        "drifox_settings", "查询软件设置与插件配置",
-        "查看或修改 DriFox 软件设置、插件配置前先查当前值、可选值和范围。关键词默认跨软件和插件搜索。"
-        "盘点供应商、服务商和模型配置用 scope=models，包含软件入口、全部已注册公开模型选择、跟随规则。coverage.complete 为真时无需再逐项查插件或读文件。"
-        "scope=plugins 查插件目录，传 plugin 查详情，翻页照用 next。仅可写项用 manage_settings，expected 填返回的 value。",
+        "drifox_settings",
+        "查询软件设置与插件配置",
+        "DriFox 当前软件和插件设置的权威查询入口。查询配置优先用此工具，无需搜索项目文件。关键词默认跨软件和插件搜索。"
+        "供应商与模型配置用 scope=models，含软件和全部公开选择、现值与跟随规则。coverage.complete 为真时已查全。"
+        "scope=model_options 按 query 查启用的供应商和模型，如厂商名加模型名。"
+        "全部插件统一模型用 manage_settings(key=plugin_models,expected=模型清单的 revision,value=候选原值)。"
+        "新增子代理等级先查 scope=models,plugin=system-subagent，再用 manage_settings 的 add_model_profile。"
+        "scope=plugins 查插件目录，传 plugin 查详情，翻页照用 next。普通字段 expected 填当前 value。",
         {
             "query": query,
-            "scope": {"type": "string", "enum": ["auto", "app", "plugins", "models"]},
+            "scope": {"type": "string", "enum": ["auto", "app", "plugins", "models", "model_options"]},
             "plugin": {"type": "string", "description": "准确插件 ID，可省略 scope"},
             "page": {"type": "integer", "minimum": 1},
         },
-        _settings, ["供应商和模型配置", "模型设置", "服务商", "系统设置", "修改软件设置", "更改插件配置", "通知声音", "深色模式", "回车换行", "界面字号"],
+        _settings,
+        [
+            "供应商和模型配置",
+            "模型设置",
+            "服务商",
+            "系统设置",
+            "修改软件设置",
+            "更改插件配置",
+            "通知声音",
+            "深色模式",
+            "回车换行",
+            "界面字号",
+        ],
     )

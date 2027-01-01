@@ -314,3 +314,175 @@ def test_old_preamble_is_filtered_from_the_view_but_kept_in_the_store(bot):
     assert row["updates"] == updates[:1]
     assert saved.snapshot(data)["bots"][0]["chat"][0]["updates"] == updates
     assert row["updates"] == updates[:1]
+
+
+def _seed_failed_turns(bot, c):
+    chief = c.primary
+    notice = bot.tool_reply.NOTICE
+    for i, (q, a) in enumerate(
+        [
+            ("原来具体目标", "主入口名叫栀子花。"),
+            ("失败的旧操作", "开头进度\n" + PACKET),
+            ("失败的第二个操作", PACKET),
+            ("上一轮也没做成", notice),
+            ("选哪一个", "请在甲、乙里选。"),
+        ]
+    ):
+        props = dict(runId=f"case{i}", activityId="case0")
+        human = bot.store.line("User", q, **props)
+        row = bot.store.line("Chief", a, botId=chief["id"], **props)
+        if i in (1, 2):
+            row.update(toolStop="已完成 10 轮工具请求", toolEvents=[dict(name="read", status="completed")])
+        chief["chat"].extend([human, row])
+        c.data["jobs"].append(
+            dict(
+                id=props["runId"],
+                targetId=chief["id"],
+                botId=chief["id"],
+                userId=human["id"],
+                at=human["at"],
+                status="completed",
+                activityId="case0",
+                activityTitle="原来目标",
+                task=q,
+                topicSource="automatic",
+                toolCalls=int(i in (1, 2)),
+            )
+        )
+    assert c.save()
+
+
+def test_notices_do_not_turn_into_conversation_or_displace_real_choices(bot, qtbot, tmp_path, monkeypatch):
+    c = bot.controller()
+    _seed_failed_turns(bot, c)
+    original = json.loads(c.store.path.read_bytes())["bots"][0]["chat"]
+    c.shutdown()
+    restored = bot.Controller(tmp_path / "plugin_data")
+    calls = []
+
+    def stream(cfg, messages, *rest):
+        calls.append([m["content"] for m in messages[1:]])
+        yield StreamEvent("content_delta", text="已选甲。")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    try:
+        job = restored.data["jobs"][3]
+        assert job["needsInput"] and job["attention"]
+        chief = restored.primary
+        act = bot.api.activity
+        aside = act.aside_history(chief, restored.data["jobs"], "选甲", "case0", {})
+        scoped = act.history(chief, job, restored.data["jobs"])
+        for src in (aside, scoped, chief["chat"]):
+            projected = bot.turn.messages_for(src, chief, "system", {})
+            assert [r["content"] for r in projected[1:]] == [
+                "原来具体目标",
+                "主入口名叫栀子花。",
+                "选哪一个",
+                "请在甲、乙里选。",
+            ]
+        send(restored, "选甲")
+        qtbot.waitUntil(lambda: not restored.active)
+        assert calls == [["原来具体目标", "主入口名叫栀子花。", "选哪一个", "请在甲、乙里选。", "选甲"]]
+        assert restored.save()
+        stored = json.loads(restored.store.path.read_bytes())["bots"][0]["chat"]
+        assert stored[: len(original)] == original
+    finally:
+        restored.shutdown()
+        restored.deleteLater()
+
+
+@pytest.mark.parametrize("structured", [True, False])
+def test_unexecuted_notice_retries_once_with_real_tools_and_never_flashes(
+    bot, qtbot, monkeypatch, tmp_path, structured
+):
+    c = bot.controller()
+    chief = c.primary
+    chief.update(files=True, workDir=str(tmp_path), hostTools=[], questions=False)
+    (tmp_path / "entry.txt").write_bytes(b"app -> engine")
+    calls = []
+    held = Event()
+    release = Event()
+    notice = bot.tool_reply.NOTICE
+
+    def stream(cfg, messages, tools, *args):
+        calls.append([t["function"]["name"] for t in tools])
+        assert notice not in str(messages)
+        if len(calls) == 1:
+            raw = json.dumps(dict(reply=notice, assignments=[])) if structured else notice
+            for ch in raw:
+                yield StreamEvent("content_delta", text=ch)
+            held.set()
+            assert release.wait(5)
+        elif len(calls) == 2:
+            assert "read_file" in calls[-1]
+            yield StreamEvent(
+                "tool_call_done",
+                tool_call_id="read-once",
+                name="read_file",
+                arguments=json.dumps(dict(path="entry.txt")),
+            )
+        else:
+            assert len(calls) == 3
+            assert "app -> engine" in str(messages)
+            yield StreamEvent("content_delta", text="入口是 app，核心是 engine。")
+        yield StreamEvent("usage", usage=dict(total_tokens=5))
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    try:
+        send(c, "整理当前软件架构")
+        qtbot.waitUntil(held.is_set)
+        c.drain()
+        assert notice not in c.api.web_state("team.state")
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: bool(c.pending.get(chief["id"])) or not c.active)
+    assert c.pending.get(chief["id"])
+    c.answer(chief["id"], c.pending[chief["id"]][0], "read-task")
+    qtbot.waitUntil(lambda: not c.active)
+    assert len(calls) == 3
+    assert chief["chat"][-1]["text"] == "入口是 app，核心是 engine。"
+    assert c.data["jobs"][-1]["toolCalls"] == 1 and c.data["jobs"][-1]["status"] == "completed"
+    assert sum(r["usage"]["tokens"] for r in c.data["completions"]) == 15
+
+
+def test_repeated_notice_becomes_retryable_error_not_success(bot, qtbot, monkeypatch):
+    c = bot.controller()
+    calls = []
+
+    def stream(*args):
+        calls.append(1)
+        yield StreamEvent("content_delta", text=bot.tool_reply.NOTICE)
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    send(c, "帮我核实当前软件的启动入口")
+    qtbot.waitUntil(lambda: not c.active)
+    job = c.data["jobs"][-1]
+    assert len(calls) == 2 and job["status"] == "error" and not job["toolCalls"]
+    assert c.primary["chat"][-1]["recoveryId"] == job["id"]
+    assert bot.tool_reply.NOTICE not in c.store.path.read_text()
+
+
+def test_echo_after_a_real_tool_never_reexecutes_it(bot, qtbot, monkeypatch, tmp_path):
+    c = bot.controller()
+    c.primary.update(files=True, workDir=str(tmp_path), hostTools=[], questions=False)
+    calls = []
+
+    def stream(cfg, messages, tools, *args):
+        calls.append(bool(tools))
+        if len(calls) == 1:
+            yield StreamEvent("tool_call_done", tool_call_id="only", name="list_files", arguments='{"path":"."}')
+        elif len(calls) == 2:
+            yield StreamEvent("content_delta", text=bot.tool_reply.NOTICE)
+        else:
+            assert "main.py" in str(messages) and not tools
+            yield StreamEvent("content_delta", text="找到 main.py")
+
+    (tmp_path / "main.py").touch()
+    monkeypatch.setattr(bot.model, "stream", stream)
+    send(c, "列出工作目录里的入口文件")
+    qtbot.waitUntil(lambda: bool(c.pending.get(c.primary["id"])))
+    c.answer(c.primary["id"], c.pending[c.primary["id"]][0], "read-task")
+    qtbot.waitUntil(lambda: not c.active)
+    assert calls == [True, True, False]
+    assert c.data["jobs"][-1]["toolCalls"] == 1
+    assert c.primary["chat"][-1]["text"] == "找到 main.py"

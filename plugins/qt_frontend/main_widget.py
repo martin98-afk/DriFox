@@ -1448,21 +1448,12 @@ class OpenAIChatToolWindow(
         return svc.card if svc is not None else None
 
     def _ensure_share_card(self):
-        """首次分享时创建框架和内容，之后仅替换消息。"""
-        if self._share_card is not None:
-            return
-        from .widgets.cards.floating.share_card import ShareCardContent
+        """首次打开时创建分享浮层，复用同一窗口的发布状态。"""
+        if self._share_card is None:
+            from .widgets.cards.floating.share_card import ShareCardContent
 
-        self._share_card = BaseSettingsCard("分享当前对话", icon_svg="邮件-发送", parent=self)
-        self._share_card.set_height_mode("content")
-        self._share_card.setVisible(False)
-        self._share_card_content = ShareCardContent(self, header_label=self._share_card.title_label)
-        self._share_card.content_layout.addWidget(self._share_card_content)
-        self._share_card.closed.connect(lambda: self._card_manager.hide_card("share", self._window_id))
-        self._card_manager.register_card(
-            self._window_id, ContainerType.TOP, "share", self._share_card, system_card=True
-        )
-        self._top_card_container.add_card("share", self._share_card)
+            self._share_card = self._share_card_content = ShareCardContent(self.window())
+            self.destroyed.connect(self._share_card.deleteLater)
 
     def _ensure_tool_control_card(self):
         if getattr(self, "_tool_control_card", None) is not None:

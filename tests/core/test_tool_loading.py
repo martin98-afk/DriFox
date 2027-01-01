@@ -125,12 +125,14 @@ def test_search_schema_does_not_include_deferred_descriptions():
     assert desc == "原文"
 
 
-def test_only_authorized_deferred_settings_are_described_in_the_search_entry():
-    schemas = _schemas("tool_search", "tool_execute", "read", "drifox_settings")
+def test_settings_are_direct_by_default_without_changing_other_schemas():
+    schemas = _schemas("tool_search", "tool_execute", "read", "drifox_settings", "manage_settings", "drifox_ui")
     before = deepcopy(schemas)
-    result = project_tools(schemas, _config())
-    assert len(result) == 3 and "drifox_settings" in result[0]["function"]["description"]
-    assert project_tools(schemas[:-1], _config())[0]["function"]["description"] == "原文"
+    cfg = _config()
+    cfg.ai_capability_management = SimpleNamespace(value=True)
+    assert project_tools(schemas, cfg) == schemas[:4]
+    assert project_tools(schemas[:3], cfg) == schemas[:3]
+    assert project_tools(schemas, cfg, direct_names={"tool_search", "tool_execute"}) == schemas[:2]
     assert schemas == before
 
 

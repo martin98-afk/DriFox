@@ -706,6 +706,8 @@ class SwitchButton(QAbstractButton):
         self._position = 0.0
         self._slide = None
         self._hover_motion = None
+        # 鼠标点出来的焦点不画键盘焦点环；Tab 等键盘导航照常显示（见 click_focus_guard）。
+        self._keyboard_focus = False
         self.toggled.connect(self._sync_state)
         self.toggled.connect(self.checkedChanged)
         self._updateText()
@@ -791,6 +793,16 @@ class SwitchButton(QAbstractButton):
         super().resizeEvent(event)
         self.label.move(50, max(0, (self.height() - self.label.height()) // 2))
 
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self._keyboard_focus = event.reason() not in (Qt.MouseFocusReason, Qt.PopupFocusReason)
+        self.update()
+
+    def focusOutEvent(self, event):
+        self._keyboard_focus = False
+        self.update()
+        super().focusOutEvent(event)
+
     def paintEvent(self, event):
         from ..utils.design_tokens import Colors, ControlMetrics, qcolor_from_token, readable_text_on
 
@@ -825,7 +837,7 @@ class SwitchButton(QAbstractButton):
             ink.setAlphaF(progress)
             painter.setBrush(ink)
             painter.drawRoundedRect(thumb, radius, radius)
-        if self.hasFocus() and self.isEnabled():
+        if self._keyboard_focus and self.hasFocus() and self.isEnabled():
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.setPen(
                 QPen(qcolor_from_token(Colors.TEXT_PRIMARY), 1, Qt.PenStyle.DotLine, Qt.PenCapStyle.RoundCap)

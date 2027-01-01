@@ -1,6 +1,6 @@
 """主助手的对话记录。活动管理的是工作，主对话按用户可见的先后顺序承接。"""
 
-from . import activity, recall
+from . import activity, recall, tool_reply
 from .store import lines
 
 # 控制随请求携带的近期正文量。始终保留紧邻的一整轮，最终模型预算仍由上下文管线决定。
@@ -25,12 +25,18 @@ def _recent(target, jobs, before, job):
         ):
             ordered[entry["id"]] = entry
     pairs = {}
+    failed = set()
     for row in lines(target):
         rid = row.get("runId")
         if rid not in ordered or row.get("aside") or row.get("temporary") or row.get("delegated"):
             continue
+        if tool_reply.unavailable(row):
+            failed.add(rid)
+            continue
         if row.get("who") == "User" or (row.get("botId") == key and row.get("who") != "System" and row.get("text")):
             pairs.setdefault(rid, []).append(row)
+    for rid in failed:
+        pairs.pop(rid, None)
     recent = []
     left = RECENT_CHARS
     for rid in reversed(ordered):

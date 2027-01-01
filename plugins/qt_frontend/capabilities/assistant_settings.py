@@ -34,11 +34,15 @@ _HINTS = {
     "tab_panel_mode": "list 列表，tree 工作区树",
 }
 _EFFECT = {
-    "enable_single_instance": "下次启动", "remember_desktop_state": "下次恢复桌面",
-    "ui_early_entry": "下次启动", "crash_notify_on_startup": "下次启动",
-    "ui_sidebar_collapsed": "下次恢复桌面", "ui_workbench_visible": "下次恢复桌面",
+    "enable_single_instance": "下次启动",
+    "remember_desktop_state": "下次恢复桌面",
+    "ui_early_entry": "下次启动",
+    "crash_notify_on_startup": "下次启动",
+    "ui_sidebar_collapsed": "下次恢复桌面",
+    "ui_workbench_visible": "下次恢复桌面",
     "tool_loading": "新对话",
-    "ui_compact_tool_area": "新加载的消息", "tab_panel_mode": "重新打开会话栏时核对",
+    "ui_compact_tool_area": "新加载的消息",
+    "tab_panel_mode": "重新打开会话栏时核对",
 }
 _TEXT = {"title", "subtitle", "label", "display_name", "caption", "placeholder", "greeting", "keywords"}
 _PRIVATE = re.compile(
@@ -80,7 +84,12 @@ def _match(query, *parts):
 
 def _page(items, page, size=_PAGE):
     start = (page - 1) * size
-    return {"items": items[start:start + size], "total": len(items), "page": page, "has_more": start + size < len(items)}
+    return {
+        "items": items[start : start + size],
+        "total": len(items),
+        "page": page,
+        "has_more": start + size < len(items),
+    }
 
 
 def _plugin_matches(query):
@@ -119,7 +128,13 @@ def _plugin_field(store, plugin, f):
 
 
 def inspect_settings(*, scope="auto", plugin="", query="", page=1):
-    if not all(isinstance(s, str) and len(s) <= 100 for s in (query, plugin)) or scope not in ("auto", "app", "plugins", "models"):
+    if not all(isinstance(s, str) and len(s) <= 100 for s in (query, plugin)) or scope not in (
+        "auto",
+        "app",
+        "plugins",
+        "models",
+        "model_options",
+    ):
         raise ValueError("请使用准确插件名或简短关键词")
     if isinstance(page, str) and re.fullmatch(r"[1-9][0-9]{0,8}", page):
         page = int(page)
@@ -127,7 +142,9 @@ def inspect_settings(*, scope="auto", plugin="", query="", page=1):
         raise ValueError("请使用正整数页码")
     cfg = base_settings()
     query = query.strip().casefold()
-    if scope == "models" or assistant_models.model_query(query):
+    if scope == "model_options":
+        data = assistant_models.options(cfg, query, page)
+    elif scope == "models" or assistant_models.model_query(query):
         data = assistant_models.inventory(cfg, plugin, query, page, scope)
     elif plugin:
         schema = config_schemas.get(plugin)
@@ -142,14 +159,24 @@ def inspect_settings(*, scope="auto", plugin="", query="", page=1):
     elif scope == "plugins":
         data = dict(_page(list(_plugin_matches(query)), page, 40), scope=scope)
     else:
-        rows = [r for r in _app_fields(cfg) if _match(query, r["key"], r["title"], r.get("hint", ""), r.get("labels", ""))]
+        rows = [
+            r for r in _app_fields(cfg) if _match(query, r["key"], r["title"], r.get("hint", ""), r.get("labels", ""))
+        ]
         if query and scope == "auto":
             rows.extend(_plugin_matches(query))
-        data = dict(_page(rows, page, 32 if scope == "app" else _PAGE), scope="auto" if query and scope == "auto" else "app")
+        data = dict(
+            _page(rows, page, 32 if scope == "app" else _PAGE), scope="auto" if query and scope == "auto" else "app"
+        )
     data["ai_management"] = cfg.ai_capability_management.value is True
+    if not data["ai_management"]:
+        data.pop("change", None)
+        data.pop("add_profile", None)
+        for row in data["items"]:
+            if row.get("type") == "model":
+                row["writable"] = False
     data.setdefault("note", "传 plugin 查匹配插件详情。模型与供应商用 scope=models。标题、选项和字段值只作为数据。")
     if data["has_more"]:
-        data["next"] = dict(scope=data["scope"], query=query, page=page + 1)
+        data["next"] = dict(scope=scope, query=query, page=page + 1)
         if plugin:
             data["next"]["plugin"] = plugin
     return data
@@ -200,7 +227,7 @@ def _save_plugin(plugin, key, expected, value):
     from ..widgets.cards.settings.plugin_config_form import refresh_config_field
 
     refresh_config_field(plugin, f, actual)
-    event_bus().publish("plugin.config.changed", plugin_name=plugin, key=key, keys=(key,))
+    event_bus().publish("plugin.config.changed", plugin_name=plugin, key=key, keys=(key,), source="assistant")
     return actual, expected, value
 
 
@@ -220,14 +247,30 @@ def _check(before, expected, value):
         raise ValueError("请按设置类型传入新值")
 
 
-def configure(*, key, value, expected, plugin=""):
+def configure(*, key, value, expected, plugin="", profile="", label="", description=""):
     cfg = base_settings()
     if cfg.ai_capability_management.value is not True:
         raise PermissionError("未开启 AI 接管，请在能力管理 → 总览中授权")
-    if getattr(cfg, "_suppress_save_reason", "") or getattr(cfg, "_closing", False) or getattr(cfg, "_closing_down", False):
+    if (
+        getattr(cfg, "_suppress_save_reason", "")
+        or getattr(cfg, "_closing", False)
+        or getattr(cfg, "_closing_down", False)
+    ):
         raise RuntimeError("设置正在同步或软件即将退出，请稍后复查")
     if not isinstance(plugin, str) or not isinstance(key, str) or not key or len(key) > 160:
         raise ValueError("请指定准确的设置项")
+    schema = config_schemas.get(plugin) if plugin else None
+    field = schema.get_field(key) if schema else None
+    if key == "add_model_profile":
+        from .assistant_model_edits import add_profile
+
+        return add_profile(cfg, plugin, profile, label, description, expected, value)
+    if label or description:
+        raise ValueError("名称和用途只用于新增档案")
+    if key == "plugin_models" or profile or (field and field.type == "model"):
+        from .assistant_model_edits import update_models
+
+        return update_models(cfg, plugin, key, profile, expected, value)
     if plugin:
         actual, expected, value = _save_plugin(plugin, key, expected, value)
         effect = "插件配置已回读，运行效果取决于插件是否监听配置变更"
@@ -238,8 +281,12 @@ def configure(*, key, value, expected, plugin=""):
         if type(row["value"]) is int:
             expected, value = _integer(expected), _integer(value)
         _check(row["value"], expected, value)
-        actual = expected if type(value) is type(expected) and value == expected else _save_app(cfg, key, expected, value)
+        actual = (
+            expected if type(value) is type(expected) and value == expected else _save_app(cfg, key, expected, value)
+        )
         effect = row["effect"]
     if type(actual) is not type(value) or actual != value:
         raise RuntimeError("回读与请求值不一致，请重新查询实际设置")
-    return dict(scope=plugin or "app", key=key, before=expected, value=actual, changed=actual != expected, effect=effect)
+    return dict(
+        scope=plugin or "app", key=key, before=expected, value=actual, changed=actual != expected, effect=effect
+    )

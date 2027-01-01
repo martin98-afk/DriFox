@@ -5,6 +5,7 @@ from collections.abc import Iterable
 _DISCOVERY = {"tool_search", "tool_execute"}
 # 新会话常用入口。其余工具仍可按用途发现，显式固定和助手档位优先。
 _DIRECT = _DISCOVERY | {
+    "drifox_settings",
     "read",
     "grep",
     "glob",
@@ -68,19 +69,7 @@ def project_tools(
             direct |= _TEAM
     else:
         return list(schemas)
-    visible = [s for s in schemas if s["function"]["name"] in direct]
-    # 仅在本次授权的工具集中说明桌面配置入口，避免与项目文件搜索混淆。不改变注册表或其他会话。
-    if "drifox_settings" in names and "drifox_settings" not in direct:
-        for i, schema in enumerate(visible):
-            fn = schema["function"]
-            if fn["name"] == "tool_search":
-                hint = (
-                    "DriFox 桌面设置与插件配置先用 tool_names=['drifox_settings'] 获取定义。"
-                    "供应商和模型配置由它的 scope=models 统一列出。只有明确查项目文件时才用文件工具。"
-                )
-                visible[i] = dict(schema, function=dict(fn, description=hint + fn.get("description", "")))
-                break
-    return visible
+    return [s for s in schemas if s["function"]["name"] in direct]
 
 
 def fit_tool_budget(
@@ -116,7 +105,7 @@ def _fit_tools(tools: list[dict], pins: set[str], model: str, budget: int) -> li
     by_name = {s["function"]["name"]: s for s in tools}
     required = [s for name, s in by_name.items() if name in keep]
     remaining = budget - base_tokens.count_tools_tokens(required, model)
-    priority = ("grep", "bash", "edit", "skill", "mcp_manage", "manage_capabilities", "question")
+    priority = ("grep", "bash", "edit", "drifox_settings", "skill", "mcp_manage", "manage_capabilities", "question")
     # 工具的 token 数非负。必选项已耗尽空间时，不再逐个计算可选工具的开销。
     if remaining >= 0:
         for name in dict.fromkeys((*priority, *by_name)):

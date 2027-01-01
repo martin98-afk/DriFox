@@ -1,10 +1,10 @@
 ---
 name: drifox-help
-description: "DriFox 当前能做什么、怎么用、能否直接帮我设置或排障。识别当前界面和控件，直接修改软件设置与插件配置。按本轮可用工具核对插件、原窗口 UI 开发、常用技能和工具、AI 接管、提醒钩子、MCP 临时连接与授权。也适用于桌面与 CLI、模型、历史会话、团队、项目指令、回合改动、日志和系统目录。"
+description: "DriFox 当前能做什么、怎么用、能否直接帮我设置或排障。识别当前界面和控件，直接修改软件设置与插件配置，盘点和批量切换插件使用的供应商和模型。按本轮可用工具核对插件、原窗口 UI 开发、常用技能和工具、AI 接管、提醒钩子、MCP 临时连接与授权。也适用于桌面与 CLI、模型、历史会话、团队、项目指令、回合改动、日志和系统目录。"
 license: GPL-3.0-or-later
 compatibility: 随 DriFox 系统技能分发，任意项目可读
 metadata:
-  short-description: "DriFox 能做什么、当前界面和控件、直接修改软件和插件设置、UI 开发、常用技能、钩子和 MCP。"
+  short-description: "DriFox 界面、UI 开发、技能和 MCP。软件与插件设置、供应商和模型配置优先用 drifox_settings 查运行状态，manage_settings 直接修改，无需搜索项目文件。"
 ---
 
 # DriFox 使用与操作
@@ -31,7 +31,7 @@ metadata:
 | 每轮结束提醒、设置钩子 | 已开放 AI 接管时直接用 `manage_capabilities` 的 save，正常结束用 Stop。按 [mcp.md](references/mcp.md) 验证 |
 | 软件崩溃卡顿、功能消失、日志、清理或重置 | [system-dirs.md](references/system-dirs.md) |
 | 软件各部分的关系、设置和插件的分工 | [architecture.md](references/architecture.md) |
-| 查哪些地方需要配置供应商和模型、插件在用什么模型 | 先用 `drifox_settings(scope="models")`，见 [models.md](references/models.md) |
+| 盘点供应商和模型、统一插件模型、新增子代理等级 | 先用 `drifox_settings(scope="models")`，见 [models.md](references/models.md) |
 | 首次接入模型、API 地址、模型选择 | [models.md](references/models.md) |
 | 历史会话、分支、引用、交接 | [sessions.md](references/sessions.md) |
 | 团队模板、分工、任务板 | [teams.md](references/teams.md) |
