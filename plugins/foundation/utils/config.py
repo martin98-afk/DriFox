@@ -1050,10 +1050,6 @@ class Settings(config_items.QConfig):
     # 密码模式批量 KDF salt（hex，持久化复用；nonce 每次随机，安全性不受影响）
     secret_kdf_salt = config_items.ConfigItem("General", "SecretKdfSalt", "")
 
-    # 灰度开关：消息正文用纯 Qt 块级渲染器（MarkdownBlockViewer）替代 QWebEngineView。
-    # 仅作用于 assistant 卡片（welcome 卡 JS 交互复杂暂不灰度）；默认关闭。
-    qt_message_renderer = config_items.ConfigItem("General", "QtMessageRenderer", False, config_items.BoolValidator())
-
     # 版本管理设置
     patch_platform = config_items.ConfigItem(
         "Patch",
@@ -1111,8 +1107,9 @@ class Settings(config_items.QConfig):
         "short",
         config_items.OptionsValidator(config_items.NOTIFICATION_SOUNDS),
     )
-    # 繁忙时 Enter 键行为（仅智能体运行时生效；Ctrl+Enter 恒为另一行为）
+    # 繁忙时 Enter 键行为（仅智能体运行时生效，反向快捷键由发送方式决定）
     # interject=插话发送（hook 式注入当前对话流，不停 worker）；queue=排队发送（排队卡片，结束后自动续发）
+    ctrl_enter_send = config_items.ConfigItem("General", "CtrlEnterSend", False, config_items.BoolValidator())
     busy_enter_behavior = config_items.OptionsConfigItem(
         "General",
         "BusyEnterBehavior",

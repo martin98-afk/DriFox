@@ -168,6 +168,8 @@
       "exports": {
         "host": {
           "tool": [
+            "service.qt_frontend:desktop_inspect",
+            "service.qt_frontend:desktop_configure",
             "service.qt_frontend:live_preview",
             "service.qt_frontend:live_rebuild",
             "service.qt_frontend:studio_edit"

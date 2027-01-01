@@ -226,7 +226,6 @@ def test_initial_run_respects_quota_and_complex_cards(scene_data, monkeypatch):
     monkeypatch.setenv("DRIFOX_SERVO_SHARED_CANVAS", "1")
     monkeypatch.setenv("DRIFOX_SESSION_SCENE", "1")
     monkeypatch.delenv("DRIFOX_FIRST_PAINT_BATCHES", raising=False)
-    monkeypatch.setattr("plugins.qt_frontend.widgets.card_render_core._qt_renderer_enabled", lambda: False)
     chat = scene_data.chat
     chat._initial_visible_batch_count = 12
     chat._is_lazy_render_page_active = lambda: True

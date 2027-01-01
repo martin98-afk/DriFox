@@ -128,10 +128,7 @@ def test_pooled_viewer_keeps_skeleton_and_clears_content(_standalone):
     card = MessageCard(role="assistant", animate_entry=False)
     card._pending_content = "你好"
 
-    with (
-        patch("plugins.qt_frontend.widgets.message_card._should_use_qt_renderer", return_value=False),
-        patch.object(MessageCard, "_is_effectively_visible", lambda self: True),
-    ):
+    with patch.object(MessageCard, "_is_effectively_visible", lambda self: True):
         card.ensure_rendered()
 
     try:
@@ -166,10 +163,7 @@ def test_pooled_viewer_reloads_skeleton_when_missing(_standalone):
     card = MessageCard(role="assistant", animate_entry=False)
     card._pending_content = "你好"
 
-    with (
-        patch("plugins.qt_frontend.widgets.message_card._should_use_qt_renderer", return_value=False),
-        patch.object(MessageCard, "_is_effectively_visible", lambda self: True),
-    ):
+    with patch.object(MessageCard, "_is_effectively_visible", lambda self: True):
         card.ensure_rendered()
 
     try:

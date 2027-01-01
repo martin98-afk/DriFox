@@ -48,6 +48,20 @@ def _inspect(host):
     return inspect_ui
 
 
+def _desktop_inspect(host, ctx):
+    if ctx.plugin == "system-diagnostics":
+        from .assistant_desktop import bind
+
+        return bind(host, ctx, write=False)
+
+
+def _desktop_configure(host, ctx):
+    if ctx.plugin == "capability-manager":
+        from .assistant_desktop import bind
+
+        return bind(host, ctx, write=True)
+
+
 def _preview(host):
     from ..live_preview import for_executor
 
@@ -100,6 +114,8 @@ def _card_show(host, ctx):
 
 def register(registry) -> None:
     registry.register("ui.card.show", _card_show, surface="tool", owner="qt_frontend")
+    registry.register("service.qt_frontend:desktop_inspect", _desktop_inspect, surface="tool", owner="qt_frontend")
+    registry.register("service.qt_frontend:desktop_configure", _desktop_configure, surface="tool", owner="qt_frontend")
     registry.register("service.qt_frontend:live_rebuild", _rebuild, surface="tool", owner="qt_frontend")
     registry.register("service.qt_frontend:live_preview", _preview, surface="tool", owner="qt_frontend")
     registry.register("service.qt_frontend:studio_edit", _studio_edit, surface="tool", owner="qt_frontend")

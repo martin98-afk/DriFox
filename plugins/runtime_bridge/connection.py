@@ -646,6 +646,24 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
         # 等真正有替代输出再撤掉旧片段。只拿到响应头就再次断流时，仍能保存原文。
         self._retry_pending = True
 
+    def _checkpoint_completed_batch(self) -> None:
+        """工作线程等桌面处理完整批次后再继续，不能把排入主线程队列当作已保存。"""
+        messages = list(self._current_session_messages)
+        if dispatch.is_owner_thread():
+            self.tool_checkpoint.emit(messages)
+            return
+        delivered = threading.Event()
+        self.tool_checkpoint.emit(messages, None, delivered.set)
+        # 不能持有批次锁等待。停止时主线程也可能正在等待本轮退出。
+        deadline = time.monotonic() + 15
+        while not delivered.wait(0.025):
+            if self._cancelled() or not self.tool_checkpoint.has_listeners():
+                return
+            if time.monotonic() >= deadline:
+                # 宿主异常或重载丢失回执时保留原队列，不让工具线程无限挂起。
+                logger.warning("等待桌面保存工具结果超时，尚未确认写入")
+                return
+
     def _checkpoint_open_batch(self, count: int) -> None:
         """只给桌面恢复已配对的结果，原始并行批次仍由最后一个回调按整批处理。"""
         with self._lock:
@@ -863,7 +881,7 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
                     self.finished_with_messages.emit(list(self._current_session_messages))
                 elif self.tool_checkpoint.has_listeners():
                     # 桌面只交给执行端保存，不能把工具中间步骤广播为整轮结束。
-                    self.tool_checkpoint.emit(list(self._current_session_messages))
+                    self._checkpoint_completed_batch()
                 self.tool_messages.update((row["tool_call_id"], row) for row in rows)
                 if self._client:
                     self._client.observe_results(batch)

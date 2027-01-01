@@ -2617,8 +2617,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "remember_desktop_state": ("启动与运行", "状态记忆", "恢复窗口 位置 大小 侧边栏 工作台 最后会话 重启"),
             "message_identity": ("消息与输入", "消息身份行", ""),
             "visual_preference": ("消息与输入", "可视化倾向", "截图 录屏 图片 视频 预览 成果 文字汇报"),
-            "qt_renderer": ("消息与输入", "纯 Qt 消息渲染（实验）", "纯 Qt 消息渲染"),
             "agent_runtime": ("消息与输入", "主智能体运行时", "Agent Runtime 引擎"),
+            "ctrl_enter_send": ("消息与输入", "Ctrl+Enter 发送", "回车换行 发送快捷键 消息发送方式"),
             "busy_enter": (
                 "消息与输入",
                 "繁忙时 Enter 键行为",
@@ -3364,8 +3364,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         "remember_desktop_state": "remember_desktop_state",
         "message_identity": "ui_message_identity",
         "visual_preference": "llm_visual_preference",
-        "qt_renderer": "qt_message_renderer",
         "agent_runtime": "llm_agent_runtime",
+        "ctrl_enter_send": "ctrl_enter_send",
         "busy_enter": "busy_enter_behavior",
         "notify_enabled": "llm_notify_enabled",
         "notify_skip_focused": "llm_notify_skip_focused",
@@ -3473,14 +3473,14 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                                 "主动用图片和录屏展示进度与成果。关闭后优先使用文字，仍可按需展示",
                             ),
                             _switch_row(
-                                "qt_renderer",
-                                "纯 Qt 消息渲染（实验）",
-                                "新加载的助手消息改用原生控件渲染，已显示的消息保持原样",
+                                "ctrl_enter_send",
+                                "Ctrl+Enter 发送",
+                                "开启后按 Enter 换行，Ctrl+Enter 发送，Ctrl+Shift+Enter 使用另一种繁忙发送方式。",
                             ),
                             _select_row(
                                 "busy_enter",
                                 "繁忙时 Enter 键行为",
-                                "回复中按 Enter 可插话或排队，Ctrl+Enter 使用另一种方式。按 Shift+Enter 换行。",
+                                "回复中发送可插话或排队。默认按 Enter 发送，Ctrl+Enter 使用另一种方式。Shift+Enter 换行。",
                                 options=[
                                     {"value": "interject", "label": "插话发送"},
                                     {"value": "queue", "label": "排队发送"},

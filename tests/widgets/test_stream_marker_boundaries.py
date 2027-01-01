@@ -1,29 +1,7 @@
-"""协议标签、围栏与渲染通道预判的边界。"""
-
-import pytest
+"""协议标签与围栏的边界。"""
 
 from plugins.qt_frontend.widgets import card_render_core as core
 from plugins.qt_frontend.widgets.stream_scan import StreamScan
-
-
-@pytest.mark.parametrize(
-    ("text", "latex", "image"),
-    [
-        ("$$ \n\t$ $$", False, False),
-        ("$$\n $ x $ \n$$", True, False),
-        ("$$x$", False, False),
-        ("$x$ \n![a](x)", True, True),
-        ("\\[\n\\]", True, False),
-        ("\\]\\[", False, False),
-        ("![a] ![x ![y](\n)", False, True),
-        ("![a]  (x) ![b](y", False, False),
-        pytest.param("$$" + "x" * 80000, False, False, id="open-display"),
-        pytest.param("\\[" * 20000 + "![" * 20000, False, False, id="open-brackets"),
-    ],
-)
-def test_channel_markers(text, latex, image):
-    assert core._has_latex(text) is latex
-    assert core._has_markdown_image(text) is image
 
 
 def test_tag_dispatch_rebuilds_after_registration_change(monkeypatch):

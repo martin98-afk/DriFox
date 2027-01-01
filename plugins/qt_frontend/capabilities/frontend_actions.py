@@ -61,16 +61,15 @@ _FIELDS = {
         "ui_sidebar_collapsed": "折叠侧栏",
         "ui_workbench_visible": "显示工作台",
     },
-    "render": {"qt_message_renderer": "Qt 消息渲染"},
     "tools": {"tool_loading": "工具加载方式"},
 }
 
 
-def _settings(ready) -> "Iterator[dict[str,Any]]":
+def _settings(ready, fields_by_group=None) -> "Iterator[dict[str,Any]]":
     from ..dependencies import base_settings
 
     cfg = base_settings()
-    for group, fields in _FIELDS.items():
+    for group, fields in (fields_by_group or _FIELDS).items():
         for key, title in fields.items():
             item = getattr(cfg, key, None)
             if item is None:
@@ -90,8 +89,8 @@ def _settings(ready) -> "Iterator[dict[str,Any]]":
             )
 
 
-def _save(ready, *, key, expected, value):
-    field = next((f for f in _settings(ready) if f["key"] == key), None)
+def _save(ready, *, key, expected, value, fields_by_group=None):
+    field = next((f for f in _settings(ready, fields_by_group) if f["key"] == key), None)
     if not field or type(value) is not type(field["value"]):
         raise ValueError("设置项或类型无效")
     if type(expected) is not type(value) or expected != field["value"]:

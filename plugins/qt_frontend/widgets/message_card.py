@@ -131,7 +131,6 @@ from .card_render_core import (
     _format_tool_progress_badge,
     _get_formatter_cached,
     _get_lexer_cached,
-    _get_markdown_block_viewer_cls,
     _get_plugin_fence_renderer,
     _get_think_icon_html,
     _get_think_preview,
@@ -151,8 +150,6 @@ from .card_render_core import (
     _PARTIAL_TAG_TAIL_RE,
     _plugin_fence_placeholder,
     _protect_inline_svg_blocks,
-    _qt_renderer_enabled,
-    _should_use_qt_renderer,
     _render_inline_tail,
     _render_markdown_to_html_cached_impl,
     _render_plugin_fence,
@@ -172,7 +169,6 @@ from .card_render_core import (
     get_markdown_instance,
     get_random_greeting,
     prewarm_lexer,
-    prewarm_markdown_block_viewer,
     set_pygments_style,
 )
 from .servo_view import chat_servo_owner
@@ -4148,7 +4144,7 @@ class MessageCard(SimpleCardWidget):
                 self._apply_viewer_height(target)
 
     def _on_qt_viewer_height(self, h: int) -> None:
-        """灰度：纯 Qt viewer 高度自治（layout 自适应，不 setFixedHeight），
+        """原生 Qt viewer 高度自治（layout 自适应，不 setFixedHeight），
         仅转发高度变化给父容器（滚底跟随依赖 heightChanged 链路）。"""
         # 纯 Qt viewer 的高度同步落定；若占位钉死发生在 viewer 创建前，
         # 首次同步上报必须解除它，否则后续布局会永久被占位高度锁住。
@@ -4969,7 +4965,7 @@ class MessageCard(SimpleCardWidget):
         viewer = self.viewer
         if viewer is None:
             return False
-        # user 卡片走 PlainTextViewer；灰度中的纯 Qt 渲染器不参与池化
+        # user 卡片走 PlainTextViewer；原生 Qt 视图不参与池化
         if not isinstance(viewer, CodeWebViewer):
             return False
         # 流式输出中的卡片不可摘：摘掉会中断正在进行的渲染与高度回传
@@ -5066,21 +5062,13 @@ class MessageCard(SimpleCardWidget):
                 self._render_deferred = False
                 self.lazyRenderCompleted.emit()
                 return
-            # R2：按内容类型自动选渲染通道 —— 普通对话卡走纯 Qt 渲染器（约 3 MB/卡），
-            # 只有内容真需要 WebEngine（echarts / mermaid / 公式 / 图片 / 插件
-            # fence）才付 ~40 MB。保守原则：判定不确定 / 流式期间内容不全 →
-            # 走 WebEngine（详见 card_render_core._should_use_qt_renderer）。
+            # 插件自定义消息视图：由插件提供的原生控件接管正文渲染。
             view_factory = self._output_mode.view_factory if self.role == "assistant" else None
-            if not is_welcome and (view_factory is not None or _should_use_qt_renderer(
-                self._pending_content, streaming=bool(getattr(self, "_streaming", False))
-            )):
-                if view_factory is None:
-                    self.viewer = _get_markdown_block_viewer_cls()(self)
-                else:
-                    from .plugin_message_view import PluginMessageViewer
+            if not is_welcome and view_factory is not None:
+                from .plugin_message_view import PluginMessageViewer
 
-                    self.viewer = PluginMessageViewer(self, view_factory)
-                # 高度语义标记：纯 Qt 渲染器同步落定，不经过 JS 异步上报
+                self.viewer = PluginMessageViewer(self, view_factory)
+                # 高度语义标记：原生控件同步落定，不经过 JS 异步上报
                 # （见 is_layout_height_settled 的分流依据）
                 self._viewer_async_height = False
                 self.viewer.contentHeightChanged.connect(self._on_qt_viewer_height)

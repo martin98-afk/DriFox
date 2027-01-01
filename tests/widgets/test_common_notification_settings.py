@@ -372,13 +372,10 @@ def test_existing_cards_follow_switch_without_viewer_replacement(cfg, qtbot):
 
 
 def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch):
-    from plugins.qt_frontend.widgets.card_render_core import _should_use_qt_renderer
     from plugins.qt_frontend.widgets.servo_view import servo_host_path
 
     if servo_host_path() is None:
         pytest.skip("需要本地 Servo 宿主")
-    monkeypatch.delenv("DRIFOX_QT_RENDERER", raising=False)
-    monkeypatch.delenv("DRIFOX_RENDER_CHANNEL_AUTO", raising=False)
     play = Mock()
     monkeypatch.setattr(sounds, "play_notification_sound", play)
     scan = Mock()
@@ -415,13 +412,13 @@ def test_servo_common_settings_write_preview_and_reopen(qtbot, cfg, monkeypatch)
         "remember_desktop_state",
         "message_identity",
         "visual_preference",
-        "qt_renderer",
+        "ctrl_enter_send",
     ):
         item = getattr(cfg, card._COMMON_ITEMS[key])
         before = item.value
         js(f"""document.querySelector('[data-key="{key}"]').click()""")
         qtbot.waitUntil(lambda: item.value != before)
-    assert _should_use_qt_renderer("正文")
+    assert cfg.ctrl_enter_send.value is True
     for key, value in (
         ("agent_runtime", "fox-runtime"), ("busy_enter", "queue"),
         ("session_auto_archive_days", "14"), ("notify_sound", "wood"),

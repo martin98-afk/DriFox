@@ -28,9 +28,10 @@ def set_management_enabled(cfg, enabled):
     # 注册失败时保持关闭，旧会话及已排队操作也会复核授权。
     cfg.set(cfg.ai_capability_management, False, save=True)
     registry = ToolRegistry.get_instance()
-    entry = registry.get("manage_capabilities")
-    if entry and entry.source == "plugin:capability-manager":
-        registry.unregister(entry.name)
+    for name in ("manage_capabilities", "manage_settings"):
+        entry = registry.get(name)
+        if entry and entry.source == "plugin:capability-manager":
+            registry.unregister(entry.name)
     logger.warning("[能力管理] 接管工具未能正常加载，已关闭 AI 接管")
 
 

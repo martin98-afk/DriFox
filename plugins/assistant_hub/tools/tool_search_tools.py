@@ -522,6 +522,13 @@ def _entry_hints(entries, denied):
     """只从本次已过滤的目录生成入口提示。不要读取技能正文、配置或发起连接。"""
     names = {entry.name for entry in entries}
     hints = []
+    if "drifox_ui" in names:
+        hints.append("当前页面、控件和位置用 drifox_ui")
+    if "drifox_settings" in names:
+        hint = "软件设置和插件配置用 drifox_settings 查询"
+        if "manage_settings" in names and "manage_capabilities" not in denied:
+            hint += "，用 manage_settings 按当前值修改"
+        hints.append(hint)
     if "plugin_workspace" in names:
         hints.append("插件与 UI 用 plugin_workspace，原窗口换肤用 surface，卡片用 native，独立前端用 frontend")
     if "plugin_inspect" in names:

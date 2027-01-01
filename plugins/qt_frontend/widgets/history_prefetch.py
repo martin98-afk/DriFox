@@ -15,14 +15,13 @@ def initial_run(window):
     """首次打开长历史时，按页面配额组装连续的普通问答，最靠近底部的回复先派发。"""
     if "DRIFOX_FIRST_PAINT_BATCHES" in os.environ or os.getenv("DRIFOX_SESSION_SCENE") == "0":
         return 0
-    from .card_render_core import _qt_renderer_enabled
     from .history_scene import can_reserve
     from .servo_view import _canvas_options
 
     batches = window._message_batch
     if len(batches) <= window._initial_visible_batch_count or window.__dict__.get("_message_search_query"):
         return 0
-    if not _canvas_options(sys.platform, os.getenv("DRIFOX_SERVO_SHARED_CANVAS")) or _qt_renderer_enabled():
+    if not _canvas_options(sys.platform, os.getenv("DRIFOX_SERVO_SHARED_CANVAS")):
         return 0
     if not window.chat_container.devicePixelRatioF().is_integer() or not window._is_lazy_render_page_active():
         return 0

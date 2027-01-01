@@ -55,7 +55,7 @@ def project_tools(
 ) -> list[dict]:
     """只保留常驻和固定工具，不把按需目录放进模型请求。缺少任一中转工具时保留原列表。"""
     if not getattr(getattr(settings, "ai_capability_management", None), "value", False):
-        schemas = [s for s in schemas if s["function"]["name"] != "manage_capabilities"]
+        schemas = [s for s in schemas if s["function"]["name"] not in ("manage_capabilities", "manage_settings")]
     names = [s["function"]["name"] for s in schemas]
     if not can_defer(names):
         return list(schemas)

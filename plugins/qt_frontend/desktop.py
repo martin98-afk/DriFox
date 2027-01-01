@@ -558,22 +558,13 @@ def main(*, runtime, instance="Drifox"):
         diagnostics = perf_jsonl.env_flag("DRIFOX_HANDLE_TRACE") or perf_jsonl.env_flag("DRIFOX_GOVERNOR_TRACE")
         _rss_sampler_service.rss_sampler.ensure_started(interval_s=3 if diagnostics else 15)
 
-        # 预热纯 Qt 块级渲染器（仅灰度开启时）。
-        # [PERF] markdown_block_viewer 已从启动关键路径移除（延迟导入），
-        # 开启灰度的实例在这里补热，避免首张 assistant 卡片渲染时抖动 ~340ms。
         try:
-            from .dependencies import base_settings
-
             from .contracts.message_layout import selected_mode
 
             # 首次解析可能迁移旧版布局配置，避免在点击发送时同步落盘。
             selected_mode()
-            if base_settings().qt_message_renderer.value:
-                from .widgets.message_card import prewarm_markdown_block_viewer
-
-                prewarm_markdown_block_viewer()
         except Exception:
-            logger.exception("[DeferredStartup] prewarm_markdown_block_viewer 失败")
+            logger.exception("[DeferredStartup] selected_mode 预热失败")
 
         # 后台同步 models.dev 最新模型元数据（不阻塞 UI）
         def _log_models_dev(result):

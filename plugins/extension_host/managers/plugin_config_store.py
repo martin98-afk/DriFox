@@ -294,7 +294,7 @@ class PluginConfigStore:
 
     # ── 写 ──────────────────────────────────────────────
 
-    def set_values(self, plugin_name: str, values: Dict[str, Any]) -> bool:
+    def set_values(self, plugin_name: str, values: Dict[str, Any], *, expected=None) -> bool:
         """合并写；空串/None = 清除该键（回退默认）。只落 values 出现的键。
 
         password 字段与普通字段同路：一律明文落 JSON。顺手清理钥匙串时代的
@@ -306,6 +306,14 @@ class PluginConfigStore:
                 raw = self._read_for_update(plugin_name)
                 if raw is None:
                     return False
+                # 可选的乐观并发检查与合并写入共用同一把跨进程锁。
+                for key, previous in (expected or {}).items():
+                    field = schema.get_field(key) if schema else None
+                    if field is None or field.env or self._is_secret_field(field):
+                        raise ValueError("配置项不可比较，请重新查询")
+                    current = field.default if raw.get(key) in ("", None) else self._normalize(field, raw[key])
+                    if type(current) is not type(previous) or current != previous:
+                        raise ValueError("插件配置已变化，请重新查询")
                 changed = not raw
                 for key, value in values.items():
                     if value is None or value == "":

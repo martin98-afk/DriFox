@@ -4067,13 +4067,12 @@ class MessageBatchMixin(ConversationHost):
 
     def _reuse_distant_history_page(self, card):
         """拖到历史远端时，将保留区外已落定的网页交给即将显示的回复。"""
-        from ..card_render_core import _qt_renderer_enabled
         from ..webview_pool import WebViewPool
 
         pool = WebViewPool.get_instance()
         from ..servo_view import chat_servo_owner
 
-        if not pool.enabled or _qt_renderer_enabled() or card.role != "assistant":
+        if not pool.enabled or card.role != "assistant":
             return
         from ..history_scene import raster_history
 

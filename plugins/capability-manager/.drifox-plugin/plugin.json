@@ -21,6 +21,7 @@
     "capabilities": [
         "ui.slots",
         "capability.manage",
+        "service.qt_frontend:desktop_configure",
         "config.read",
         "service.hook_service:hook_events",
         "service.extension_host:component_items",

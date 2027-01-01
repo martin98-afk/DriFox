@@ -339,9 +339,18 @@ def test_finish_before_first_preview_keeps_one_progress_block(card):
 
 @pytest.mark.parametrize("event", ["reasoning", "tool", "preview"])
 def test_stream_event_after_native_viewer_deletion_waits_for_remount(card, event, monkeypatch):
-    from plugins.qt_frontend.widgets.markdown_block_viewer import MarkdownBlockViewer
+    from PyQt5.QtWidgets import QLabel
+    from plugins.qt_frontend.contracts.message_layout import OutputMode
+    from plugins.qt_frontend.widgets.plugin_message_view import PluginMessageViewer
 
-    card.viewer = MarkdownBlockViewer(card)
+    frames = []
+
+    class View(QLabel):
+        def render_message(self, snapshot):
+            frames.append(snapshot)
+
+    card._output_mode = OutputMode("test", "测试", "", view_factory=View)
+    card.viewer = PluginMessageViewer(card, View)
     card._lazy_rendered = True
     if event == "tool":
         card.update_tool_streaming("ask", "question")
@@ -361,11 +370,14 @@ def test_stream_event_after_native_viewer_deletion_waits_for_remount(card, event
     assert len(card._content_data) == 1
     assert card._pending_content is card._content_data
     assert card.viewer is None and not card._lazy_rendered
-    monkeypatch.setattr("plugins.qt_frontend.widgets.message_card._should_use_qt_renderer", lambda *a, **k: True)
     card.show()
-    assert isinstance(card.viewer, MarkdownBlockViewer)
+    assert isinstance(card.viewer, PluginMessageViewer)
     assert card._pending_content is None and card._lazy_rendered
-    assert ("保留结果" if event == "tool" else "保留思考") in card.viewer._markdown_text
+    blocks = frames[-1]["blocks"]
+    if event == "tool":
+        assert any(b["type"] == "tool_result" and b["result"] == "保留结果" for b in blocks)
+    else:
+        assert any(b["type"] == "reasoning" and b["content"] == "保留思考" for b in blocks)
 
 
 def test_stream_events_after_cleanup_do_not_repopulate_card(card):

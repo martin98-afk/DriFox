@@ -159,7 +159,7 @@ registerPage('capabilities', function (row) {
             line.append(field);
             return box;
         }
-        const ai=control('AI 接管','ai_capability_management',info.managed,'允许 AI 按要求管理工具、常用技能和钩子');
+        const ai=control('AI 接管','ai_capability_management',info.managed,'允许 AI 按要求管理工具、常用技能、钩子，以及可编辑的软件设置和插件配置');
         if(!info.managerAvailable&&!info.managed){
             ai.disabled=true;
             ai.title='请先在工具中启用能力管理工具';

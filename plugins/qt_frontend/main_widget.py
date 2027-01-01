@@ -392,9 +392,8 @@ def _ensure_pressure_timer():
     app._drifox_pressure_timer = timer
 
 
-def _warmup_qt_renderer_if_enabled() -> None:
-    """启动空闲预热：头像字体（所有通道）+ 纯 Qt 渲染器控件（仅该通道，WebEngine 不建）。"""
-    # 个人账号行字母头像的字体/度量缓存与渲染通道无关，启动空闲期统一预热一次
+def _warmup_avatar_text_cache() -> None:
+    """启动空闲预热个人账号行字母头像的字体/度量缓存。"""
     # （构造期已预热；此处覆盖未构造侧栏或字号变化后的场景，命中缓存几乎零成本）
     try:
         from .widgets.cards.settings.personal_account_row import warmup_avatar_text
@@ -402,16 +401,6 @@ def _warmup_qt_renderer_if_enabled() -> None:
         warmup_avatar_text()
     except Exception:  # noqa: BLE001 - 预热失败不影响功能
         logger.debug("[MainWidget] 头像字体预热失败", exc_info=True)
-    try:
-        from .widgets.card_render_core import _qt_renderer_enabled
-
-        if not _qt_renderer_enabled():
-            return
-        from .widgets.markdown_block_viewer import warmup_qt_renderer
-
-        warmup_qt_renderer()
-    except Exception:  # noqa: BLE001 - 预热失败不影响功能
-        logger.debug("[MainWidget] Qt 渲染器预热失败", exc_info=True)
 
 
 # ── 临时页归属：psutil 首次调用后台预热 ─────────────────────────
@@ -1962,11 +1951,10 @@ class OpenAIChatToolWindow(
         # ── 批4：保序约束（O1/O5）+ 屏障（O7）+ 启动（幂等）──
         q.add_order_constraint("sync_working_directory", "create_new_session")  # O1
         q.add_order_constraint("models_dev_sync", "load_model_configs")  # O5
-        # Qt 渲染器冷启动预热：首个代码块/正文标签的 pygments/QTextEdit/图标
-        # 首次构造 ~53ms（实测），放启动空闲期做，避免首帧计入长任务。
+        # 头像字体缓存冷启动预热：放启动空闲期做，避免首帧计入长任务。
         q.register(
-            "qt_renderer_warmup",
-            lambda: self._safe_timer_call(_warmup_qt_renderer_if_enabled),
+            "avatar_text_warmup",
+            lambda: self._safe_timer_call(_warmup_avatar_text_cache),
             priority="idle",
             delay_ms=1500,
         )

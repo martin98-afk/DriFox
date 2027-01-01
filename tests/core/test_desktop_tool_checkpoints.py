@@ -556,3 +556,41 @@ def test_idle_mail_reusing_persisted_input_starts_its_own_turn(live):
     assert backend._history_manager.save_cleared_session(sid)
     backend._handle_runner_event(sid, "content_received", ("迟到片段",), request_id="next")
     assert not live.read()
+
+
+@pytest.mark.parametrize("finish", ["continue", "retire", "cancel"])
+def test_worker_waits_for_the_queued_batch_before_next_request(live, qtbot, finish):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    _ask(live.port, "a")
+    posted = Event()
+    returned = Event()
+    live.port.tool_checkpoint.connect(lambda *_: posted.set(), mode="direct")
+
+    def generate():
+        _done(live.port, "a")
+        returned.set()
+        # 模拟模型下一次请求立即到达。此处从独立连接读取，不能再等下一段输出。
+        return live.read()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(generate)
+        try:
+            assert posted.wait(3)
+            # 保持主线程队列暂停，确认仅投递恢复副本不会让运行时提前继续。
+            assert not returned.wait(0.1)
+            if finish == "cancel":
+                live.engine._invalidate_request()
+                live.port.cancel()
+            else:
+                if finish == "retire":
+                    live.engine._invalidate_request()
+                qtbot.waitUntil(future.done, timeout=3000)
+            rows = future.result(timeout=1)
+        finally:
+            live.port._closed.set()
+    if finish == "continue":
+        assert rows[-1].get("tool_call_id") == "a"
+    else:
+        assert all(m["role"] != "tool" for m in rows)

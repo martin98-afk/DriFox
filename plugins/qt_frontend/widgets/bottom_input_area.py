@@ -2535,7 +2535,7 @@ class SendableTextEdit(TextEdit):
         main_widget 的 _on_send_clicked 内部会处理：
         - 命令（/xxx）→ 不打断流式直接执行
         - 非命令 + 流式中 → 按设置项路由：插话发送 / 排队发送；
-          inverse=True（Ctrl+Enter）恒为设置项的另一行为
+          inverse=True 为设置项的另一行为
         """
         if not self._media_paths and not self.toPlainText().strip():
             return
@@ -2821,7 +2821,15 @@ class SendableTextEdit(TextEdit):
                 return
 
         if enter:
-            if mods & Qt.KeyboardModifier.ShiftModifier:
+            from ..dependencies import base_settings
+
+            if base_settings().ctrl_enter_send.value:
+                if mods & Qt.KeyboardModifier.ControlModifier:
+                    self._on_enter_send(inverse=bool(mods & Qt.KeyboardModifier.ShiftModifier))
+                    event.accept()
+                else:
+                    super().keyPressEvent(event)
+            elif mods & Qt.KeyboardModifier.ShiftModifier:
                 super().keyPressEvent(event)  # 换行
             elif mods & Qt.KeyboardModifier.ControlModifier:
                 self._on_enter_send(inverse=True)
