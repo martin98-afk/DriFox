@@ -114,6 +114,17 @@ class Api(Services):
             and not j.get("toolCalls")
             and not j.get("directIds")
         }
+        # 老版本有些任务只保存了逐条工具记录，缺失汇总计数。出现任何其他交付时仍需手动核对。
+        if reanswer:
+            for saved in lines(self.c.primary):
+                if saved.get("runId") in reanswer and (
+                    saved.get("toolEvents")
+                    or saved.get("assignments")
+                    or saved.get("updates")
+                    or saved.get("tools")
+                    or (saved.get("botId") and saved.get("text") not in ("", NO_ANSWER))
+                ):
+                    reanswer.discard(saved["runId"])
         state["reviewActivities"] = [
             self.c.active[k].job["activityId"]
             for k, q in self.c.pending.items()

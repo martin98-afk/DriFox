@@ -1022,6 +1022,10 @@ def test_no_fast_reanswer_after_tools_or_when_a_newer_result_exists(bot):
     later["topicSource"] = "automatic"
     c.store._saved_replies = bot.tool_reply.SavedReplies(c.data)
     assert "canReanswer" not in c.api.web_state("team.state")
+    # 只有明细、没有工具次数汇总的老存档也不能一键重放。
+    later.pop("toolCalls")
+    c.primary["chat"][-1]["toolEvents"] = [dict(name="write", status="completed")]
+    assert "canReanswer" not in c.api.web_state("team.state")
 
 
 @pytest.mark.parametrize("pinned", [False, True])

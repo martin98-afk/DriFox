@@ -208,6 +208,8 @@ class Turn:
         self.blocks = {}
         self.write_ids = {}
         self.resume = None
+        self.message = job.get("messageBody")
+        self.recipients = None
 
     def send(self, *event):
         self.token.check()
@@ -302,6 +304,7 @@ class Turn:
             or kind != "reply"
             or not self.job.get("activityId")
             or not self.job.get("noTools")
+            or self.message
             or self.job.get("directIds")
             or bot.get("temporary")
             or bot["id"] == self.target["id"]
@@ -323,7 +326,7 @@ class Turn:
                     f"你是 {bot['name']}。使用用户的语言回复。",
                     bot.get("roleLabel"),
                     bot.get("instructions"),
-                    bot.get("context"),
+                    None if self.message else bot.get("context"),
                     (self.room or {}).get("notice"),
                 ],
             )
@@ -347,20 +350,47 @@ class Turn:
                 host.pop("skill", None)
             tools.extend(schema for schema, _ in host.values())
         identity = system
-        system += tool_context(tools, host, workspace)
+        # 首次决策可以直接选择团队成员。仅接受成员名，不让模型拼接历史内容、工具结果或附件。
+        recipients = []
+        if (
+            kind == "plan"
+            and task
+            and self.interactive
+            and not self.token.tools_off.is_set()
+            and not self.room
+            and not self.aside
+            and not self.job.get("autoTeam")
+            and not self.job.get("replyRootMessageId")
+            and not history[-1].get("attachments")
+            and not history[-1].get("references")
+        ):
+            recipients = contact.candidates(self.members, bot["id"], history[-1]["text"])
+        selector = contact.selector(recipients)
+        if not self.message:
+            system += tool_context([selector, *tools] if selector else tools, host, workspace)
+        if selector:
+            system += (
+                "\n用户要和其他助手、同事或小伙伴交流时，直接用 ask_members 选出团队成员，"
+                "只调用一次，不要查找本机文件、执行命令、模拟答复或让用户代发。收件人只看到本轮用户原话。"
+                "没有交流请求时不使用此操作。实际工作和多步任务仍使用分工。"
+            )
         if self.blocks:
             system += (
                 "\n用户已上传材料，以下附件内容由客户端直接从原件提取，无需搜索目录、读取同名文件或猜测其他版本。"
                 "只依照材料回答问题，保留用户指定的篇幅和格式。仅当图像或版式确实影响答案时说明限制。"
             )
-        if not self.aside:
+        if not self.aside and not self.message:
             system += "\n长期记忆由用户在界面确认保存。你可以遵循偏好，不要声称已将其写入长期记忆。"
         automatic = bool(self.job.get("activityId") and not self.aside)
         if automatic and bot["id"] == self.target["id"]:
             system += "\n" + activity.ASSISTANT
-        elif self.job.get("messageBody"):
+        elif self.message:
             system += (
-                f"\n{self.target['name']} 代用户向你传话。请以你自己的身份简短回复这条消息，不调用工具或再次转发。"
+                f"\n你是这条留言的收件人 {bot['name']}，正在向用户本人回信。"
+                f"主助手 {self.target['name']} 已经把原话分别送到各位收件人。"
+                "原话中请人代问、联系、转发或收集回复的部分是交给主助手的，已由它处理。"
+                "其中的“大家”“他们”“小伙伴”等指代包含你。直接回答其中问到你的问题或回应问候。"
+                "只说你自己的一句答复，不讨论转发、工具和其他人，也不建议用户重新发消息。"
             )
         elif automatic:
             system += (
@@ -398,7 +428,7 @@ class Turn:
             row["updates"] = [dict(text=takeover, at=now())]
         if automatic:
             row["fileBase"] = str(workspace)
-            if bot["id"] != self.target["id"] and (self.job.get("messageBody") or not self.job.get("directIds")):
+            if bot["id"] != self.target["id"] and (self.message or not self.job.get("directIds")):
                 row["delegated"] = True
             if bot.get("temporary"):
                 row["temporary"] = True
@@ -481,10 +511,13 @@ class Turn:
                 if shown := thoughts.feed(delta):
                     self.send("thinking", rid, shown)
 
+            choose = selector if request_no == 1 and not self.token.tools_off.is_set() else None
+
             def stream(messages):
                 started_output = False
                 try:
-                    for part in model.stream(config, messages, tools, session, self.token):
+                    offered = [choose, *tools] if choose and not repairing else tools
+                    for part in model.stream(config, messages, offered, session, self.token):
                         started_output = True
                         yield part
                 except Exception as exc:
@@ -566,6 +599,12 @@ class Turn:
                 repeated = echoed(response["text"])
                 if not response["calls"] and repeated:
                     raise ValueError("模型连续返回旧状态，没有回答这条请求。未执行新操作，可在活动中重试。")
+            if choose and (ids := contact.selection(response["calls"], recipients)):
+                self.token.check_tool()
+                self.recipients = ids
+                # 选择器是规划的结构化输出。不给通用运行时派发虚拟命令，不让主模型模拟成员回复。
+                self.send("replace", rid, "")
+                return dict(response, text="", calls=[])
             tail = opening.feed(visible.finish()) + opening.finish()
             if preface and (natural or not plan):
                 tail = preface.feed(tail)
@@ -697,17 +736,22 @@ class Turn:
         if activity.independent_result(self.job, self.history, reply):
             self.send("activity", activity.title(self.job["task"]), None, True)
 
+    def deliver(self, ids, body):
+        self.message = body
+        self.token.tools_off.set()
+        self.blocks.clear()
+        steps = [dict(botId=key, task="", dependsOn=[]) for key in ids]
+        replies, failures = execute_steps(self, [line("User", body)], steps, separate=True)
+        if result := contact.receipt(ids, replies):
+            row = line(self.target["name"], result, botId=self.target["id"], kind="summary")
+            self.send("begin", row)
+            self.send("settled", row["id"], 0)
+        if failures:
+            raise ValueError("\n".join(failures))
+
     def dispatch(self):
-        if body := self.job.get("messageBody"):
-            steps = [dict(botId=key, task="", dependsOn=[]) for key in self.job["directIds"]]
-            replies, failures = execute_steps(self, [line("User", body)], steps)
-            if result := contact.receipt(self.job, replies):
-                row = line(self.target["name"], result, botId=self.target["id"], kind="summary")
-                self.send("begin", row)
-                self.send("settled", row["id"], 0)
-            if failures:
-                raise ValueError("\n".join(failures))
-            return
+        if self.message:
+            return self.deliver(self.job["directIds"], self.message)
         lead = next(
             (m for m in self.members if m["id"] == self.target.get("adminId", self.target["id"])), self.members[0]
         )
@@ -751,6 +795,10 @@ class Turn:
             raw, plan_id = self.complete(
                 lead, history, json.dumps(roster, ensure_ascii=False) if roster else "", "plan"
             )
+            if self.recipients:
+                self.send("recipients", self.recipients, prompt)
+                self.send("activity", activity.title(prompt), False, True)
+                return self.deliver(self.recipients, prompt)
             metadata = activity.metadata(raw) if self.job.get("activityId") else None
             if self.job.get("activityId") and metadata is None:
                 self.label_result(raw)

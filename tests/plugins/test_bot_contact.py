@@ -187,3 +187,85 @@ def test_repeated_chinese_word_only_in_report_cannot_join_unrelated_work(bot):
     summary = "DriFox 当前架构梳理。DriFox 是桌面 AI 智能体工作台，入口在 main.py，业务通过插件注册。"
     assert act.independent_result(job, rows, summary)
     assert not act.independent_result(dict(job, task="整理他们的回复和架构建议"), rows, summary)
+
+
+def test_planner_can_request_member_replies_without_files_or_other_messages(bot, qtbot, monkeypatch):
+    c = _team(bot)
+    chief = c.primary
+    sentinel = "之前的上下文不应转交"
+    prompt = "麻烦挨个问一下另外几位小伙伴，现在都在线吗？让他们每人回我一句。"
+    _clarification(bot, c, sentinel)
+    calls = []
+
+    def stream(cfg, messages, tools, *_):
+        name = cfg["模型名称"]
+        available = {s["function"]["name"]: s["function"] for s in tools}
+        calls.append((name, messages, list(available)))
+        if name == chief["name"]:
+            schema = available["ask_members"]
+            roster = schema["parameters"]["properties"]["members"]["items"]["enum"]
+            assert set(roster) == {"test", "leader", "test 副本"}
+            assert sentinel in str(messages)
+            yield StreamEvent(
+                "tool_call_done",
+                tool_call_id="route",
+                name="ask_members",
+                arguments=json.dumps(dict(members=["leader", "test", "test 副本", "test"])),
+            )
+        else:
+            assert len(messages) == 2 and messages[-1]["content"] == prompt and not tools
+            assert sentinel not in str(messages)
+            yield StreamEvent("content_delta", text="我在线。")
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    send(c, prompt)
+    qtbot.waitUntil(lambda: not c.active)
+    assert sorted(n for n, _, _ in calls) == sorted(["test", "leader", "test 副本", chief["name"]])
+    j = c.data["jobs"][-1]
+    assert j["status"] == "completed" and not j["toolCalls"] and len(j["directResults"]) == 3
+    assert j["activityId"] == j["id"] and chief["chat"][-1]["text"].count("我在线。") == 3
+    assert all(r.get("kind") != "plan" for r in chief["chat"] if r.get("runId") == j["id"])
+    assert not c.data["rooms"]
+
+
+@pytest.mark.parametrize("bad", ["private", "mixed", "empty", "extra"])
+def test_member_selection_is_atomic_and_cannot_supply_a_new_message(bot, qtbot, monkeypatch, bad):
+    c = _team(bot)
+    calls = []
+
+    def stream(cfg, messages, tools, *_):
+        calls.append(cfg["模型名称"])
+        assert "ask_members" in [s["function"]["name"] for s in tools]
+        names = {"private": ["test", "私人"], "empty": []}.get(bad, ["test"])
+        args = dict(members=names)
+        if bad == "extra":
+            args["message"] = "来自别处的原文"
+        yield StreamEvent("tool_call_done", tool_call_id="member", name="ask_members", arguments=json.dumps(args))
+        if bad == "mixed":
+            yield StreamEvent("tool_call_done", tool_call_id="files", name="list", arguments='{"path":"."}')
+
+    monkeypatch.setattr(bot.model, "stream", stream)
+    send(c, "问问其他成员，各自能做什么？")
+    qtbot.waitUntil(lambda: not c.active)
+    j = c.data["jobs"][-1]
+    assert calls == [c.primary["name"]] and not j.get("directIds") and j["status"] == "error"
+    assert j["toolCalls"] == 0 and "成员" in j["error"]
+
+
+@pytest.mark.parametrize(
+    ("text", "names"),
+    [
+        ("让 test 副本说说自己擅长什么。", ["test 副本"]),
+        ("单独问 leader 在不在", ["leader"]),
+        ("问问这些队友分别有什么建议", ["test", "leader", "test 副本"]),
+        ("不要联系其他成员，先给我一句问候语。", []),
+        ("刚才他们说了什么？", []),
+        ("怎么给 test 发消息？", []),
+        ("整理我的软件架构，看看 pytest 目录。", []),
+        ("给 test、陌生人发消息：早晨好", []),
+        ("把这段话翻译成英文：问一下所有助手", []),
+    ],
+)
+def test_selector_limits_the_roster_for_the_current_turn(bot, text, names):
+    c = _team(bot)
+    assert [b["name"] for b in bot.contact.candidates(c.members(c.primary), c.primary["id"], text)] == names

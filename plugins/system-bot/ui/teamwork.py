@@ -71,7 +71,7 @@ def plan_from(text, workers):
     return obj["reply"].strip(), steps
 
 
-def execute_steps(turn, history, steps, plan_id=None):
+def execute_steps(turn, history, steps, plan_id=None, *, separate=False):
     """有空位就启动已就绪的任务，不等整批结束。只有串行模式共享全部已交回结果。"""
     members = {b["id"]: b for b in turn.members}
     serial = turn.target.get("executionMode") == "serial"
@@ -102,7 +102,7 @@ def execute_steps(turn, history, steps, plan_id=None):
             deps = step["dependsOn"]
             if not all(d in outputs for d in deps):
                 continue
-            if turn.job.get("messageBody"):
+            if separate:
                 # 传话不向下一位成员附送其他人的答复。
                 context = list(history)
             elif serial and not plan_id:

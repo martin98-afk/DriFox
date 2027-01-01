@@ -571,6 +571,15 @@ class Controller(QObject):
                     changed_rows[args[0]["id"]] = None
                 elif event == "usage":
                     self.data["completions"].append(args[0])
+                elif event == "recipients":
+                    turn.job.update(
+                        directIds=args[0],
+                        messageBody=args[1],
+                        directMode=turn.target.get("executionMode", "parallel"),
+                        directResults={},
+                        noTools=True,
+                    )
+                    checkpoint = True
                 elif event == "modelIssue":
                     turn.job["modelIssue"] = args[0]
                 elif event == "material":
