@@ -6,6 +6,7 @@
 交互方式：点击选项单选/多选，分页导航，可跳过、可自定答案
 """
 
+import re
 import time
 from functools import partial
 from typing import Optional
@@ -45,6 +46,15 @@ from ...hover_style_guard import style_if_changed
 # ═══════════════════════════════════════════════════════════
 # 自适应高度滚动区
 # ═══════════════════════════════════════════════════════════
+
+
+_LONG_ASCII_TOKEN = re.compile(r"[!-~]{24,}")
+
+
+def _wrap_long_tokens(text: str) -> str:
+    # QLabel 的 WordWrap 不拆长路径、URL 或哈希。只在显示文本内补折行点，
+    # 选项提交、历史记录和辅助阅读仍使用原文。
+    return _LONG_ASCII_TOKEN.sub(lambda match: "\u200b".join(match.group()), text)
 
 
 class _AutoHeightScrollArea(ScrollArea):
@@ -110,18 +120,8 @@ class _AutoHeightScrollArea(ScrollArea):
         return self.width() if self.width() > 0 else 320
 
     def minimumSizeHint(self):
-        # QAbstractScrollArea 默认 minimumSizeHint 含滚动条尺寸（~42px），
-        # 会把短内容强行垫高，因此不复用默认值。改为返回"内容高度下限"：
-        # 容器高度动画滞后 / 布局空间不足时，问题标题区是布局中唯一可被
-        # 压到 0 的成员，minimumSizeHint=(0,0) 会被优先压没（标题完全不可见）。
-        # 下限 = 内容高度（封顶 maximumHeight），保证问题标题区始终可见。
-        # ⚠ 宽度必须返回 0：super().sizeHint().width() 会传播内容（wordWrap
-        # 长文本）的全文单行宽度作为最小宽度诉求，顶层布局 SetDefaultConstraint
-        # 会把主窗口强行撑宽 → 容器宽度突变 → hfw 重算 → 锁高跳变（文字抖动）。
-        w = self.widget()
-        if w is None:
-            return QSize(0, 0)
-        return QSize(0, self._height_for_width(self._outer_width()))
+        # 窗口缩小时只保护两行左右的视口，不把上一帧的自然高度变成窗口下限。
+        return QSize(0, min(48, self._height_for_width(self._outer_width())))
 
     def sizeHint(self):
         base = super().sizeHint()
@@ -275,6 +275,7 @@ class _AnswerOption(_AnswerSurface):
         self._title_label = QLabel(self)
         self._desc_label = QLabel(self)
         for field in (self._title_label, self._desc_label):
+            field.setTextFormat(Qt.PlainText)
             field.setWordWrap(True)
             field.setAttribute(Qt.WA_TransparentForMouseEvents)
             # 长描述不能通过 minimumSizeHint 撑宽主窗口。
@@ -305,8 +306,8 @@ class _AnswerOption(_AnswerSurface):
         self._hovered = False
         self._icon.set_checked(False)
         self._sync_surface(animate=False)
-        self._title_label.setText(label)
-        self._desc_label.setText(description)
+        self._title_label.setText(_wrap_long_tokens(label))
+        self._desc_label.setText(_wrap_long_tokens(description))
         self._desc_label.setVisible(bool(description))
 
     def mousePressEvent(self, event):
@@ -632,6 +633,7 @@ class QuestionFloatingWidget(QWidget):
         # 默认不随内容收缩），也锁定容器高度 = 卡片 sizeHint，
         # 避免"容器比内容高 → 卡片内部/底部出现空白"。
         self.setProperty("followContent", True)
+        self.setProperty(CardContainer.FOLLOW_CONTENT_SHRINK_PROP, True)
         # 声明跳过容器 200ms 展开/折叠动画：自定义输入框增高时高度变化经
         # heightChanged 触发容器 _do_expand，动画期间容器高度滞后于卡片实际
         # 高度，QVBoxLayout 空间不足会优先把问题标题区压没。跳过动画让容器
@@ -768,6 +770,7 @@ class QuestionFloatingWidget(QWidget):
         """
         if not self.isVisible():
             return
+        self._update_dynamic_heights()
         self.updateGeometry()
         self._emit_height_changed()
 
@@ -808,11 +811,12 @@ class QuestionFloatingWidget(QWidget):
 
         main_layout.addWidget(self._header_widget)
 
-        # ── 问题标题（按内容动态高度，上限自适应） ──
+        # ── 统一滚动区：题干、提示、选项和自定义输入 ──
         self._question_scroll = _AutoHeightScrollArea()
         self._question_scroll.setWidgetResizable(True)
         install_fast_wheel(self._question_scroll)
-        self._question_scroll.setMaximumHeight(280)
+        self._question_scroll.setFocusPolicy(Qt.NoFocus)
+        self._question_scroll.setMaximumHeight(640)
         self._question_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._question_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self._question_scroll.viewport().setAutoFillBackground(False)
@@ -823,36 +827,38 @@ class QuestionFloatingWidget(QWidget):
             }
         """)
 
+        body = QWidget()
+        body.setStyleSheet("background: transparent;")
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(0, 0, 0, 0)
+        body_layout.setSpacing(6)
+
         self._question_label = QLabel("")
         self._question_label.setFont(get_unified_font(12, True))
+        self._question_label.setTextFormat(Qt.PlainText)
         self._question_label.setWordWrap(True)
+        self._question_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._question_label.setMinimumHeight(24)
-        self._question_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        self._question_label.installEventFilter(self)  # 内容/宽度变化 → 重算自适应高度
-        self._question_scroll.setWidget(self._question_label)
-        main_layout.addWidget(self._question_scroll)
+        body_layout.addWidget(self._question_label)
 
-        # ── 提示 ──
         self._hint_label = QLabel("")
         self._hint_label.setFont(get_unified_font(9))
-        self._hint_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        main_layout.addWidget(self._hint_label)
+        body_layout.addWidget(self._hint_label)
 
-        # ── 选项区（直接布局，随内容自然展开） ──
         self._options_container = QWidget()
-        self._options_container.setStyleSheet("background: transparent;")
-        self._options_container.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         self._options_layout = QVBoxLayout(self._options_container)
         self._options_layout.setContentsMargins(0, 0, 0, 0)
         self._options_layout.setSpacing(6)
-        main_layout.addWidget(self._options_container)
+        body_layout.addWidget(self._options_container)
+        self._question_scroll.setWidget(body)
+        main_layout.addWidget(self._question_scroll)
 
         # ── 底栏 ──
         self._footer_widget = QWidget()
         self._footer_widget.setStyleSheet("background: transparent;")
         footer = QHBoxLayout(self._footer_widget)
         footer.setContentsMargins(0, 0, 0, 0)
-        footer.setSpacing(8)
+        footer.setSpacing(5)
 
         self._ignore_btn = QPushButton("忽略")
         self._ignore_btn.setCursor(Qt.PointingHandCursor)
@@ -878,7 +884,11 @@ class QuestionFloatingWidget(QWidget):
         self._next_btn.setFont(get_unified_font(10, True))
         self._next_btn.clicked.connect(self._on_next)
 
+        self._selection_label = QLabel("")
+        self._selection_label.setFont(get_unified_font(9))
+        self._selection_label.hide()
         footer.addWidget(self._ignore_btn)
+        footer.addWidget(self._selection_label)
         footer.addStretch()
         footer.addWidget(self._back_btn)
         footer.addWidget(self._preview_btn)
@@ -903,7 +913,8 @@ class QuestionFloatingWidget(QWidget):
         style_if_changed(self, CardStyles.floating("QuestionFloatingWidget"))
         style_if_changed(self._question_scroll.verticalScrollBar(), get_unified_scrollbar_style(4))
         style_if_changed(self._question_label, f"color:{Colors.REALTIME_TEXT};background:transparent;")
-        style_if_changed(self._hint_label, f"color:{Colors.REALTIME_TEXT_SECONDARY};background:transparent;")
+        for label in (self._hint_label, self._selection_label):
+            style_if_changed(label, f"color:{Colors.REALTIME_TEXT_SECONDARY};background:transparent;")
         style_if_changed(
             self._page_label,
             f"""
@@ -928,7 +939,7 @@ class QuestionFloatingWidget(QWidget):
         )
         secondary = f"""
             QPushButton {{ color: {Colors.REALTIME_TEXT}; background: transparent;
-                          border: 1px solid {Colors.REALTIME_TAG_BORDER}; border-radius: 6px; padding: 0 14px; }}
+                          border: 1px solid {Colors.REALTIME_TAG_BORDER}; border-radius: 6px; padding: 0 6px; }}
             QPushButton:hover, QPushButton:focus {{ border: 1px solid {Colors.REALTIME_ACCENT}; }}
         """
         style_if_changed(self._back_btn, secondary)
@@ -938,7 +949,7 @@ class QuestionFloatingWidget(QWidget):
             self._next_btn,
             f"""
             QPushButton {{ background: {accent}; color: {readable_text_on(accent)};
-                          border: 1px solid transparent; border-radius: 6px; padding: 0 18px; font-weight: bold; }}
+                          border: 1px solid transparent; border-radius: 6px; padding: 0 10px; font-weight: bold; }}
             QPushButton:hover, QPushButton:pressed {{ border-color: {readable_text_on(accent)}; }}
         """,
         )
@@ -959,26 +970,18 @@ class QuestionFloatingWidget(QWidget):
             if self.isVisible():
                 self._track_click_press(obj, event)
         elif etype == QEvent.KeyPress:
-            if self.isVisible() and not self._user_focused and self._is_focus_inside(obj):
+            if self.isVisible() and self._is_focus_inside(obj):
                 self._set_user_focused(True)
+                if self._handle_option_key(obj, event):
+                    return True
         elif etype == QEvent.WindowDeactivate:
             if obj is self.window() and self._user_focused:
                 self._set_user_focused(False)
         elif etype == QEvent.ApplicationDeactivate:
             if self._user_focused:
                 self._set_user_focused(False)
-        # 窗口 resize → 动态更新各区域最大高度
-        if etype == QEvent.Resize and obj is self.window() and obj is not None:
-            self._update_dynamic_heights()
-            return False
-        # 问题文本内容 / 宽度变化 → 重算滚动区自适应高度，通知容器重排
-        # （getattr 防御：eventFilter 安装早于 _question_label 创建）
-        if getattr(self, "_question_label", None) is obj and etype in (
-            QEvent.Resize,
-            QEvent.LayoutRequest,
-        ):
-            self._sync_question_area()
-            return False
+        if etype == QEvent.Resize and obj is self.window() and obj is not self:
+            self._update_dynamic_heights(event.size().height())
         if etype == QEvent.MouseButtonPress and obj is getattr(self, "_header_widget", None):
             self._toggle_collapse()
             return True
@@ -1024,36 +1027,50 @@ class QuestionFloatingWidget(QWidget):
         if not mods and key in (Qt.Key_Return, Qt.Key_Enter):
             self._on_next()
             return
-        # 数字键 1-9 → 选择对应序号选项
-        if not mods and Qt.Key_1 <= key <= Qt.Key_9:
-            self._select_option_by_digit(key - Qt.Key_0)
-            return
         super().keyPressEvent(event)
 
-    def _select_option_by_digit(self, digit: int):
-        """按数字键选择对应序号的可见选项（1 → 第一个选项）"""
-        idx = digit - 1
-        if idx < 0 or idx >= len(self._option_widgets):
-            return
-        w = self._option_widgets[idx]
-        if not w.isVisible():
-            return
-        if isinstance(w, _OptionCheckCard):
-            w.toggle()
+    def _handle_option_key(self, source, event):
+        # 编辑草稿时数字、方向键和空格属于编辑器，不抢键。
+        if self._collapsed or isinstance(source, QTextEdit) or event.modifiers() & ~Qt.KeypadModifier:
+            return False
+        key = event.key()
+        if not (Qt.Key_1 <= key <= Qt.Key_9 or key in (Qt.Key_Up, Qt.Key_Down)):
+            return False
+        if Qt.Key_1 <= key <= Qt.Key_9:
+            return event.isAutoRepeat() or self._select_option_by_digit(key - Qt.Key_0)
+        options = [w for w in self._option_widgets if w.isVisible()]
+        if not options:
+            return False
+        if source in options:
+            step = 1 if key == Qt.Key_Down else -1
+            idx = max(0, min(len(options) - 1, options.index(source) + step))
         else:
-            self._on_radio_selected(w)
+            idx = 0 if key == Qt.Key_Down else len(options) - 1
+        option = options[idx]
+        option.setFocus(Qt.ShortcutFocusReason)
+        self._question_scroll.ensureWidgetVisible(option, 0, 4)
+        return True
 
-    def _update_dynamic_heights(self):
-        """根据窗口高度动态调整问题标题区的最大高度
+    def _select_option_by_digit(self, digit: int):
+        idx = digit - 1
+        if not 0 <= idx < len(self._option_widgets):
+            return False
+        option = self._option_widgets[idx]
+        if not option.isVisible():
+            return False
+        option.setFocus(Qt.ShortcutFocusReason)
+        self._question_scroll.ensureWidgetVisible(option, 0, 4)
+        option.toggle()
+        return True
 
-        短内容自然展开（≤ sizeHint），长内容在窗口比例的合理阈值内滚动，
-        避免硬编码值在小窗口溢出 / 大窗口浪费。
-        """
-        win = self.window()
-        win_h = win.height() if win is not None else 800
-        # 问题标题：窗口 30%，夹紧 [40, 320]
-        q_max = max(40, min(int(win_h * 0.30), 320))
-        self._question_scroll.setMaximumHeight(q_max)
+    def _update_dynamic_heights(self, window_height=None):
+        # 短题用自然高度；长题可用窗口的 62%，留出对话和固定操作栏的空间。
+        if window_height is None:
+            window_height = 800 if self.window() is self else self.window().height()
+        limit = max(1, min(int(window_height * 0.62), 640))
+        if self._question_scroll.maximumHeight() != limit:
+            self._question_scroll.setMaximumHeight(limit)
+            self._emit_height_changed()
 
     def _emit_height_changed(self):
         """合并同一轮事件循环内的多次 heightChanged（防布局自激循环）
@@ -1070,27 +1087,15 @@ class QuestionFloatingWidget(QWidget):
 
     def _flush_height_changed(self):
         self._height_emit_pending = False
+        # QScrollArea 不会把内部布局变动自动传给外层的 height-for-width 缓存。
+        self._question_scroll.updateGeometry()
         self.heightChanged.emit()
-
-    def _sync_question_area(self):
-        """问题区高度跟随内容：短内容收缩、长内容限高滚动
-
-        仅在期望高度（sizeHint）与实际高度不一致时触发重排，
-        避免 QLabel Resize 级联 → 容器 _do_expand → 再 Resize 的无限循环。
-        """
-        sc = self._question_scroll
-        want_h = sc.sizeHint().height()
-        if want_h != sc.height():
-            sc.updateGeometry()
-            self._emit_height_changed()
 
     def _toggle_collapse(self):
         """折叠/展开提问卡片，仅保留顶栏"""
         self._collapsed = not self._collapsed
         visible = not self._collapsed
         self._question_scroll.setVisible(visible)
-        self._hint_label.setVisible(visible)
-        self._options_container.setVisible(visible)
         self._footer_widget.setVisible(visible)
         self._collapse_btn.setIcon(get_icon("展开" if self._collapsed else "折叠"))
         self._collapse_btn.setToolTip("展开问题" if self._collapsed else "折叠问题")
@@ -1125,11 +1130,6 @@ class QuestionFloatingWidget(QWidget):
         # 新问题进来时自动展开
         if self._collapsed:
             self._toggle_collapse()
-        # 安装窗口 resize 监听（只一次）
-        win = self.window()
-        if win is not None and win is not self and not getattr(self, "_win_filtered", False):
-            win.installEventFilter(self)
-            self._win_filtered = True
         self._update_dynamic_heights()
         self._render_current()
         # 强制几何重新计算，确保 _options_container 的 sizeHint 反映最新内容
@@ -1204,12 +1204,14 @@ class QuestionFloatingWidget(QWidget):
             options = []
 
         self._page_label.setText(f" {self._current_index + 1} / {total} ")
-        self._question_label.setText(question_text)
+        self._question_label.setAccessibleName(question_text)
+        self._question_label.setText(_wrap_long_tokens(question_text))
 
         hint = "可多选" if multiple else "单选"
         if len(options) >= 2:
             hint += f"  ·  按 1–{min(len(options), 9)} 选择"
-        self._hint_label.setText(hint if options else "")
+        self._hint_label.setText(hint)
+        self._hint_label.setVisible(bool(options))
 
         # ── 复用 option widgets（不销毁重建） ──
         count = len(options)
@@ -1223,6 +1225,7 @@ class QuestionFloatingWidget(QWidget):
         while len(self._option_widgets) < count:
             if multiple:
                 card = _OptionCheckCard("", "", self._options_container)
+                card.toggled.connect(self._update_selection_count)
             else:
                 card = _OptionRadioCard("", "", self._options_container)
                 card.clicked.connect(partial(self._on_radio_selected, card))
@@ -1258,6 +1261,8 @@ class QuestionFloatingWidget(QWidget):
             custom.set_active(False)
             custom.set_content("")
 
+        self._update_selection_count()
+        self._question_scroll.verticalScrollBar().setValue(0)
         self._update_footer(total)
         # 新一页重新起算：清掉上一页遗留的「用户焦点暂停」（翻页即重新计时）
         self._set_user_focused(False)
@@ -1275,6 +1280,12 @@ class QuestionFloatingWidget(QWidget):
         self._back_btn.setVisible(not is_first)
         self._preview_btn.setVisible(self._preview_payload is not None)
         self._next_btn.setText("提交" if is_last else "下一步")
+
+    def _update_selection_count(self):
+        multiple = any(isinstance(w, _OptionCheckCard) and not w.isHidden() for w in self._option_widgets)
+        self._selection_label.setVisible(multiple)
+        if multiple:
+            self._selection_label.setText(f"已选 {len(self._selected_indices())} 项")
 
     def _on_radio_selected(self, card):
         for w in self._option_widgets:

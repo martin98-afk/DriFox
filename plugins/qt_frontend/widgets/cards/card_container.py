@@ -69,6 +69,8 @@ class CardContainer(QWidget):
     # 容器动画会与这些交互产生约一个动画时长的高度延迟 / 抖动。
     # 声明后，容器高度会直接 snap 到目标值，不再走 QPropertyAnimation。
     NO_ANIMATION_PROP = "noContainerAnimation"
+    # 可滚动内容仍按自然高度展开，但允许窗口先缩小。
+    FOLLOW_CONTENT_SHRINK_PROP = "followContentCanShrink"
 
     # 隐藏期主题刷新补刷协议标记（见 refresh_style / showEvent）。
     # 类级默认值必需：门控读写此属性，实例首次赋值前 getattr 默认 False
@@ -978,6 +980,18 @@ class CardContainer(QWidget):
                     return
 
             self._expand_retry_count = 0
+            # 可内部滚动的内容仍按自然高度展开，但不能拿旧自然高度锁死窗口缩放。
+            visible_cards = [w for w in self._cards.values() if not w.isHidden()]
+            min_content_h = natural_h
+            if follow_content and not self._horizontal and all(
+                w.property(self.FOLLOW_CONTENT_SHRINK_PROP) for w in visible_cards
+            ):
+                margins = self._layout.contentsMargins()
+                minimum = margins.top() + margins.bottom()
+                minimum += sum(max(w.minimumHeight(), w.minimumSizeHint().height()) for w in visible_cards)
+                minimum += max(0, len(visible_cards) - 1) * max(0, self._layout.spacing())
+                min_content_h = min(natural_h, minimum)
+
             # ⚡ 读 current_h 前不激活父级布局 — 父级此刻仍用过期尺寸（如 0），
             # current_h ≈ 0 而 natural_h ≈ 200，差值巨大 → 触发平滑展开动画。
             # 父级布局在动画中通过轴向 max 属性的 updateGeometry 级联刷新。
@@ -1058,14 +1072,11 @@ class CardContainer(QWidget):
                 #    addStretch 吞掉空白的 bug。三者缺一不可，仅锁 max/min 但
                 #    不重分配 splitter 仍会留下槽位外空白。
                 self._last_expand_target = natural_h
-                # min 严格 = natural_h，不套 _dock_min 下限：follow_content
-                # 语义是"容器高度 = 卡片内容"，内容小（如命令卡片过滤剩 1 项）
-                # 时容器就该小；_dock_min 兜底会把容器撑高 → 卡片下方留白。
-                min_floor = natural_h
+                # 不套 _dock_min：短卡须自然收高；可内部滚动的卡用较小下限。
 
                 def _lock_to_content():
                     self._set_axis_max(natural_h)  # 显式锁 max，覆盖小差异路径
-                    self._set_axis_min(min_floor)  # splitter 给不到时强制撑开
+                    self._set_axis_min(min_content_h)
                     self._restore_dock_size(natural_h)  # splitter 实际分配同步
                     # 注意：max 留给 splitter 看（这是 natural_h），释放给 splitter
                     # 会导致内容再次被撑高。配合"卡片预期高度"语义使用。
@@ -1073,10 +1084,8 @@ class CardContainer(QWidget):
                 on_expand_done = _lock_to_content
             else:
                 self._last_expand_target = natural_h
-                # 非停靠（普通布局）展开：完成后锁 min=自然高度，窗口缩小时
-                # 卡片内容不被压缩；下次 _do_expand 开头 _set_axis_min(0) 解锁，
-                # 动态高度变化（heightChanged → _schedule_expand）不会被卡死。
-                on_expand_done = lambda: self._set_axis_min(natural_h)
+                # 普通卡锁自然高度，可滚动卡仅锁最低可用高度。
+                on_expand_done = lambda: self._set_axis_min(min_content_h)
 
             # 尺寸差异 < 2px 跳过动画，避免列表过滤/模式切换时无谓抖动
             if abs(natural_h - current_h) < 2:
