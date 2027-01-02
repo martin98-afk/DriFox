@@ -76,7 +76,11 @@ def _make_card():
 def _patch_storage(monkeypatch, engine):
     from plugins.qt_frontend import dependencies as frontend
 
-    monkeypatch.setattr(frontend, "session_queries", lambda: engine)
+    from types import SimpleNamespace
+    from plugins.storage_backend.utils.history_manager import frontend_reference_rows
+
+    monkeypatch.setattr(frontend, "shared_history", lambda: SimpleNamespace(
+        frontend_session_references=lambda limit: frontend_reference_rows(engine, limit)))
 
 
 def test_light_hit_does_not_call_get_all(monkeypatch):
@@ -109,7 +113,6 @@ def test_fallback_capped_at_200_not_full_limit(monkeypatch):
 def test_fallback_cap_expression_in_source():
     """③ 源码守卫：钳幅表达式存在（min(...,200)），防回归删除。"""
     src = _APP.read_text(encoding="utf-8")
-    assert "min(self._SESSION_SEARCH_LIMIT, 200)" in src, (
-        "回落路径必须保留钳幅（get_all 全量 2000 条 = 大库 GB 级解压敞口）"
-    )
-    assert "storage.get_all(limit=_fallback_limit)" in src
+    assert "frontend_session_references(self._SESSION_SEARCH_LIMIT)" in src
+    storage = _APP.parents[4] / "storage_backend" / "utils" / "history_manager.py"
+    assert "fallback_limit = min(limit, 200)" in storage.read_text(encoding="utf-8")

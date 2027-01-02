@@ -474,6 +474,37 @@ class _TurnVersion:
         self.value = value
 
 
+def frontend_reference_rows(storage, limit):
+    """Bounded public session reference items (never expose full message rows)."""
+    limit = min(2000, max(1, int(limit)))
+    sessions = None
+    light = getattr(storage, "get_sessions_lightweight", None)
+    if callable(light):
+        try:
+            sessions = light(limit=limit, project=None)
+        except Exception as exc:
+            logger.debug(f"[HistoryManager] lightweight reference query failed: {exc}")
+    if sessions is None:
+        fallback_limit = min(limit, 200)
+        sessions = storage.get_all(limit=fallback_limit) or []
+    items = []
+    for row in sessions:
+        if not isinstance(row, dict):
+            continue
+        sid = str(row.get("session_id") or "")
+        if not sid:
+            continue
+        title = str(row.get("title") or "").strip() or "未命名会话"
+        updated = str(row.get("updated_at") or row.get("timestamp") or "").strip()
+        project = str(row.get("project") or "").strip()
+        description = f"{project} · {updated}" if project and updated else (project or updated)
+        items.append({
+            "type": "session", "session_id": sid, "name": title, "description": description,
+            "path": f"session://{sid}", "relative_path": title,
+        })
+    return items
+
+
 class HistoryManager:
     """
     会话历史管理器（全局单例，跨窗口共享）
@@ -1440,6 +1471,11 @@ class HistoryManager:
         except Exception as e:
             logger.warning(f"[HistoryManager] 快速取最近会话失败: {e}")
             return []
+
+    def frontend_session_references(self, limit=2000):
+        from ..dependencies import active
+
+        return frontend_reference_rows(active(), limit)
 
     def frontend_history_page(self, project="", search="", offset=0, limit=30):
         """Bounded public history projection, executed only by storage authority."""

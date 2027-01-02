@@ -1692,65 +1692,14 @@ class FileMentionCard(CompletionPanel):
         return items
 
     def _fetch_session_items(self, project: str) -> List[Dict[str, str]]:
-        """同步拉取会话轻量列表并映射为 @ 卡条目（同步路径与后台预取共用）
-
-        通过会话查询服务获取投影；服务不可用或加载失败
-        返回空列表，不影响文件区展示。
-        """
-        items: List[Dict[str, str]] = []
+        """Only consume the authoritative reference projection."""
         try:
-            from ....dependencies import session_queries
+            from ....dependencies import shared_history
 
-            storage = session_queries()
-            sessions = None
-            # [PERF] 优先走轻量列表（不含 messages 大 JSON 反序列化，
-            # 引擎能力用 isinstance 探测对齐仓库约定）；
-            # 失败返回 None（≠ 空库），此时回落全量 get_all。
-            light = getattr(storage, "get_sessions_lightweight", None)
-            if callable(light):
-                try:
-                    # 全局搜索：忽略当前项目，拉取全部项目的会话
-                    sessions = light(limit=self._SESSION_SEARCH_LIMIT, project=None)
-                except Exception as e:  # noqa: BLE001
-                    logger.debug(f"[FileMentionCard] 轻量会话列表失败，回落全量: {e}")
-                    sessions = None
-            if sessions is None:
-                # [R1] 回落钳幅：light 失败（repo 未初始化 / 瞬时 SQL 错）时同因
-                # 下 get_all 也多半失败；此处防的是「实现了 get_all 却无 light
-                # 委托」的引擎形态——2000 会话库上全量 SELECT * 逐条 zstd 解压
-                # = GB 级瞬时峰值（单会话解压峰值实测 26.9MB）。钳到 200 条：
-                # 覆盖「最近会话参与搜索」核心体验，最坏降为百条元数据级解压。
-                _fallback_limit = min(self._SESSION_SEARCH_LIMIT, 200)
-                logger.warning(f"[FileMentionCard] 轻量会话列表不可用，回落全量接口（钳幅 {_fallback_limit} 条）")
-                sessions = storage.get_all(limit=_fallback_limit) or []
-            # 全局搜索：不再按项目过滤（跨项目会话都可 @ 引用）
-            if len(sessions) >= self._SESSION_SEARCH_LIMIT:
-                logger.warning(f"[FileMentionCard] 会话拉取达到上限 {self._SESSION_SEARCH_LIMIT}，更早的会话不参与搜索")
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"[FileMentionCard] 历史会话拉取失败: {e}")
-            sessions = []
-        for s in sessions:
-            if not isinstance(s, dict):
-                continue
-            sid = str(s.get("session_id", ""))
-            if not sid:
-                continue
-            title = str(s.get("title", "") or "").strip() or "未命名会话"
-            updated = str(s.get("updated_at", "") or s.get("timestamp", "") or "").strip()
-            project_name = str(s.get("project", "") or "").strip()
-            desc = f"{project_name} · {updated}" if project_name and updated else (project_name or updated)
-            items.append(
-                {
-                    "type": "session",
-                    "session_id": sid,
-                    "name": title,
-                    "description": desc,
-                    # 兼容字段：widget 复用映射与过滤评分都吃这两个键
-                    "path": f"session://{sid}",
-                    "relative_path": title,
-                }
-            )
-        return items
+            return list(shared_history().frontend_session_references(self._SESSION_SEARCH_LIMIT) or [])
+        except Exception as exc:
+            logger.debug(f"[FileMentionCard] 历史会话拉取失败: {exc}")
+            return []
 
     def _load_initial_sessions(self, project: str):
         key = self._scan_generation, project

@@ -519,7 +519,11 @@ class TestScrollAndFlashRegression:
 
         from plugins.qt_frontend import dependencies as frontend
 
-        monkeypatch.setattr(frontend, "session_queries", lambda: FakeStorage())
+        from types import SimpleNamespace
+        from plugins.storage_backend.utils.history_manager import frontend_reference_rows
+
+        monkeypatch.setattr(frontend, "shared_history", lambda: SimpleNamespace(
+            frontend_session_references=lambda limit: frontend_reference_rows(FakeStorage(), limit)))
 
         card = self._make_card(10)
         del card._collect_session_items  # 摘除 _make_card 的 mock，走真实方法验证存储层调用
@@ -595,7 +599,11 @@ class TestSessionCacheAsyncRefresh:
 
         from plugins.qt_frontend import dependencies as frontend
 
-        monkeypatch.setattr(frontend, "session_queries", lambda: FakeStorage())
+        from types import SimpleNamespace
+        from plugins.storage_backend.utils.history_manager import frontend_reference_rows
+
+        monkeypatch.setattr(frontend, "shared_history", lambda: SimpleNamespace(
+            frontend_session_references=lambda limit: frontend_reference_rows(FakeStorage(), limit)))
 
         card = self._make_card()
         self._stale_cache(card)
@@ -632,7 +640,11 @@ class TestSessionCacheAsyncRefresh:
 
         from plugins.qt_frontend import dependencies as frontend
 
-        monkeypatch.setattr(frontend, "session_queries", lambda: FakeStorage())
+        from types import SimpleNamespace
+        from plugins.storage_backend.utils.history_manager import frontend_reference_rows
+
+        monkeypatch.setattr(frontend, "shared_history", lambda: SimpleNamespace(
+            frontend_session_references=lambda limit: frontend_reference_rows(FakeStorage(), limit)))
 
         card = self._make_card()
         self._stale_cache(card)
