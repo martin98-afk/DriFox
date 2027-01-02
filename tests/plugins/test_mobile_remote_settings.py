@@ -155,10 +155,11 @@ def test_mobile_settings_tab_one_click_and_pairing(ui, monkeypatch):
     QTest.mouseClick(page._tunnel_btn, Qt.LeftButton)
     wait_until(lambda: not page._applying)
     service.write_fields.assert_called_once_with({"enabled": True, "lan_access": False, "connection_mode": "auto"})
-    assert not page._auto_start.isChecked()
+    assert not page._auto_start.isChecked() and page._auto_start.text() == "已关闭"
+    assert page._auto_start.parentWidget().parentWidget().objectName() == "remotePanel"
     page._auto_start.click()
     service.write_fields.assert_called_with({"auto_start": True})
-    assert page._auto_start.isChecked()
+    assert page._auto_start.isChecked() and page._auto_start.text() == "已开启"
     service.open_tunnel.assert_called_once_with("auto")
     service.open_tunnel.assert_called_once_with("auto")
     service.tunnel.snapshot.return_value = (True, "", "正在验证公网地址")

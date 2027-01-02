@@ -3,7 +3,6 @@
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
     QBoxLayout,
-    QCheckBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -106,10 +105,6 @@ def build_page(page):
     header.addWidget(page._switch)
     main.addLayout(header)
     _build_hero(page, main)
-    page._auto_start = QCheckBox("随 DriFox 启动，恢复上次连接方式")
-    page._auto_start.setToolTip("连接一次后，重启 DriFox 会恢复你选过的线路。自动选择可能开启公网；停止服务会关闭自动开启。")
-    page._auto_start.toggled.connect(page._toggle_auto_start)
-    main.addWidget(page._auto_start)
     page._status = label(kind="error")
     main.addWidget(page._status)
     page._stop_box, stop = box(QHBoxLayout)
@@ -123,6 +118,15 @@ def build_page(page):
     panel, rows = box(name="remotePanel", spacing=0)
     rows.setContentsMargins(18, 0, 18, 0)
     main.addWidget(panel)
+    page._auto_start = QPushButton()
+    page._auto_start.setCheckable(True)
+    page._auto_start.setAutoDefault(False)
+    page._auto_start.setCursor(Qt.PointingHandCursor)
+    page._auto_start.setAccessibleName("启动时自动连接")
+    page._auto_start.setToolTip("自动选择可能开启公网；停止服务会关闭自动连接。")
+    page._auto_start.toggled.connect(page._toggle_auto_start)
+    section(page, rows, "power", "启动时自动连接", label("随 DriFox 启动，恢复上次使用的线路"), page._auto_start)
+    rule(rows)
     page._mode_label = label()
     page._security_btn = button("设置固定安全码", lambda: page._security())
     page._reset_btn = button("改用一次性码", lambda: page._security(reset=True))

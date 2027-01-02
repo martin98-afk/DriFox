@@ -105,6 +105,7 @@ class MobileRemoteSettingsPage(QScrollArea, DeviceActions, ShareActions):
         if self._dark != isDarkTheme():
             self._dark = isDarkTheme()
             apply_theme(self, self._dark)
+        self._auto_start.setText("已开启" if self._auto_start.isChecked() else "已关闭")
         svc = self._service
         running = svc.running()
         opened, url, progress = svc.tunnel.snapshot()
