@@ -2831,7 +2831,7 @@ class ToolSectionWidget(QWidget):
         # ── 卡片内滚容器：坞态限高的载体 ──
         self._cards_scroll = _ToolActivityScroll(self)
         self._cards_scroll.setWidgetResizable(True)
-        install_fast_wheel(self._cards_scroll)
+        install_fast_wheel(self._cards_scroll, smooth_ms=0)
         self._cards_scroll.setFocusPolicy(Qt.NoFocus)
         self._cards_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self._cards_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
@@ -2995,7 +2995,7 @@ class CompactActivityGroup(QWidget):
         self.panel.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.panel.setFrameShape(QFrame.NoFrame)
         self.panel.setStyleSheet("QScrollArea { background:transparent; border:none; }" + get_unified_scrollbar_style(6))
-        install_fast_wheel(self.panel)
+        install_fast_wheel(self.panel, smooth_ms=0)
         host = QWidget()
         self._cards = QVBoxLayout(host)
         self._cards.setContentsMargins(0, 0, 0, 0)

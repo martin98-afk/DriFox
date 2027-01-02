@@ -38,6 +38,9 @@ class _ScrollMotion(QObject):
             self._frame.start()
 
     def _step(self):
+        if not Animations.motion_enabled():
+            self.cancel()
+            return
         elapsed = (perf_counter() - self._start) * 1000
         if self._goal:
             remaining = max(0, 1 - elapsed / Animations.PRESS_MS) ** 3
@@ -54,10 +57,10 @@ class _ScrollMotion(QObject):
 
     def cancel(self):
         self._momentum = False
-        if not self._goal and not self._offset:
-            return
         self._idle.stop()
         self._frame.stop()
+        if not self._goal and not self._offset:
+            return
         self._goal = 0.0
         self._move(0.0)
 
@@ -68,6 +71,9 @@ class _ScrollMotion(QObject):
 
     def unwind(self, delta, precise):
         """反向时先收回拉伸，只把剩余位移交还原滚动器。"""
+        if not self._offset and self._goal * delta < 0:
+            # 反向输入可能早于第一次拉伸绘制，不能留下反方向的定时器。
+            self.cancel()
         if self._offset * delta >= 0:
             return delta
         distance = abs(round(self._offset))

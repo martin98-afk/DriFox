@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import time
 from collections import deque
+from math import ceil, sqrt
 
 from PyQt5.QtCore import QElapsedTimer, QEvent, QObject, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QMoveEvent
@@ -33,16 +34,18 @@ from PyQt5.QtWidgets import (
     QAbstractScrollArea,
     QApplication,
     QHeaderView,
+    QListView,
     QPlainTextEdit,
     QScrollArea,
     QTextEdit,
+    QTreeView,
 )
 
 _DEFAULT_STEP_RATIO = 1.5
 _DEFAULT_ACCEL_WINDOW_MS = 500
 _DEFAULT_ACCEL_STAMP_CAP = 15
-# 只为显式启用的滚动区分帧，其他控件保持即时滚动。
-_DEFAULT_SMOOTH_MS = 0
+# 普通像素滚动区每格独立叠加，在约 9 格/秒时仍有相邻曲线衔接。
+_DEFAULT_SMOOTH_MS = 160
 _MIN_FRAME_MS = 8
 _WHEEL_NOTCH = 120
 _INSTALLED_ATTR = "_drifox_fast_wheel_filter"
@@ -230,11 +233,10 @@ class _FastWheelFilter(QObject):
         # 默认关：连续滚轮时步长会在 96→180px 间递增，一次到位下这种
         # 「每格不一样远」直接可见，观感就是颜。固定步长反而稳。
         self._accel = False
-        self._smooth_ms = _DEFAULT_SMOOTH_MS
+        self._smooth_ms = 0
         self._immediate_frame = False
         # 短过渡状态：计时器只在动画期间创建并运行，空闲时不占 CPU。
-        # 懒创建（而非构造即建）：默认 smooth_ms=0 的调用点永远用不到它，
-        # 每个滚动区少一个常驻 QTimer。
+        self._handed_off = False
         self._timer: QTimer | None = None
         self._elapsed = QElapsedTimer()
         self._anim_bar = None
@@ -262,7 +264,8 @@ class _FastWheelFilter(QObject):
                 elif kind == QEvent.Type.Move and isinstance(a1, QMoveEvent):
                     self._elastic.viewport_moved(a1.pos().y())
             if kind == QEvent.Type.Hide:
-                self._frac = 0.0
+                self._frac = self._line_remainder = 0
+                self._handed_off = False
                 if self._anim_bar is not None:
                     self._stop_animation()
         return False
@@ -279,20 +282,24 @@ class _FastWheelFilter(QObject):
             return self._area.horizontalScrollBar(), dx, False
         return vertical, dy, True
 
+    def _scroll_parents(self):
+        parent = self._area
+        while not parent.isWindow():
+            parent = parent.parentWidget()
+            if parent is None:
+                break
+            if isinstance(parent, QAbstractScrollArea):
+                yield parent
+
     def _edge_wheel(self, event, bar, delta, precise):
         area = self._area
         if not isinstance(area, QAbstractScrollArea) or not area.isVisible() or bar.isSliderDown():
             return False
         # 嵌套编辑器和长提问到头时先找外层，弹窗不可穿透到背后的主窗口。
-        parent = area
-        while not parent.isWindow():
-            parent = parent.parentWidget()
-            if parent is None:
-                break
-            if isinstance(parent, QAbstractScrollArea) and (
-                parent.verticalScrollBar().maximum() > 0 or parent.__dict__.get("_stretch_short_chat")
-            ):
-                return scroll_wheel_to(parent, event)
+        for parent in self._scroll_parents():
+            if parent.verticalScrollBar().maximum() > 0 or parent.__dict__.get("_stretch_short_chat"):
+                self._handed_off = scroll_wheel_to(parent, event)
+                return self._handed_off
 
         if not delta:
             # ScrollEnd 常是零位移。若气泡已转交外层，松手也要传给同一层。
@@ -329,6 +336,10 @@ class _FastWheelFilter(QObject):
                 hook(event)
             except Exception:  # noqa: BLE001 - 通知失败不得影响滚动本身
                 pass
+        if event.phase() == Qt.ScrollPhase.ScrollBegin:
+            # 新手势的首包可以没有位移。立即交还控制权，不让旧滚轮抢跑一帧。
+            self._stop_animation()
+            self._frac = self._line_remainder = 0
         pixel = event.pixelDelta()
         precise = not pixel.isNull()
         try:
@@ -336,7 +347,20 @@ class _FastWheelFilter(QObject):
         except RuntimeError:
             return False  # area 已销毁
 
+        if bar is not None and bar.isSliderDown():
+            self._stop_animation()
+            return False
+
         if vertical and bar is not None:
+            if self._handed_off and delta and _can_step(bar, -delta):
+                # 内层反向接回输入，停止上次转交的外层余程，不能同时滚两层。
+                self._handed_off = False
+                for parent in self._scroll_parents():
+                    owner = getattr(parent, _INSTALLED_ATTR, None)
+                    if isinstance(owner, _FastWheelFilter):
+                        cancel_wheel_animation(parent)
+                        if not owner._handed_off:
+                            break
             if self._elastic is not None and delta:
                 delta = self._elastic.unwind(delta, precise)
                 if not delta:
@@ -377,12 +401,12 @@ class _FastWheelFilter(QObject):
             return False
         self._line_remainder = 0
 
-        fine = abs(delta) % _WHEEL_NOTCH != 0
+        fine = abs(delta) % _WHEEL_NOTCH != 0 or event.phase() == Qt.ScrollPhase.ScrollMomentum
         if fine != self._frac_fine or self._frac_vertical != vertical:
             self._frac = 0.0
             self._frac_fine = fine
             self._frac_vertical = vertical
-        if fine and self._anim_bar is not None:
+        if (fine or not vertical) and self._anim_bar is not None:
             self._stop_animation()
         if bar is None or not _can_step(bar, -delta):
             self._frac = 0.0
@@ -408,7 +432,7 @@ class _FastWheelFilter(QObject):
         scale = 1.0 if fine else self._step_ratio * (1.0 + accel_ratio)
         move = -self._accumulate_angle(delta, step * scale)
         if move:
-            if fine or self._smooth_ms <= 0:
+            if fine or not vertical or self._smooth_ms <= 0:
                 mark_scroll_activity()
                 bar.setValue(bar.value() + move)
             else:
@@ -451,7 +475,8 @@ class _FastWheelFilter(QObject):
             return
         mark_scroll_activity(self._smooth_ms)
         target = self._anim_target
-        if bar is not self._anim_bar or cur != self._last_set or target is None or (target - cur) * move <= 0:
+        restart = bar is not self._anim_bar or cur != self._last_set or target is None or (target - cur) * move <= 0
+        if restart:
             self._steps.clear()
             self._elapsed.start()
             target = cur
@@ -465,16 +490,23 @@ class _FastWheelFilter(QObject):
             screen = self._area.screen()
             hz = screen.refreshRate() if screen is not None else 60
             timer.start(max(_MIN_FRAME_MS, min(16, round(1000 / max(60, hz)))))
-        if distance:
-            if self._immediate_frame:
-                # 聊天卡转发时立即显示首帧。只将余量放进动画，连续输入仍按整格精确落点。
-                t = min(1.0, timer.interval() / self._smooth_ms)
-                first = max(1, round(abs(distance) * t * t * (3 - 2 * t)))
-                distance -= first if distance > 0 else -first
-            if distance:
-                self._steps.append((self._elapsed.elapsed(), distance))
-            if self._immediate_frame:
-                self._tick()
+        if not distance:
+            return
+        now = self._elapsed.elapsed()
+        start = now
+        if self._immediate_frame and restart:
+            # 在同一条曲线上预采样一帧，小步长也至少显示 1px。下一帧沿原速度
+            # 前进；后续同向输入从零速度叠加，既不重置计时，也不再扣掉首帧。
+            lead = max(timer.interval(), ceil(0.52 * self._smooth_ms / sqrt(abs(distance))))
+            start -= min(lead, self._smooth_ms)
+        elif self._immediate_frame and now == 0 and self._steps:
+            # 同一时刻的多个整格等价于合并后的一个大步。
+            start = self._steps[-1][0]
+        if self._steps and self._steps[-1][0] == start:
+            distance += self._steps.pop()[1]
+        self._steps.append((start, distance))
+        if self._immediate_frame and (restart or now == 0):
+            self._tick()
 
     def _shift_anchor(self, bar, value: int) -> None:
         target = self._anim_target
@@ -495,6 +527,8 @@ class _FastWheelFilter(QObject):
         self._anim_target = adjusted
 
     def _tick(self) -> None:
+        from .motion import Animations
+
         bar = self._anim_bar
         target = self._anim_target
         if bar is None or target is None:
@@ -514,7 +548,7 @@ class _FastWheelFilter(QObject):
         duration = self._smooth_ms
         while self._steps and now - self._steps[0][0] >= duration:
             self._steps.popleft()
-        if not self._steps:
+        if not self._steps or not Animations.motion_enabled():
             self._stop_animation()
             if cur != target:
                 bar.setValue(target)
@@ -544,8 +578,8 @@ def install_fast_wheel(
     accel_window_ms: int = _DEFAULT_ACCEL_WINDOW_MS,
     accel_stamp_cap: int = _DEFAULT_ACCEL_STAMP_CAP,
     native_scrollbar: bool = True,
-    smooth_ms: int = _DEFAULT_SMOOTH_MS,
-    immediate_frame: bool = False,
+    smooth_ms: int | None = None,
+    immediate_frame: bool | None = None,
     accel: bool = False,
 ) -> bool:
     """为原生滚动区安装滚轮处理器（幂等）。
@@ -556,8 +590,8 @@ def install_fast_wheel(
         accel_window_ms: 连续滚轮统计窗口。
         accel_stamp_cap: 达到加速上限的滚轮事件数。
         native_scrollbar: 为原生滚动条绑定主题样式。
-        smooth_ms: 每格滚动的过渡时长（0 = 一次到位）。
-        immediate_frame: 收到整格滚轮时立即推进首帧，余量交给计时器。
+        smooth_ms: 纵向整格过渡时长。默认只为普通滚动区、列表和树启用，0 表示立即定位。
+        immediate_frame: 同步推进首帧，自动模式默认启用。显式指定时长时沿用原默认值 False。
         accel: 连续滚轮加速（窗口内越密越远）。一次到位下会造成每格
             距离不一致，默认关。
 
@@ -584,8 +618,17 @@ def install_fast_wheel(
     flt._step_ratio = step_ratio
     flt._window_ms = accel_window_ms
     flt._stamp_cap = accel_stamp_cap
-    flt._smooth_ms = smooth_ms
-    flt._immediate_frame = immediate_frame
+    automatic = smooth_ms is None
+    if smooth_ms is None:
+        # 表格、编辑器、画布、自定义滚轮组件保留即时处理。QPlainTextEdit 按行计数。
+        ordinary = isinstance(area, (QScrollArea, QListView, QTreeView)) and not hasattr(
+            type(area).wheelEvent, "__code__"
+        )
+        smooth_ms = _DEFAULT_SMOOTH_MS if ordinary else 0
+    flt._smooth_ms = 0 if isinstance(area, QPlainTextEdit) else smooth_ms
+    flt._immediate_frame = automatic if immediate_frame is None else immediate_frame
+    if flt._smooth_ms > 0:
+        area.verticalScrollBar().sliderPressed.connect(flt._stop_animation)
     flt._accel = accel
     target.installEventFilter(flt)
     setattr(area, _INSTALLED_ATTR, flt)  # 挂住引用，防 GC 后过滤器失效
