@@ -11,9 +11,14 @@ from typing import Any, Dict, List, Optional, Tuple
 from loguru import logger
 
 
+_TEAM_SCOPE_UNKNOWN = object()
+
+
 class WorkspacePageHost:
     def __init__(self):
         self._tab_window: Optional[Any] = None
+        self._team_scope_key = None
+        self._reset_team_scope()
         self._team_views: dict[str, tuple[str, str, dict]] = {}
         self._parked: dict[tuple[str, str, str], tuple] = {}
         self._loaded: Dict[str, Tuple[Any, Any, dict]] = {}  # page_id -> (info, widget, context)
@@ -118,20 +123,54 @@ class WorkspacePageHost:
         win = window if window is not None else (self._tab_window.get_current_window() if self._tab_window else None)
         return str(getattr(win, "_current_session_id", "") or getattr(win, "_window_id", "") or "")
 
-    def team_scope(self) -> Optional[str]:
-        """None 表示普通会话，空串是仍可使用任务板的旧版无 run 团队。"""
-        from ..dependencies import teams
+    def _reset_team_scope(self):
+        self._team_scope_value = _TEAM_SCOPE_UNKNOWN
+        self._team_scope_request = None
+        self._restore_team_when_ready = False
 
-        sid = self._scope_id()
-        win = self._tab_window.get_current_window() if self._tab_window else None
-        projected = win.__dict__.get("_activation_team_scope") if win is not None else None
+    def invalidate_team_scope(self, sid):
+        if self._team_scope_key is not None and self._team_scope_key[1] == sid:
+            self._reset_team_scope()
+
+    def _read_team_scope(self):
+        tab = self._tab_window
+        win = tab.get_current_window() if tab else None
+        sid = self._scope_id(win)
+        key = (win, sid)
+        if self._team_scope_key != key:
+            self._team_scope_key = key
+            self._reset_team_scope()
+        if win is None or not sid:
+            return None
+        projected = win.__dict__.get("_activation_team_scope")
         if projected is not None and projected[0] == sid:
-            return projected[1]
-        if sid:
-            tm = teams()
-            if tm.is_team_member(sid):
-                return tm.get_member_run_id(sid)
-        return None
+            self._team_scope_value = projected[1]
+            self._team_scope_request = None
+        elif self._team_scope_value is _TEAM_SCOPE_UNKNOWN and self._team_scope_request is None:
+            query = getattr(getattr(win, "backend", None), "query_workspace_team_scope", None)
+            if callable(query):
+                request = self._team_scope_request = object()
+
+                def settled(scope, error):
+                    if self._team_scope_request is not request:
+                        return
+                    self._team_scope_request = None
+                    if (error is not None or self._tab_window is not tab or win.__dict__.get("_is_destroyed")
+                            or tab.get_current_window() is not win or self._scope_id(win) != sid):
+                        return
+                    self._team_scope_value = scope
+                    restore, self._restore_team_when_ready = self._restore_team_when_ready, False
+                    tab._sync_plugin_titlebar_tabs()
+                    if restore:
+                        self.restore_team_view(sid)
+
+                query(sid, settled)
+        return self._team_scope_value
+
+    def team_scope(self) -> Optional[str]:
+        """未知先不显示入口；None 是普通会话，空串是旧版无 run 团队。"""
+        scope = self._read_team_scope()
+        return None if scope is _TEAM_SCOPE_UNKNOWN else scope
 
     def remember_team_view(self):
         """切换会话前保存可见页面的轻量状态，控件与邮箱数据不进入记忆。"""
@@ -170,10 +209,15 @@ class WorkspacePageHost:
 
     def restore_team_view(self, window_id):
         saved = self._team_views.get(window_id)
-        if saved is None:
+        if saved is None or window_id != self._scope_id():
             return
         pid, run_id, _ = saved
-        if run_id != self.team_scope():
+        scope = self._read_team_scope()
+        if scope is _TEAM_SCOPE_UNKNOWN:
+            self._restore_team_when_ready = True
+            return
+        self._restore_team_when_ready = False
+        if run_id != scope:
             self.forget_team_view(window_id)
             return
         self.show_page(pid)
@@ -199,6 +243,9 @@ class WorkspacePageHost:
                     self._parked[key] = self._loaded.pop(pid)
                     if len(self._parked) > 2:
                         self._discard_widget(self._parked.pop(next(iter(self._parked)))[1])
+        # 未知不是离队；异步回执到达前保留当前会话此前停放的页面。
+        if run_id is None and self._team_scope_key and self._team_scope_key[1] == wid and self._team_scope_value is _TEAM_SCOPE_UNKNOWN:
+            return
         for key in list(self._parked):
             if key[1] == wid and key[2] != run_id:
                 self._discard_widget(self._parked.pop(key)[1])

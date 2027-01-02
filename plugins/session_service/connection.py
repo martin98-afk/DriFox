@@ -434,7 +434,7 @@ class SessionViews:
                         sent, queued = result, None
                     elif name == "is_session_pinned":
                         sent, queued = bool(result), None
-                    elif name in ("team_view_snapshot", "team_management_snapshot"):
+                    elif name in ("team_view_snapshot", "team_management_snapshot", "workspace_team_scope"):
                         sent, queued = result, None
                     elif name == "commit_generated_title":
                         sent, queued = bool(result), False
@@ -443,9 +443,9 @@ class SessionViews:
                             raise ValueError("无效的会话提交回执")
                         sent, queued = result
                 except Exception as error:
-                    settled(None if name in ("activate_history", "is_session_pinned", "team_view_snapshot", "team_management_snapshot") else False, error)
+                    settled(None if name in ("activate_history", "is_session_pinned", "team_view_snapshot", "team_management_snapshot", "workspace_team_scope") else False, error)
                 else:
-                    if name in ("activate_history", "is_session_pinned", "team_view_snapshot", "team_management_snapshot"):
+                    if name in ("activate_history", "is_session_pinned", "team_view_snapshot", "team_management_snapshot", "workspace_team_scope"):
                         settled(sent, None)
                     else:
                         settled(sent, None, queued)
@@ -573,9 +573,14 @@ class SessionViews:
         if name == "query_history_pinned":
             settled, sid = args
             return self._request("state", token, "is_session_pinned", (sid,), {}, settled=settled)
-        if name in ("query_team_view", "query_team_management"):
+        team_reads = {
+            "query_team_view": "team_view_snapshot",
+            "query_team_management": "team_management_snapshot",
+            "query_workspace_team_scope": "workspace_team_scope",
+        }
+        if name in team_reads:
             settled, sid = args
-            read = "team_view_snapshot" if name == "query_team_view" else "team_management_snapshot"
+            read = team_reads[name]
             return self._request("state", token, read, (sid,), {}, settled=settled)
         if name == "submit_history_activation":
             settled, *payload = args

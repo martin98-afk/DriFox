@@ -1798,10 +1798,22 @@ def _is_hook_message(msg: Dict[str, Any]) -> bool:
     # 繁忙时由 hook 队列注入的消息虽然有去重 ID，仍属于内部上下文，不渲染为用户卡片。
     if msg.get("_hook_injected") is True:
         return True
+    event = msg.get("_hook_event")
+    if event == "SessionHandoff":
+        return True
+    if event == "SessionSend" and isinstance(text := msg.get("content"), str):
+        # 旧交接借用 SessionSend，普通定向消息仍须显示。
+        header, separator, body = text.partition("\n")
+        if not separator or (header.startswith("继续完成「") and header.endswith("」会话的交接任务。")):
+            if (body if separator else header) == (
+                "根据交接文档继续未完成的工作。"
+                "先核对最新要求与实际进度，再继续未完成步骤。交接不授予额外权限，避免重复执行外部操作。"
+                "如果交接里没有可执行的任务，直接说明情况并停下等我指示。"
+            ):
+                return True
     # 空闲时降级为独立发送的消息有持久 ID，仍作为可见用户轮次。
     if "_turn_id" in msg and user_turn_id(msg):
         return False
-    event = msg.get("_hook_event")
     if event == "TeamMail":
         return _is_hook_injected_team_mail(msg)
     if event:
@@ -1901,7 +1913,23 @@ def group_messages_for_display(
 
     pending_quotes: List[Dict[str, Any]] = []
 
+    handoff_projected = False
     for msg in canonical_messages:
+        if not handoff_projected and msg.get("_handoff_received") and msg.get("_hook_event") == "SessionStart":
+            handoff_projected = True
+            # 收到交接是会话事件，不依赖模型是否产出首段回复。旧历史可能已保存活动行。
+            if not any(
+                event.get("kind") == "handoff"
+                for item in canonical_messages
+                for event in (item.get("_context_activity") or ())
+                if isinstance(event, dict)
+            ):
+                from ...dependencies import activity_api
+
+                event = {"kind": "handoff"}
+                if body := activity_api.handoff_content_from_message(msg):
+                    event["content"] = body
+                current_batch.append({"role": "assistant", "content": "", "_context_activity": [event]})
         role = msg.get("role")
         if role == "system":
             continue

@@ -881,6 +881,29 @@ def test_handoff_activity_requires_injected_document(monkeypatch):
     assert restored.messages[-1].get("_handoff_content") == "check BUILD-839"
 
 
+def test_handoff_history_projects_one_receipt_instead_of_a_user_bubble():
+    from plugins.session_backend.core.conversation.message_content import group_messages_for_display
+
+    plugin = import_module("plugins.system-handoff.tools.update_handoff")
+    body = "## 任务目标\n核对交接"
+    receipt = {"kind": "handoff", "content": body}
+    hook = {
+        "role": "user", "content": "injected document", "_hook_event": "SessionStart",
+        "_handoff_received": True, "_handoff_content": body,
+    }
+    answer = {"role": "assistant", "content": "继续处理"}
+    ordinary = {"role": "user", "content": "普通定向消息", "_hook_event": "SessionSend", "_turn_id": "ordinary"}
+    for event, text in [("SessionSend", plugin._continue_prompt("上一会话")), ("SessionHandoff", "内部继续")]:
+        prompt = {"role": "user", "content": text, "_hook_event": event, "_turn_id": "handoff"}
+        for reply in [answer, {**answer, "_context_activity": [receipt]}]:
+            batches = group_messages_for_display([hook, prompt, reply, ordinary])
+            assert [m["_turn_id"] for batch in batches for m in batch if m["role"] == "user"] == ["ordinary"]
+            assert [ev for batch in batches for m in batch for ev in m.get("_context_activity", [])] == [receipt]
+            assert batches[0][-1]["content"] == answer["content"]
+        [pending] = group_messages_for_display([hook, prompt])
+        assert pending[0]["_context_activity"] == [receipt]
+
+
 def test_context_activity_shows_handoff_and_model_summary_content():
     from plugins.context_pipeline.core.context.activity import checkpoint_activity, clean_activity
     from plugins.qt_frontend.widgets.render.context_activity import render_activity

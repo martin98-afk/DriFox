@@ -3636,14 +3636,30 @@ class MessageBatchMixin(ConversationHost):
             self._build_user_prefix_cache()
 
     @staticmethod
-    def _reply_usage(batch):
-        """按本次回复统计。最后一次请求的输入与整轮累计输出使用不同口径。"""
+    def _reply_usage(batch, *, prior_turn_cost=None):
+        """按本次回复统计。最后一次请求的输入与整批累计输出使用不同口径。
+
+        运行时写入的 ``token_usage.turn_cost`` 是这段 worker 运行累计到该次请求的费用。
+        插话切出的后续过程批次应扣除同一运行段前一批的累计费用（prior_turn_cost），
+        避免把从第一个提问起的整轮费用重复算到每个被切开的片段上。
+        """
         replies = [m for m in batch if m.get("role") == "assistant"]
         if not replies:
             return {}
         usage = {}
         last = replies[-1]
         if cost := (last.get("token_usage") or {}).get("turn_cost"):
+            last_usd = cost.get("usd")
+            if prior_turn_cost is not None and isinstance(last_usd, (int, float)):
+                prior_usd = prior_turn_cost.get("usd")
+                if isinstance(prior_usd, (int, float)):
+                    usd = last_usd - prior_usd
+                    if usd >= 0:
+                        cost = {
+                            "usd": usd,
+                            "estimated": bool(cost.get("estimated") or prior_turn_cost.get("estimated")),
+                            "partial": bool(cost.get("partial") or prior_turn_cost.get("partial")),
+                        }
             usage["turn_cost"] = cost
         if limit := (last.get("token_usage") or {}).get("limit"):
             usage["limit"] = limit
@@ -3666,14 +3682,80 @@ class MessageBatchMixin(ConversationHost):
             usage["generation_ms"] = sum(m["elapsed_ms"] - m["ttft_ms"] for m in replies)
         return usage
 
-    def _restore_meta_from_batch(self, card, batch: list) -> None:
+    @staticmethod
+    def _is_midrun_user(msg):
+        """插话用户消息在进入 worker 前不入 PreUserMessage 的普通时间戳链，不带 ts_ms。"""
+        return (
+            isinstance(msg, dict)
+            and msg.get("role") == "user"
+            and bool(msg.get("_turn_id"))
+            and not msg.get("_hook_event")
+            and msg.get("_interject_pending") is not True
+            and not msg.get("ts_ms")
+        )
+
+    def _batch_segment_context(self, batch, batch_index=None):
+        """找到当前批次所在运行段的前一批累计费用、最近可见时间戳和卡片轮次 ID。
+
+        插话用户消息存在多段过程批次之间，但它们仍属于同一次 worker 运行的累计计量，
+        不能当作新轮次的边界；带正常时间戳的提问才是新的一次运行。
+        返回 (prior_turn_cost, resume_turn_id)。
+        """
+        batches = getattr(self, "_message_batch", None) or []
+        idx = batch_index
+        if idx is None:
+            idx = next((i for i, item in enumerate(batches) if item is batch), None)
+        prior_cost = None
+        scan_end = len(batches) if idx is None else min(idx, len(batches))
+        for i in range(scan_end - 1, -1, -1):
+            b = batches[i]
+            if not b:
+                continue
+            first = b[0]
+            if first.get("role") == "user":
+                if self._is_midrun_user(first):
+                    continue
+                turn_id = engine_messages.user_turn_id(first)
+                return prior_cost, turn_id
+            for m in reversed(b):
+                if m.get("role") != "assistant":
+                    continue
+                price = (m.get("token_usage") or {}).get("turn_cost") or {}
+                if prior_cost is None and isinstance(price.get("usd"), (int, float)):
+                    prior_cost = {
+                        "usd": price["usd"],
+                        "estimated": bool(price.get("estimated")),
+                        "partial": bool(price.get("partial")),
+                    }
+                break
+        # 当前视口/历史窗口开头可能就是某段运行的中段，回退最近可见的 user 轮次标识。
+        for i in range(scan_end - 1, -1, -1):
+            b = batches[i]
+            if b and b[0].get("role") == "user" and (tid := engine_messages.user_turn_id(b[0])):
+                return prior_cost, tid
+        return prior_cost, None
+
+    def _restore_meta_from_batch(self, card, batch: list, *, batch_index=None) -> None:
         """从历史消息 batch 中恢复元信息（耗时和 token 消耗）到卡片底部栏"""
         if card.role != "assistant":
             return
-        elapsed = None
+        elapsed: float | None = None
         for msg in batch:
             if msg.get("role") == "assistant" and msg.get("elapsed") is not None:
                 elapsed = msg["elapsed"]
+        prior_cost, segment_turn_id = self._batch_segment_context(batch, batch_index)
+        if elapsed is None and getattr(card, "_elapsed_start_time", None) is None:
+            # 过程片段没有整轮 msg['elapsed']（只有整轮最新回复会回填），
+            # 用它包含的各次模型调用 elapsed_ms（含首字与生成）作为本段模型耗时；
+            # 页脚生成速度仍按此前 computation 的 generation_ms（剔除首字）计算。
+            model_ms = sum(
+                float(m["elapsed_ms"]) for m in batch
+                if m.get("role") == "assistant" and isinstance(m.get("elapsed_ms"), (int, float)) and m["elapsed_ms"] > 0
+            )
+            if model_ms > 0:
+                elapsed = round(model_ms / 1000, 1)
+        if not getattr(card, "_turn_id", None) and segment_turn_id:
+            card._turn_id = segment_turn_id
         # 卡片 token 显示与上下文圆环同步：直接用圆环快照的 used_tokens（同一来源），
         # 不再读取落库的 msg["token_usage"]——后者是 worker 侧估算（可能基于压缩后的
         # current_messages），会远小于圆环真实占用，导致重载后卡片显示异常小的数值。
@@ -3688,7 +3770,7 @@ class MessageBatchMixin(ConversationHost):
             # 本次渲染先不带 total（不显示假值），离屏卡由回收重建路径自然带 total。
             self._kick_reload_ctx_snapshot(session, sid)
             used = None
-        token_usage = MessageBatchMixin._reply_usage(batch)
+        token_usage = MessageBatchMixin._reply_usage(batch, prior_turn_cost=prior_cost)
         if used is not None and used > 0:
             token_usage["total"] = used
         if elapsed is not None or token_usage:

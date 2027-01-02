@@ -808,9 +808,8 @@ class ReplyMixin(ConversationHost):
             user_card._submit_location = location
         user_card._turn_id = turn_id
         user_card._restore_on_rejection = not (preserve_input or hook_event or ephemeral)
-        if ephemeral:
-            # 交接自动继续：卡片占位保持 batch 结构一致，但用户不可见
-            # （session 里也没有这条消息，切走再切回重建时自然消失）
+        if ephemeral or hook_event == "SessionHandoff":
+            # 保留发送流程的占位，但不把自动继续指令显示为用户输入。
             user_card.setVisible(False)
 
         if assistant_card is not None:
@@ -846,6 +845,13 @@ class ReplyMixin(ConversationHost):
 
         # 捕获 session 和本轮提示词，图片编码/下一拍期间的其他发送不能覆盖它。
         session = self.session_manager.get_current_session()
+        if hook_event == "SessionHandoff" and session is not None:
+            # 实时卡和历史回放采用同一份已注入的交接记录。
+            for batch in engine_messages.group_messages_for_display(session.messages):
+                for message in batch:
+                    for event in message.get("_context_activity") or ():
+                        if event.get("kind") == "handoff":
+                            assistant_card.update_context_activity(event)
         turn_prompt = self._take_busy_turn_prompt(session, user_text) if not hook_event and not ephemeral else {}
         if ephemeral and session is not None:
             assistant_card._ephemeral_message_start = len(session.messages)
@@ -3120,7 +3126,7 @@ class ReplyMixin(ConversationHost):
                     "text": payload["text"],
                     "expected_session_id": target,
                     "ephemeral": False,
-                    "hook_event": "SessionSend",
+                    "hook_event": "SessionHandoff",
                 }
             )
 
@@ -3271,7 +3277,7 @@ class ReplyMixin(ConversationHost):
                 text,
                 session=session,
                 _ephemeral=False,
-                _hook_event="SessionSend",
+                _hook_event="SessionHandoff",
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[ActionQueue] 后台交接继续指令发送失败: {exc}")

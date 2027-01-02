@@ -1283,7 +1283,7 @@ class MessageCard(SimpleCardWidget):
         if self.role != "assistant" or self._content_data is None or sip.isdeleted(self):
             return
         if token_usage:
-            self._footer_usage = {**getattr(self, "_footer_usage", {}), **token_usage}
+            self._footer_usage = {**getattr(self, "_footer_usage", {}), **dict(token_usage)}
             if elapsed is None and self._elapsed_start_time is not None and not self._waiting_active:
                 self._refresh_footer_stats(streaming=True)
         if elapsed is not None:
@@ -1309,6 +1309,16 @@ class MessageCard(SimpleCardWidget):
                     timer.timeout.connect(self._refresh_settled_stats)
                 timer.start(1000)
             else:
+                self._cancel_settled_refresh()
+        elif token_usage and self._elapsed_start_time is None:
+            # 被新提问/插话切出的过程批次没有整轮 msg['elapsed']，只有 usage；
+            # 若卡仍停在刚建卡时的空上下文页脚，只写内存缓存画面不会更新。
+            # 区分圆环上下文更新（只有 total/live_limit）与批次用量统计：后者以落定态刷新。
+            settled_keys = ("input", "output", "estimated_output", "output_bytes", "generation_ms", "turn_cost")
+            if any(key in self._footer_usage for key in settled_keys):
+                self._footer_elapsed = None
+                self._set_footer_streaming(False)
+                self._refresh_footer_stats(streaming=False, token_usage=token_usage)
                 self._cancel_settled_refresh()
 
     def _cancel_settled_refresh(self):

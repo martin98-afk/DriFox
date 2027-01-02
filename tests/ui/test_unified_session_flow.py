@@ -1398,11 +1398,18 @@ def test_handoff_action_from_background_session_keeps_current_view(flow, monkeyp
         assert rec["metadata"]["agent_runtime"] == "fox-runtime"
         handoff_msgs = [m for m in (rec.get("messages") or []) if m.get("_handoff_received")]
         assert handoff_msgs and handoff_msgs[0].get("_handoff_content", "").startswith("## 任务目标")
+        mw._switch_to_session_by_id(new_sid)
+        qtbot.waitUntil(lambda: mw._current_session_id == new_sid and bool(mw._message_batch))
+        batches = mw._message_batch
+        assert not any(m["role"] == "user" for batch in batches for m in batch)
+        assert [event for batch in batches for m in batch for event in m.get("_context_activity", [])] == [
+            {"kind": "handoff", "content": "## 任务目标\n继续核对 HANDOFF-1"}
+        ]
     finally:
         queue.clear(wid)
 
 
-def test_handoff_action_from_current_session_switches_to_new_session(flow, monkeypatch, tmp_path):
+def test_handoff_action_from_current_session_switches_to_new_session(flow, monkeypatch, tmp_path, ui_capture):
     """当前查看的会话触发 handoff：仍自动切到新交接会话并发送继续指令。"""
     tm, mw, backend, svc, engines, qtbot = (
         flow["tm"], flow["mw"], flow["backend"], flow["svc"], flow["engines"], flow["qtbot"]
@@ -1462,6 +1469,24 @@ def test_handoff_action_from_current_session_switches_to_new_session(flow, monke
         assert mw.session_manager.get_current_session().metadata["agent_runtime"] == "fox-runtime"
         eng_new = engines.get(new_sid)
         assert eng_new is not None and eng_new.sent and "继续完成" in eng_new.sent[0][0]
+        cards = [mw.chat_layout.itemAt(i).widget() for i in range(mw.chat_layout.count())]
+        assert not any(getattr(card, "role", None) == "user" and not card.isHidden() for card in cards)
+        receipt = {"kind": "handoff", "content": "## 任务目标\n前台交接"}
+        activities = [block["event"] for block in mw._current_assistant_card._content_data
+                      if block.get("type") == "context_activity"]
+        assert activities == [receipt]
+        card = mw._current_assistant_card
+        selector = "details.dfx-context-activity[data-state=handoff]"
+        qtbot.waitUntil(lambda: bool(card.viewer and card.viewer._is_js_ready and card.viewer._run_js_sync(
+            f"document.querySelector('{selector}')?.offsetHeight > 0"
+        )), timeout=5000)
+        assert "新会话已收到交接记录" in card.viewer._run_js_sync(
+            f"document.querySelector('{selector} summary').textContent"
+        )
+        reply = "已收到上一会话的工作记录，接下来继续核对未完成事项。"
+        eng_new.emit("content_received", reply)
+        qtbot.waitUntil(lambda: bool(card.viewer._run_js_sync(f"document.body.innerText.includes('{reply}')")))
+        ui_capture(mw, "handoff-preview")
         assert len(engine_a.sent) == 1, "源会话不得收到继续指令"
     finally:
         queue.clear(wid)

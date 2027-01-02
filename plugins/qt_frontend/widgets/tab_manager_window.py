@@ -6185,6 +6185,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 会话化：payload 里的 window_id 字段承载成员身份（session_id）
         pages = getattr(self, "_workspace_page_host", None)
         if pages:
+            pages.invalidate_team_scope(member_id)
             pages.forget_team_view(member_id)
         cur_sid = self._current_view_session_id()
         if member_id and (member_id == cur_sid or member_id == self._current_window_id()):

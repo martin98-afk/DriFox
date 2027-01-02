@@ -394,6 +394,9 @@ class SessionClient(QObject):
             settled(snapshot, error)
         return self._transport.command(self._key, "query_team_view", save, sid)
 
+    def query_workspace_team_scope(self, sid, settled):
+        return self._transport.command(self._key, "query_workspace_team_scope", settled, sid)
+
     def query_team_management(self, sid, settled):
         return self._transport.command(self._key, "query_team_management", settled, sid)
     def activate_history_async(self, sid, *, expected_session_id, navigation, ticket, settled, dirty=False, pinned=False, workdir_hint=None, temporary_target=False):

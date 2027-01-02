@@ -870,6 +870,12 @@ class Client:
                     from_api=True,
                 )
             return True, _READS["get_context_usage_snapshot"](backend, session, *rest, **kwargs)
+        if name == "workspace_team_scope":
+            from ..dependencies import teams
+
+            sid, = args
+            manager = teams()
+            return (manager.get_member_run_id(sid) or "") if manager.is_team_member(sid) else None
         if name == "team_management_snapshot":
             from importlib import import_module
 
