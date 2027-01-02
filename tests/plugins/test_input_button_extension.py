@@ -143,6 +143,9 @@ def test_build_buttons_renders(qtbot, widget, fresh_registry, monkeypatch):
     assert clicks[0]["window_id"] == "test-window"
     buttons[0].customContextMenuRequested.emit(QPoint(2, 2))
     assert [ctx["button_id"] for ctx in right_clicks] == ["btn-1"]
+    origin = buttons[0].mapToGlobal(QPoint())
+    assert right_clicks[0]["anchor_rect"] == (origin.x(), origin.y(), buttons[0].width(), buttons[0].height())
+    assert "anchor_rect" not in clicks[0]
     for ctx in (clicks[0], right_clicks[0]):
         assert ctx["session_id"] == "current"
         assert "ui.settings.open" in ctx["capabilities"]

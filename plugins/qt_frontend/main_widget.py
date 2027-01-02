@@ -3462,10 +3462,13 @@ class OpenAIChatToolWindow(
         except Exception as e:
             logger.error(f"[MainWidget] 输入区插件按钮 {info.button_id} 回调失败：{e}")
 
-    def _on_plugin_input_button_right_clicked(self, info):
+    def _on_plugin_input_button_right_clicked(self, info, button):
         try:
             if getattr(info, "on_right_click", None) is not None:
-                info.on_right_click(self._plugin_input_button_context(info))
+                context = self._plugin_input_button_context(info)
+                origin = button.mapToGlobal(QPoint())
+                context["anchor_rect"] = (origin.x(), origin.y(), button.width(), button.height())
+                info.on_right_click(context)
         except Exception as e:
             logger.error(f"[MainWidget] 输入区插件按钮 {info.button_id} 右键回调失败：{e}")
 
@@ -3571,7 +3574,7 @@ class OpenAIChatToolWindow(
 
                 btn.setContextMenuPolicy(Qt.CustomContextMenu)
                 btn.customContextMenuRequested.connect(
-                    lambda pos, i=info: self._on_plugin_input_button_right_clicked(i)
+                    lambda pos, i=info, b=btn: self._on_plugin_input_button_right_clicked(i, b)
                 )
             return btn
 

@@ -2989,7 +2989,8 @@ class UIPluginRegistry:
         （可选，缺省时浅色主题回退 icon_path）。主题切换时主程序自动刷新。
 
         on_right_click: 右键点击回调（可选，签名同 on_click）；注册后按钮右键
-        不再弹系统菜单，改为派发本回调。
+        不再弹系统菜单，改为派发本回调。上下文中的 ``anchor_rect`` 是按钮在
+        Qt 全局逻辑坐标中的 ``(x, y, width, height)``，供插件定位弹窗。
 
         position: "start" | "before:<button_id>" | "after:<button_id>" | "end"
         （Phase E：允许插件声明按钮位置——锚定系统按钮 memory/history/new_session
