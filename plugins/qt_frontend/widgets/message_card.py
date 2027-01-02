@@ -3705,6 +3705,9 @@ class MessageCard(SimpleCardWidget):
         self._height_cache.clear()
         self.setProperty("noContainerAnimation", True)
         self._apply_viewer_height(self._target_viewer_height)
+        # 带标记的嵌套帧已到，不能等下一轮零时定时器才让父布局追上正文。
+        if self.viewer.__dict__.get("_fold_rows") and (batch := self.__dict__.get("_queued_height_batch")):
+            batch.flush()
         self._release_no_container_animation()
 
     def _update_height(self, h):

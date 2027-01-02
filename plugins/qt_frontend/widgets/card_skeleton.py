@@ -987,8 +987,7 @@ class CardSkeletonMixin:
                     overflow: hidden;
                     /* 高度由 stepFolds 与 Qt 页脚同步。撤掉 data-fold-motion 后，
                        CSS 再从末个中间值补间一次会把正文尾行推离已落位的页脚。 */
-                    will-change: opacity;
-                    transition: opacity 200ms ease;
+                    /* 透明度也由同一帧提交，避免结束后再补一轮淡入。 */
                 }}
                 .cm-collapsible[data-expanded="true"] .cm-collapsible__body {{
                     opacity: 1;
@@ -2275,12 +2274,13 @@ class CardSkeletonMixin:
                     const instant = window._streamingActive === true ||
                         document.body.classList.contains('streaming-dock') || reduceFoldMotion();
                     const from = instant ? 0 : body.getBoundingClientRect().height;
+                    const previous = foldFrames.get(body);
+                    cancelFold(body);
                     syncExpandedAttrs(block, expand);
                     body.style.transition = 'none';
                     body.style.height = expand ? 'auto' : '0px';
                     body.style.opacity = expand ? '1' : '0';
                     body.style.overflow = expand ? '' : 'hidden';
-                    cancelFold(body);
                     // 流式期间外层 Qt 卡片也在跟随网页高度增长。逐帧播放工具
                     // body 的开合动画会把中间高度交给 Qt，下一帧新内容又会改写
                     // 这个高度，导致页面内容跑到视口上方，卡片底部留下空白。
@@ -2291,12 +2291,10 @@ class CardSkeletonMixin:
                         return;
                     }}
                     const to = body.getBoundingClientRect().height;
-                    // 收起过程仍需可见，完成后交还折叠态的透明度。
-                    body.style.opacity = '1';
+                    // 反向点击沿用原始展开高度计算透明度，避免半途突然变亮。
                     startFold(body, from, to, expand, function() {{
-                        body.style.opacity = expand ? '1' : '0';
                         body.style.transition = '';
-                    }});
+                    }}, expand ? to : (previous?.extent || from));
                 }}
 
                 // ===== 工具块 body 懒注入（折叠态 / 工具区整体折叠时的全部块）=====
@@ -5009,9 +5007,16 @@ class CardSkeletonMixin:
                     const tw = window._v2tw;
                     const revealing = tw?.raf && tw.buf && !tw.reasoning && tw.cid === 'content-placeholder'
                         && tw.node?.isConnected;
+                    // 嵌套动画只预告一次所需的绘制空间，逻辑高度仍取每拍实际排版。
+                    let reserve = 0;
+                    if (fullCard && explicitToggle === true && !window._streamingActive) {{
+                        for (const motion of foldFrames.values()) {{
+                            if (motion.nested) reserve = Math.max(reserve, Math.ceil(motion.to - motion.from), 1);
+                        }}
+                    }}
                     console.log(prefix + h + '|' + (_b.scrollTop|0) + '|' + (_b.clientHeight|0) +
                         '|' + (_rd ? '1' : '0') + '|' + _cl + '|' + _ins + '|' + _vw + '|' + window._dfxGeometryEpoch +
-                        (revealing ? '|1' : ''));
+                        (reserve ? (revealing ? '|1|' : '|0|') + reserve : (revealing ? '|1' : '')));
                 }}
                 // 批量报告高度：合并同一帧内的多次请求，动画期间仍暂停报告。
                 //
@@ -5574,7 +5579,7 @@ class CardSkeletonMixin:
                     new MutationObserver(syncDockFooter).observe(dockSection, {{attributes:true, attributeFilter:['data-collapsed']}});
                     // 原生 details 会改变滚动范围，即使正文外框的尺寸不变。
                     document.addEventListener('toggle', e => {{
-                        if (e.target.localName === 'details') reportHeight(true);
+                        if (e.target.localName === 'details' && !foldFrames.size && !groupReportFrame) reportHeight(true);
                     }}, true);
                     // 使用防抖的 ResizeObserver，避免频繁触发高度更新
                     let resizeTimeout = null;

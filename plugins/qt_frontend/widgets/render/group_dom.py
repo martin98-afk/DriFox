@@ -131,7 +131,7 @@ window._dfxCancelGroupMotion = function() {
     clearFoldStamp();
     if (foldFrame) cancelAnimationFrame(foldFrame);
     if (groupReportFrame) cancelAnimationFrame(groupReportFrame);
-    foldFrames.clear();
+    for (const node of foldFrames.keys()) cancelFold(node);
     foldFrame = groupReportFrame = 0;
     _groupHeightSync = false;
 };
@@ -149,13 +149,21 @@ function reportGroupHeightAfterLayout() {
     });
 }
 function cancelFold(node) {
+    const motion = foldFrames.get(node);
+    if (!motion) return;
     foldFrames.delete(node);
+    if (motion.fade) node.style.opacity = motion.opacity;
     if (!foldFrames.size && foldFrame) {
         cancelAnimationFrame(foldFrame);
         foldFrame = 0;
     }
     node.removeAttribute('data-fold-motion');
     node.style.removeProperty('--dfx-fold-height');
+}
+function paintFold(node, motion, height) {
+    node.style.setProperty('--dfx-fold-height', height + 'px');
+    // 仅淡入正文。标题、按钮和原生 details 的 summary 始终清晰。
+    if (motion.fade) node.style.opacity = String(0.65 + 0.35 * Math.min(1, height / motion.extent));
 }
 function stepFolds(now) {
     foldFrame = 0;
@@ -167,26 +175,30 @@ function stepFolds(now) {
         return;
     }
     let finished = false;
+    let changed = false;
     for (const [node, motion] of foldFrames) {
-        let t = Math.min(1, Math.max(0, (now - motion.start) / 120));
-        // 首个可用帧可能已晚于整个过渡。整卡先显示一帧中间高度，
-        // 下一帧仍沿用点击时刻计时，不补播积压的动画。
-        if (fullCard && !motion.advanced && t > 0) {
-            t = Math.min(t, 0.5);
-            motion.advanced = true;
+        let t = Math.min(1, Math.max(0, (now - motion.start) / motion.duration));
+        // Servo 可在点击同一拍给出接近 0ms 的回调。它既不是可见首帧，
+        // 也不应占用下一次测高时隙。晚到时只保留一个中间态，不追补帧。
+        if (fullCard) {
+            if (t < 0.06 && node.isConnected) continue;
+            t = Math.min(t, (motion.phase || 0) + 0.5);
+            motion.phase = t;
         }
+        changed = true;
         if (!node.isConnected || t === 1) {
             cancelFold(node);
             motion.finish();
             finished = true;
         } else {
-            const height = motion.to + (motion.from - motion.to) * (1 - t) * (1 - t);
-            node.style.setProperty('--dfx-fold-height', height + 'px');
+            // 两端减速，避免原来的二次 ease-out 在第一拍移走大段正文。
+            const progress = t * t * (3 - 2 * t);
+            paintFold(node, motion, motion.from + (motion.to - motion.from) * progress);
         }
     }
     // 整卡的滚动由 Qt 负责。正文逐帧移动时，外层若每 50ms 才跟一次，
     // 折叠框下方的内容就会先移走再弹回。独立查看页仍按原频率复测。
-    if (fullCard || now - lastFoldReportAt >= 50) {
+    if (changed && (fullCard || now - lastFoldReportAt >= 50)) {
         lastFoldReportAt = now;
         const height = fullCard ? document.body.offsetHeight : document.body.scrollHeight;
         if (height !== lastFoldHeight) {
@@ -203,7 +215,24 @@ function reduceFoldMotion() {
     return document.documentElement.hasAttribute('data-reduce-motion') ||
         (window._dfxMotion || matchMedia('(prefers-reduced-motion: reduce)')).matches;
 }
-function startFold(node, from, to, opened, finish) {
+// 父级反向展开时，内层仍可能只有几像素。同步投影终态测量，不把
+// 临时尺寸送去绘制，也不清除子级的计时、open 或 aria-expanded。
+function foldTarget(node) {
+    const saved = [];
+    for (const [child, motion] of foldFrames) {
+        if (child !== node && node.contains(child)) {
+            saved.push([child, child.style.getPropertyValue('--dfx-fold-height')]);
+            child.style.setProperty('--dfx-fold-height', motion.to + 'px');
+        }
+    }
+    try {
+        return node.getBoundingClientRect().height;
+    } finally {
+        for (const [child, height] of saved) child.style.setProperty('--dfx-fold-height', height);
+    }
+}
+function startFold(node, from, to, opened, finish, extent = Math.max(from, to)) {
+    if (opened && foldFrames.size) extent = to = foldTarget(node);
     // 超长卡片避免连续移动数屏内容。减少动态效果时直接应用自然高度。
     if (Math.abs(from - to) < 1 || Math.max(from, to) > 4000 ||
         reduceFoldMotion()) {
@@ -216,9 +245,15 @@ function startFold(node, from, to, opened, finish) {
         lastFoldHeight = -1;
         lastFoldReportAt = -Infinity;
     }
-    node.style.setProperty('--dfx-fold-height', from + 'px');
+    // 短距离反向不再重播整段。只用已测的两个端点，帧循环不读取子树尺寸。
+    const duration = Math.min(192, 96 + 4 * Math.sqrt(Math.abs(to - from)));
+    const scope = '.cm-collapsible__body, .dfx-group-body, details, #tool-content';
+    const nested = !!(node.parentElement?.closest(scope) || node.querySelector(scope));
+    const motion = {from, to, opened, finish, duration, extent, nested, start:performance.now(),
+        fade:node.classList.contains('cm-collapsible__body'), opacity:node.style.opacity};
     node.setAttribute('data-fold-motion', '');
-    foldFrames.set(node, {from, to, opened, finish, start:performance.now()});
+    paintFold(node, motion, from);
+    foldFrames.set(node, motion);
     if (!foldFrame) foldFrame = requestAnimationFrame(stepFolds);
 }
 function _setGroupVisibility(node, hidden, animate) {

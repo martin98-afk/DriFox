@@ -442,6 +442,7 @@ class ConsoleMonitorPage(QObject):
             # [T37] 第 5 字段：正文可见文本长度（内容哨兵，见 _content_sentinel_check）；
             # None = 旧骨架/降级路径未携带 → 存 -1，哨兵视作"未知"不动作。
             self._dom_text_len = dom_text_len if dom_text_len is not None else -1
+            self._fold_extra = int(parts[9]) if len(parts) == 10 and re.fullmatch(r"[0-9]{1,4}", parts[9]) else 0
             self._revealing_text = len(parts) >= 9 and parts[8] == "1"
             group_motion = msg.startswith("pywebview_group_height:")
             if not group_motion and h < 40 and dom_text_len == 0:
@@ -1555,7 +1556,7 @@ class CodeWebViewer(ServoView, CardSkeletonMixin):
         if not self.__dict__.get("_full_card_height"):
             return min(self.height(), limit)
         # 为外层滚动预绘上下各半屏。
-        rows = self.height()
+        rows = max(self.height(), self.__dict__.get("_fold_rows", 0))
         if (
             self.__dict__.get("_stream_surface") and self._streaming and not self._is_history
             and not self.__dict__.get("_has_charts") and not self.__dict__.get("_exporting_image")
@@ -1599,7 +1600,7 @@ class CodeWebViewer(ServoView, CardSkeletonMixin):
 
     def align_fold_frame_to_bottom(self, previous_height=None):
         """贴底开合时，新尺寸的 Servo 帧到达前，让上一帧的底边跟住页脚。"""
-        if not self._full_card_height:
+        if not self._full_card_height or self.__dict__.get("_fold_rows"):
             return
         if self._surface_widget is not None:
             frame_height = self._surface_widget.height()
@@ -1878,6 +1879,19 @@ class CodeWebViewer(ServoView, CardSkeletonMixin):
             tag = corner if probe is not None and probe.isActive() else b""
             stamped = len(tag) == 4 and tag[0] == 213 and tag[1] >= 192 and tag[2] >= 192 and tag[3] == 255
             layout_height = (tag[1] - 192) * 64 + tag[2] - 192 if stamped else None
+            # 嵌套开合的短卡复用较大的画布。只展示有对应 DOM 回执的帧，
+            # 在同一次事件循环内同步真实卡高，避免上一张短画布被移到新页脚。
+            pending = self.__dict__.get("_fold_pending_heights")
+            commit_fold = False
+            if pending is not None:
+                if layout_height in pending and height >= round(layout_height * self.devicePixelRatioF()):
+                    del pending[:pending.index(layout_height) + 1]
+                    commit_fold = True
+                elif layout_height != self.height() and (pending or stamped):
+                    self._image_generation = -1
+                    self._send("presented")
+                    return
+                target = None
             # 首次布局后 150ms 内也可能按下停止。此时宽度测量尚在防抖，
             # 但未带标记的首张短帧仍是旧画布顶部，不能覆盖已对齐的末行。
             awaiting_stop = self.__dict__.get("_await_stop_stamp") is not None
@@ -1907,6 +1921,11 @@ class CodeWebViewer(ServoView, CardSkeletonMixin):
             super()._present_frame(
                 pixels, width, height, first, end, generation, first_col=first_col, end_col=end_col, surface=surface
             )
+            # 复制完成再提交，避免布局调整期间重新映射宿主仍在使用的像素。
+            if commit_fold and self.__dict__.get("_fold_pending_heights") is pending:
+                self.__dict__.pop("_fold_retries", None)
+                self._confirmed_toggle_height = layout_height
+                self.groupHeightChanged.emit(layout_height)
             # 角点仅供帧校验，不能将其显示给用户。两条呈现路径都在绘制前去掉角点。
             if history_hit:
                 self._clear_frame_stamp(width, height)
@@ -2748,6 +2767,23 @@ class CodeWebViewer(ServoView, CardSkeletonMixin):
         timer.start(400)
 
     def _end_fold_probe(self, *, recycling=False):
+        # 400ms 是探测窗口，不是宿主已画完的证明。Qt 堵塞时定时器会先于
+        # 末帧触发。保留旧画面及其布局，只请当前页面重绘带高度标记的终态。
+        retries = self.__dict__.get("_fold_retries", 0)
+        if (
+            not recycling and self.__dict__.get("_fold_pending_heights") and retries < 3
+            and self.isVisible() and not self._frames_paused and self._band_pending is None
+        ):
+            self._fold_retries = retries + 1
+            self._begin_fold_probe()
+            self.page().runJavaScript(
+                f"if(window._dfxGeometryEpoch==={self._geometry_epoch} && !foldFrames.size) reportHeight(true,true);"
+            )
+            return
+        self.__dict__.pop("_fold_retries", None)
+        self.__dict__.pop("_fold_pending_heights", None)
+        if self.__dict__.pop("_fold_rows", None) and not recycling:
+            self._resize_page()
         self.__dict__.pop("_stop_band_height", None)
         stop_epoch = self.__dict__.pop("_await_stop_stamp", None)
         self.__dict__.pop("_confirmed_toggle_height", None)
@@ -2870,7 +2906,37 @@ class CodeWebViewer(ServoView, CardSkeletonMixin):
             self.update()
         if previous != final_h:
             self.__dict__.pop("_confirmed_toggle_height", None)
+        if not group_motion and self.__dict__.get("_fold_rows"):
+            # ResizeObserver 可能在合成器前回报自然高度。未收到末帧时，
+            # 不让普通落高动画抢先改写父卡。新正文也由同一轮补绘复测。
+            if not self._streaming and (final_h == previous or self.__dict__.get("_fold_pending_heights")):
+                return
+            self._end_fold_probe(recycling=True)
         if group_motion:
+            page = self.__dict__.get("_page")
+            extra = page.__dict__.get("_fold_extra", 0) if page is not None else 0
+            rows = self.__dict__.get("_fold_rows", 0)
+            if (
+                (extra or rows) and self._full_card_height and not self._streaming
+                and self._surface_receiver is None and not self._image.isNull()
+                and not self._paint_y and self._band_pending is None and not self._frames_paused
+                and self.__dict__.get("_await_stop_stamp") is None and not self.__dict__.get("_has_charts")
+            ):
+                needed = max(self.height(), final_h, rows, self.height() + extra if not rows else 0)
+                if needed <= min(4095, self.window().height() * 2):
+                    self._fold_rows = needed
+                    if self._surface_height() >= needed:
+                        pending = self.__dict__.setdefault("_fold_pending_heights", [])
+                        if final_h != (pending[-1] if pending else self.height()):
+                            if len(pending) > 1 and (final_h - pending[-1]) * (pending[-1] - pending[-2]) < 0:
+                                pending.clear()
+                            pending.append(final_h)
+                            del pending[:-24]
+                        if rows != needed:
+                            self._resize_page()
+                        return
+            self.__dict__.pop("_fold_rows", None)
+            self.__dict__.pop("_fold_pending_heights", None)
             self._confirmed_toggle_height = final_h
             self.groupHeightChanged.emit(final_h)
         elif previous != final_h or abs(vh_now - final_h) > 2 or (
