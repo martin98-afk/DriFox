@@ -37,6 +37,7 @@
         "web",
         "automation"
     ],
+    "frontends": ["pyqt5"],
     "components": {
         "commands": false,
         "ui": true,

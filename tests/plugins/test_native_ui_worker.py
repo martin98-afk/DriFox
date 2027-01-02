@@ -62,14 +62,14 @@ def run(value):
 """
 
 
-@pytest.fixture
-def native(tmp_path, qtbot):
+@pytest.fixture(params=["legacy", "canonical"])
+def native(tmp_path, qtbot, request):
     path = tmp_path / "test-native"
     manifest = path / ".drifox-plugin/plugin.json"
     manifest.parent.mkdir(parents=True)
     write(manifest, json.dumps({"ui_worker": {"actions": ["run"], "timeout_ms": 1200}}))
-    ui = path / "ui"
-    ui.mkdir()
+    ui = path / "ui" / "pyqt5" if request.param == "canonical" else path / "ui"
+    ui.mkdir(parents=True)
     write(ui / "__init__.py", ENTRY)
     write(ui / "worker.py", WORKER)
     write(ui / "helper.py", "import os\nPID = os.getpid()\n")

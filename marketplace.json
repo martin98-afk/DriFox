@@ -51,6 +51,9 @@
             "display_name": {
                 "zh": "成果栏"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "homepage": "https://github.com/martin98-afk/DriFox",
             "icon": {
                 "light": "icon.svg",
@@ -82,6 +85,9 @@
             "display_name": {
                 "zh": "助手中心"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "homepage": "https://github.com/martin98-afk/DriFox",
             "icon": {
                 "light": "icons/icon_light.svg",
@@ -131,6 +137,9 @@
             "display_name": {
                 "zh": "能力管理"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "icon": {
                 "light": "icon.svg",
                 "dark": "icon_dark.svg"
@@ -231,6 +240,9 @@
             "display_name": {
                 "zh": "界面工坊"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "icon": {
                 "light": "icon.svg",
                 "dark": "icon.svg"
@@ -305,6 +317,9 @@
             "display_name": {
                 "zh": "文件树"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "homepage": "https://github.com/martin98-afk/DriFox",
             "icon": {
                 "light": "icon.svg",
@@ -427,6 +442,9 @@
             "display_name": {
                 "zh": "历史会话"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "homepage": "https://github.com/martin98-afk/DriFox",
             "icon": {
                 "light": "icon.svg",
@@ -547,6 +565,9 @@
                 "zh": "远程对话",
                 "en": "Remote Chat"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "keywords": [
                 "mobile",
                 "remote",
@@ -652,6 +673,9 @@
             "display_name": {
                 "zh": "插件扩展"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "homepage": "https://github.com/martin98-afk/DriFox",
             "icon": {
                 "light": "icon.svg",
@@ -681,6 +705,9 @@
             "display_name": {
                 "zh": "插件市场"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "homepage": "https://github.com/martin98-afk/drifox-plugins",
             "icon": {
                 "light": "icon.svg",
@@ -732,6 +759,9 @@
             "display_name": {
                 "zh": "运行时轮次统计"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "icon": {
                 "light": "icon.svg",
                 "dark": "icon_dark.svg"
@@ -902,6 +932,9 @@
             "display_name": {
                 "zh": "分享记录"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "icon": {
                 "light": "icon.svg",
                 "dark": "icon_dark.svg"
@@ -928,6 +961,9 @@
             "display_name": {
                 "zh": "快捷键管理"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "icon": {
                 "light": "icon.svg",
                 "dark": "icon_dark.svg"
@@ -1006,6 +1042,9 @@
                 "zh": "Bot 智能体",
                 "en": "Bot"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "icon": {
                 "light": "icon.svg",
                 "dark": "icon_dark.svg"
@@ -1036,6 +1075,9 @@
             "display_name": {
                 "zh": "内置浏览器"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "keywords": [
                 "browser",
                 "web",
@@ -1067,6 +1109,9 @@
             "display_name": {
                 "zh": "系统清理"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "homepage": "https://github.com/martin98-afk/DriFox",
             "icon": {
                 "light": "icon.svg",
@@ -1150,6 +1195,9 @@
             "display_name": {
                 "zh": "内置核心工具"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "homepage": "https://github.com/martin98-afk/DriFox",
             "icon": {
                 "light": "icon.svg",
@@ -1204,6 +1252,9 @@
             "display_name": {
                 "zh": "更改栏"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "icon": {
                 "light": "icon.svg",
                 "dark": "icon_dark.svg"
@@ -1230,6 +1281,9 @@
             "display_name": {
                 "zh": "追问推荐"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "homepage": "https://github.com/martin98-afk/DriFox",
             "icon": {
                 "light": "icon.svg",
@@ -1338,6 +1392,9 @@
             "display_name": {
                 "zh": "即时通讯网关"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "homepage": "https://github.com/martin98-afk/DriFox",
             "icon": {
                 "light": "icon.svg",
@@ -1444,6 +1501,9 @@
             "display_name": {
                 "zh": "流式输出方式"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "icon": {
                 "light": "icon.svg",
                 "dark": "icon_dark.svg"
@@ -1548,6 +1608,9 @@
             "display_name": {
                 "zh": "内置提问工具"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "homepage": "https://github.com/martin98-afk/DriFox",
             "icon": {
                 "light": "icon.svg",
@@ -1682,6 +1745,9 @@
             "display_name": {
                 "zh": "子代理"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "keywords": [
                 "子智能体",
                 "子助手",
@@ -1712,11 +1778,15 @@
             "components": {
                 "tools": true,
                 "hooks": true,
-                "ui": true
+                "ui": true,
+                "services": true
             },
             "display_name": {
                 "zh": "内置团队工具"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "keywords": [
                 "团队协作",
                 "多智能体",
@@ -1803,6 +1873,9 @@
             "display_name": {
                 "zh": "系统定时任务"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "homepage": "https://github.com/martin98-afk/DriFox",
             "icon": {
                 "light": "icon.svg",
@@ -1830,6 +1903,9 @@
             "display_name": {
                 "zh": "会话标题生成"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "homepage": "https://github.com/martin98-afk/DriFox",
             "icon": {
                 "light": "icon.svg",
@@ -1909,6 +1985,9 @@
             "display_name": {
                 "zh": "团队任务板"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "homepage": "https://github.com/martin98-afk/DriFox",
             "icon": {
                 "light": "icon.svg",
@@ -1938,6 +2017,9 @@
             "display_name": {
                 "zh": "终端"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "icon": {
                 "light": "icon.svg",
                 "dark": "icon_dark.svg"
@@ -2012,6 +2094,9 @@
             "display_name": {
                 "zh": "更新日志"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "homepage": "https://github.com/martin98-afk/DriFox",
             "icon": {
                 "light": "icon.svg",
@@ -2041,6 +2126,9 @@
             "display_name": {
                 "zh": "工作树管理"
             },
+            "frontends": [
+                "pyqt5"
+            ],
             "homepage": "https://github.com/martin98-afk/DriFox",
             "icon": {
                 "light": "icon.svg",

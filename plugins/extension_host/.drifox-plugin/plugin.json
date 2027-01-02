@@ -35,6 +35,7 @@
     "service.runtime_service:subagent_executor_registry",
     "service.model_service:transport_registry",
     "service.foundation:configuration",
+    "service.foundation:frontend_compat",
     "service.foundation:deferred_task_queue",
     "service.foundation:dispatch",
     "service.foundation:event_bus",

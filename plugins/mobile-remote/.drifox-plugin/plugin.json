@@ -52,6 +52,7 @@
     "plugin.config.write",
     "ui.notify"
   ],
+  "frontends": ["pyqt5"],
   "components": {
     "ui": true
   },

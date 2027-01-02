@@ -13,6 +13,7 @@
         "light": "icon.svg",
         "dark": "icon_dark.svg"
     },
+    "frontends": ["pyqt5"],
     "components": {
         "ui": true,
         "tools": true

@@ -151,7 +151,8 @@ class NativeViews:
             )
         ):
             raise ValueError("ui_worker 动作无效")
-        if not (path / "ui/worker.py").is_file():
+        from ..dependencies import frontend_compat
+        if not (frontend_compat.pyqt5_directory(path) / "worker.py").is_file():
             raise ValueError("缺少 ui/worker.py")
         self.actions = tuple(actions)
         self.data_dir = str(base_paths.get_app_data_dir().resolve())

@@ -16,6 +16,7 @@ _POLICY = "__drifox_webview_imports__"
 class WebViewImports:
     def __init__(self, ui_path):
         self.ui_path = Path(ui_path)
+        self.plugin_root = (self.ui_path.parent.parent if self.ui_path.name == "pyqt5" and self.ui_path.parent.name == "ui" else self.ui_path.parent)
         self.root_name = ""
         self.owner = ""
         self.members = WeakValueDictionary()
@@ -63,7 +64,7 @@ class WebViewImports:
 
     def unsupported(self, name):
         return ImportError(
-            f"插件 {self.ui_path.parent.name} 使用了尚未适配 Servo 的接口 {name}。"
+            f"插件 {self.plugin_root.name} 使用了尚未适配 Servo 的接口 {name}。"
             "插件网页视图请使用 drifox_zero.sdk.WebView。"
         )
 
@@ -83,7 +84,7 @@ class WebViewImports:
         module.__dict__["__builtins__"] = self.builtins
         from ..dependencies import bind_imports
 
-        bind_imports(module, self.ui_path.parent)
+        bind_imports(module, self.plugin_root)
 
 
 class _PluginSourceLoader(SourceFileLoader):

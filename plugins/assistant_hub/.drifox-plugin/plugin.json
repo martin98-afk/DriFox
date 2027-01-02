@@ -31,6 +31,7 @@
         "assistant_hub_core.",
         "assistant_hub_manager"
     ],
+    "frontends": ["pyqt5"],
     "components": {
         "ui": true,
         "hooks": true,

@@ -10,6 +10,7 @@
   "config_schema": {"title": "流式输出方式", "fields": [
     {"key": "mode_id", "type": "text", "label": "输出方式", "default": ""}
   ]},
+  "frontends": ["pyqt5"],
   "components": {"ui": true},
   "author": {"name": "DriFoxx Team"},
   "license": "GPL-3.0-or-later"

@@ -444,3 +444,63 @@ def test_watcher_repeated_open_failure_backs_off_until_cancelled():
 
     assert list(_watch_batches(broken, (), None, Stop())) == []
     assert delays == [0.1, 0.2, 0.4, 0.8, 1.6, 3.2, 5.0, 5.0]
+
+
+def test_pyqt5_layout_watcher_switches_and_recovers(plugin_reload_host, monkeypatch, qtbot):
+    import json
+    import shutil
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+
+    pm, svc = plugin_reload_host
+    name = "watch-pyqt5-layout"
+    root = pm._SYSTEM_PLUGIN_DIR / name
+    manifest = root / ".drifox-plugin/plugin.json"
+    legacy = root / "ui/__init__.py"
+    primary = root / "ui/pyqt5/__init__.py"
+    manifest.parent.mkdir(parents=True)
+    legacy.parent.mkdir()
+    write_text_keep_eol(manifest, json.dumps({"name": name, "api_version": 2,
+        "components": {"ui": True}, "frontends": ["pyqt5"], "capabilities": ["ui.slots"]}))
+    def source(title):
+        return ("from PyQt5.QtWidgets import QWidget\n"
+                "def register_ui(registry):\n"
+                "    registry['ui.slots']('register', slot='card:floating', "
+                "entry_id='watch-pyqt5-probe', widget_class=QWidget, "
+                f"container='right', title={title!r})\n")
+    write_text_keep_eol(legacy, source("legacy"))
+    registry = UIPluginRegistry()
+    monkeypatch.setattr(UIPluginRegistry, "_instance", registry)
+    def title():
+        row = registry.get_floating_cards().get("watch-pyqt5-probe")
+        return row.title if row else None
+    ready = threading.Event()
+    real_watch = watchfiles.watch
+    def observe(*args, **kwargs):
+        for batch in real_watch(*args, **kwargs):
+            ready.set()
+            yield batch
+    monkeypatch.setattr(watchfiles, "watch", observe)
+    calls = []
+    monkeypatch.setattr(svc, "emit_plugin_changed", lambda result, plugin: calls.append((plugin, result.get("ui"))))
+    svc._watcher_suppress_refs = 0
+    svc._suppress_watcher_until = 0.0
+    try:
+        assert svc._do_single_reload(name, "ui")["ui"]
+        assert title() == "legacy"
+        svc._start_plugin_watcher()
+        qtbot.waitUntil(ready.is_set, timeout=5000)
+        svc._watcher_baseline_until = 0
+        primary.parent.mkdir()
+        write_text_keep_eol(primary, source("canonical"))
+        qtbot.waitUntil(lambda: title() == "canonical", timeout=6000)
+        current = len(calls)
+        write_text_keep_eol(primary, "def register_ui(")
+        qtbot.waitUntil(lambda: len(calls) > current, timeout=6000)
+        assert title() == "canonical"
+        write_text_keep_eol(primary, source("repaired"))
+        qtbot.waitUntil(lambda: title() == "repaired", timeout=6000)
+        shutil.rmtree(primary.parent)
+        qtbot.waitUntil(lambda: title() == "legacy", timeout=6000)
+    finally:
+        svc._stop_plugin_watcher()
+        registry.unload_plugin(name)

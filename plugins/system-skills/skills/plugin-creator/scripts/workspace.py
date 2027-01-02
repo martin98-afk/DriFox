@@ -87,6 +87,8 @@ def _create(dest: Path, keys: list[str], title: str, position: str, ui: str) -> 
             "components": dict.fromkeys(keys, True),
             "capabilities": ["ui.slots"] if "ui" in keys and ui not in _FULL_WINDOW else [],
         }
+        if "ui" in keys:
+            manifest["frontends"] = ["pyqt5"]
         if ui == "surface" and "ui" in keys:
             manifest["capabilities"] = ["ui.surfaces"]
         if ui == "web-frontend":

@@ -240,9 +240,14 @@ class SubAgentRunBridge(QObject):
     def _on_task_started(self, window_id: str, task_id: str, task: dict, *, restore: bool = False) -> None:
         if window_id not in self._bindings or task_id in self._tasks:
             return
-        model_name = task.get("model", "")
-        session_id = task.get("session") or self._window_session_id(window_id)
-        row_key = task.get("thread") or task_id
+        # Worker emits a frontend-neutral DTO alongside the legacy event fields.
+        # Retain compatibility with older Worker versions and start-only fallbacks.
+        view = task.get("presentation") or {}
+        if view and view.get("task_id") != task_id:
+            return
+        model_name = view.get("model_name") or task.get("model", "")
+        session_id = view.get("session_id") or task.get("session") or self._window_session_id(window_id)
+        row_key = view.get("thread_id") or task.get("thread") or task_id
         self._task_rows[task_id] = row_key
         if len(self._task_rows) > _MAX_TASK_ROWS:
             for stale in list(self._task_rows)[: _MAX_TASK_ROWS // 2]:
@@ -252,8 +257,8 @@ class SubAgentRunBridge(QObject):
             "window_id": window_id,
             "session_id": session_id,
             "row_key": row_key,
-            "agent_name": task.get("agent") or "",
-            "description": task.get("description", ""),
+            "agent_name": view.get("agent_name") or task.get("agent") or "",
+            "description": view.get("description", task.get("description", "")),
             "model_name": model_name,
             "tool_count": 0,
             "context": "",
@@ -263,14 +268,15 @@ class SubAgentRunBridge(QObject):
             "phase_detail": "",
             "status": "",
             # 计时基线（优先 executor 真起点）：迁卡后新行按此回拨，耗时连续不归零
-            "started_at": float(task.get("started") or time.time()),
+            "started_at": float(view.get("started_at") or task.get("started") or time.time()),
         }
 
         if restore:
-            phase, detail = task["phase"], task["detail"]
+            phase, detail = view.get("phase", task.get("phase", "")), view.get("phase_detail", task.get("detail", ""))
             self._tasks[task_id].update(
                 phase=phase, phase_detail=detail, status=detail or _PHASE_LABELS.get(phase, phase),
-                tool_count=task["tools"], context=task["context"],
+                tool_count=view.get("tool_count", task.get("tools", 0)),
+                context=view.get("context", task.get("context", "")),
             )
         self._project(window_id, task_id)
 

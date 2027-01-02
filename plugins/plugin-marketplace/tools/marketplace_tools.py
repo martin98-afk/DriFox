@@ -241,6 +241,12 @@ def _compat_notes(meta: dict) -> List[str]:
             notes.append(f"⚠ {reason}")
     except Exception as e:
         logger.debug(f"[MarketplaceTool] 兼容性判定不可用: {e}")
+    try:
+        status = _ui_module("installer").frontend_status(meta)
+        if status["frontend_reason"]:
+            notes.append(f"⚠ {status['frontend_reason']}")
+    except Exception as e:
+        logger.debug(f"[MarketplaceTool] 前端兼容性判定不可用: {e}")
     return notes
 
 
@@ -689,7 +695,7 @@ def _detail_impl(tool_ctx, **kwargs):
         lines.append(" | ".join(facts))
 
     compat = _compat_notes(info)
-    lines.append("兼容：" + ("；".join(compat) if compat else "平台与宿主版本均满足"))
+    lines.append("兼容：" + ("；".join(compat) if compat else "平台与宿主版本均满足，未发现前端限制"))
 
     comps = info.get("components")
     if isinstance(comps, dict):

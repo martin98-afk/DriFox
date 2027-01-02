@@ -79,6 +79,7 @@
     "service.foundation:ca_bundle",
     "service.foundation:config_items",
     "service.foundation:configuration",
+    "service.foundation:frontend_compat",
     "service.foundation:constants",
     "service.foundation:deferred_task_queue",
     "service.foundation:dispatch",
@@ -167,9 +168,6 @@
     "process_pool": {
       "exports": {
         "host": {
-          "runtime": [
-            "service.qt_frontend:mcp_launch_consent"
-          ],
           "tool": [
             "service.qt_frontend:timer_scheduler",
             "service.qt_frontend:desktop_inspect",
@@ -971,7 +969,8 @@
       "frontend.subagent": "subagent",
       "frontend.hook_draft": "hook_draft",
       "frontend.process_confirmation": "confirm_process",
-      "frontend.mcp": "mcp_confirm_bar"
+      "frontend.mcp": "mcp_confirm_bar",
+      "frontend.mcp_launch_consent": "mcp_launch_consent"
     }
   },
   "reload_independent_modules": true,

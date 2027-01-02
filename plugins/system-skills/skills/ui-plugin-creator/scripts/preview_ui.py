@@ -23,7 +23,10 @@ def check_source(root: Path) -> str:
     errors = runpy.run_path(str(checker))["check"](root)
     if errors:
         raise ValueError("\n".join(errors))
-    tree = ast.parse((root / "ui/__init__.py").read_text(encoding="utf-8-sig"))
+    ui = root / "ui"
+    if (ui / "pyqt5").exists():
+        ui = ui / "pyqt5"
+    tree = ast.parse((ui / "__init__.py").read_text(encoding="utf-8-sig"))
     if not any(isinstance(n, ast.FunctionDef) and n.name == "register_ui" for n in tree.body):
         raise ValueError("ui/__init__.py 缺少 register_ui(registry)")
     return root.name

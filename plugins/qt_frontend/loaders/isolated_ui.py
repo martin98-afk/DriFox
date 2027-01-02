@@ -235,7 +235,10 @@ def _serve(channel, directory, config):
     if style:
         apply_appearance(style)
     views = _Views(owner, style)
-    entry = Path(directory) / "ui/__init__.py"
+    ui = Path(directory) / "ui"
+    if (ui / "pyqt5").is_dir():
+        ui = ui / "pyqt5"
+    entry = ui / "__init__.py"
     spec = importlib.util.spec_from_file_location("_drifox_remote_ui", entry)
     if spec is None or spec.loader is None:
         raise ImportError("无法装载独立 UI 入口")

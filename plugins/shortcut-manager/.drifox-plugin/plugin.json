@@ -12,6 +12,7 @@
     "author": {
         "name": "DriFox Contributors"
     },
+    "frontends": ["pyqt5"],
     "components": {
         "ui": true
     },

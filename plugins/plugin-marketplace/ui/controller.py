@@ -47,7 +47,7 @@ from ._squircle_avatar import (
 from .data import compare_versions
 from .diagnostics import collect_diagnostics
 from .downloads import get_downloads_fetcher
-from .installer import PluginInstaller, _drifox_dir, get_installer
+from .installer import PluginInstaller, _drifox_dir, frontend_status, get_installer
 from .marketplace_manager import get_marketplace_manager
 from .proxy import detect_system_proxy, get_proxy_config
 from .records import get_records
@@ -932,7 +932,7 @@ class MarketplaceController(QObject):
             }
             if isinstance(manifest.get("capabilities"), list):
                 meta["capabilities"] = manifest["capabilities"]
-            for key in ("icon", "platforms", "min_host_version", "category"):
+            for key in ("icon", "platforms", "min_host_version", "category", "components", "frontends"):
                 if manifest.get(key) is not None:
                     meta[key] = manifest[key]
             meta["_cached_tags"] = compute_tags(meta)
@@ -1412,6 +1412,8 @@ class MarketplaceController(QObject):
             "service_process",
             "ui_process",
             "ui_worker",
+            "components",
+            "frontends",
         )
         return json.dumps({k: meta[k] for k in fields if k in meta}, sort_keys=True, separators=(",", ":"))
 
@@ -2612,6 +2614,9 @@ class MarketplaceController(QObject):
         if not ver_ok:
             plat_ok = False
             reason = ver_reason
+        status = frontend_status(meta)
+        if plat_ok and not status["frontend_ok"]:
+            return False, status["frontend_reason"]
         return plat_ok, reason
 
     def _kickoff_icons(self, plugins: list) -> None:
@@ -2772,6 +2777,11 @@ class MarketplaceController(QObject):
             plat_ok = False
             plat_reason = ver_reason
 
+        presentation = frontend_status(p)
+        if plat_ok and not presentation["frontend_ok"]:
+            plat_ok = False
+            plat_reason = presentation["frontend_reason"]
+
         author_name, author_url = _authored_by(p)
         tags = p.get("_cached_tags")
         if tags is None:
@@ -2810,6 +2820,7 @@ class MarketplaceController(QObject):
             "platform_reason": str(platform_reason or ""),
             "version_ok": bool(ver_ok),
             "version_reason": str(ver_reason or ""),
+            **{k: v for k, v in presentation.items() if k != "load_ui"},
             "plat_ok": bool(plat_ok),
             "plat_reason": str(plat_reason or ""),
             "installed": bool(installed),

@@ -58,7 +58,7 @@ from drifox_zero.loaders._source_file import read_entry_text, read_manifest_byte
 
 # 插件平台声明与 deps 统一加载（设计：docs/superpowers/specs/2026-08-27-plugin-platform-deps-design.md）
 from drifox_zero.deps_loader import check_platform, ensure_deps_on_path
-from ..dependencies import startup_probe
+from ..dependencies import startup_probe, frontend_compat
 from ..dependencies import safe_mode
 from ..dependencies import mcp_sdk_bootstrap
 from ..runtime_status import PluginRuntime
@@ -74,7 +74,7 @@ _PLUGIN_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 # v8 重新校验跨入口声明，移除旧缓存中把桌面能力标记为未知的警告。
 # v9 重新发现没有 Python 入口的 stdio 服务。
 # v10 不要求 stdio 界面提供 Python 入口。
-_DISCOVERY_CACHE_SCHEMA_VERSION = 10
+_DISCOVERY_CACHE_SCHEMA_VERSION = 11
 
 
 def _finish_scan[T](steps: Generator[int | None, None, T]) -> T:
@@ -109,7 +109,7 @@ def _standalone_ui(path, name):
     from drifox_zero.loaders._source_file import read_source
 
     try:
-        entry = path / "ui/__init__.py"
+        entry = frontend_compat.pyqt5_directory(path) / "__init__.py"
         if entry.parent.is_symlink() or (path / "deps").exists():
             return None
         source = read_source(entry, 65537)
@@ -298,6 +298,12 @@ def _has_tool_register(path: Path) -> bool:
     return _tool_status(path) is True
 
 
+def _has_ui(path):
+    directory = frontend_compat.pyqt5_directory(path)
+    # New canonical directory may be between edits; keep it discoverable until removed.
+    return directory != path / "ui" or (directory / "__init__.py").exists()
+
+
 _COMPONENT_PROBES: Dict[str, Callable[[Path], bool]] = {
     "commands": lambda d: (d / "commands").exists(),
     "agents": lambda d: (d / "agents").exists(),
@@ -308,7 +314,7 @@ _COMPONENT_PROBES: Dict[str, Callable[[Path], bool]] = {
     "lsp": lambda d: (d / ".lsp.json").exists(),
     "startup_animation": lambda d: (d / "startup_animation" / "__init__.py").is_file(),
     "services": lambda d: (d / "services" / "__init__.py").is_file(),
-    "ui": lambda d: (d / "ui").exists() and (d / "ui" / "__init__.py").exists(),
+    "ui": _has_ui,
     "tools": lambda d: _has_tool_register(d / "tools"),
     "team_templates": lambda d: (d / "team_templates").exists() and any((d / "team_templates").glob("*.yaml")),
     **{

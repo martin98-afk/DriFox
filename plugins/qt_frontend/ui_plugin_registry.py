@@ -6094,7 +6094,7 @@ class UIPluginRegistry:
         if plugin_path is not None and self.is_loaded(plugin_name) and plugin_name in self._ui_signatures:
             loaded_path = self._plugin_paths.get(plugin_name)
             if loaded_path and Path(loaded_path) == plugin_path and (
-                plugin_name in self._isolated_ui or (plugin_path / "ui" / "__init__.py").is_file()
+                plugin_name in self._isolated_ui or (plugin_path / "ui" / "__init__.py").is_file() or (plugin_path / "ui" / "pyqt5" / "__init__.py").is_file()
             ):
                 return True
         return self.load_plugin(plugin_name, plugin_path)
@@ -6114,7 +6114,6 @@ class UIPluginRegistry:
 
         if plugin_path is None:
             return False
-        ui_init = plugin_path / "ui" / "__init__.py"
         # 记录插件根路径：fence 渲染器的 assets 以插件根为基准声明，
         # 宿主注入时要按此拼成 file:// URL（见 resolve_fence_assets）。
         old_path = self._plugin_paths.get(plugin_name)
@@ -6130,6 +6129,12 @@ class UIPluginRegistry:
 
                 path = plugin_path / ".drifox-plugin/plugin.json"
                 manifest = json.loads(read_manifest_bytes(path)) if path.exists() else {}
+            from .dependencies import frontend_compat
+
+            if not frontend_compat.evaluate(manifest, "pyqt5")["load_ui"]:
+                self.unload_plugin(plugin_name)
+                logger.info(f"[UIPluginRegistry] {plugin_name}: no compatible Qt presentation")
+                return True
             from drifox_zero.loaders.stdio_ui import uses_stdio_ui
 
             if uses_stdio_ui(manifest):
@@ -6137,9 +6142,14 @@ class UIPluginRegistry:
 
                 owner = info if info is not None and info.path == plugin_path else None
                 return mount_stdio(self, plugin_name, plugin_path, manifest, owner)
+            ui_dir = frontend_compat.pyqt5_directory(plugin_path)
+            ui_init = ui_dir / "__init__.py"
             if not ui_init.is_file():
                 if ui_init.exists():
                     logger.error(f"[UIPluginRegistry] UI 入口不是普通文件，保留原注册: {ui_init}")
+                    return False
+                if ui_dir != plugin_path / "ui":
+                    logger.warning(f"[UIPluginRegistry] 新版 PyQt5 入口尚不完整，保留上一版: {ui_init}")
                     return False
                 # 普通 Python 入口被移除，释放该插件的注册和已挂载实例。
                 self.unload_plugin(plugin_name)

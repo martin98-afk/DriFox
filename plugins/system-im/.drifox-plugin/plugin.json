@@ -19,6 +19,7 @@
     "service_placement": {
         "location": "host"
     },
+    "frontends": ["pyqt5"],
     "components": {
         "services": true,
         "ui": true

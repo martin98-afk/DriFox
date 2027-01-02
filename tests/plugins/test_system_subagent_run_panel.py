@@ -1349,3 +1349,51 @@ def test_remote_host_lookup_does_not_block_qt(fresh_registry, monkeypatch, qtbot
     finally:
         release.set()
         owner.stop()
+
+
+def test_stock_bridge_prefers_worker_presentation_dto(bridge_env):
+    bridge, _, _, _, _ = bridge_env
+    bridge._on_task_started("w1", "task", {
+        "session": "legacy-session", "thread": "legacy-thread", "agent": "legacy",
+        "presentation": {
+            "task_id": "task", "thread_id": "thread", "session_id": "session",
+            "agent_name": "build", "description": "inspect", "model_name": "model",
+            "phase": "running_tools", "phase_detail": "checking", "tool_count": 2,
+            "context": "20K tokens", "started_at": 1.0,
+        },
+    }, restore=True)
+    row = bridge._tasks["task"]
+    assert row["session_id"] == "session"
+    assert row["row_key"] == "thread" and row["agent_name"] == "build"
+    assert row["model_name"] == "model" and row["tool_count"] == 2
+    assert row["status"] == "checking" and row["context"] == "20K tokens"
+    assert row["started_at"] == 1.0
+
+
+def test_stock_stop_prefers_scoped_worker_action(fresh_registry, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    ui = importlib.import_module(f"{_PKG}.host")
+    owner = ui.SubAgentHost(fresh_registry)
+    manager = SimpleNamespace(
+        presentation=Mock(return_value={
+            "accepted": True, "task": {"agent_name": "build", "description": "task"},
+        }),
+        stop_task=Mock(),
+    )
+    owner._bindings["w1"] = SimpleNamespace(
+        manager=manager, main_widget=SimpleNamespace(_current_session_id="bound-session"),
+    )
+    notify = Mock()
+    monkeypatch.setattr(ui, "_notify", notify)
+    # No synchronous session identity request on the normal already-bound view path.
+    monkeypatch.setattr(owner, "current_session_id", Mock(side_effect=AssertionError("identity queried")))
+    try:
+        owner.stop_task("w1", "task")
+        manager.presentation.assert_called_once_with("stop", "bound-session", "task")
+        manager.stop_task.assert_not_called()
+        notify.assert_called_once()
+    finally:
+        owner._bindings.clear()
+        owner.deleteLater()

@@ -17,6 +17,7 @@
     "license": "GPL-3.0-or-later",
     "type": "system",
     "api_version": 2,
+    "frontends": ["pyqt5"],
     "service_placement": {
         "location": "worker",
         "exports": {
@@ -35,6 +36,7 @@
                     "list_active_tasks",
                     "list_model_profiles",
                     "list_profiles",
+                    "presentation",
                     "respond_permission",
                     "running_snapshot",
                     "stop_task",

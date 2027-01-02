@@ -31,6 +31,7 @@
     "branch.refresh",
     "service.qt_frontend:windows"
   ],
+  "frontends": ["pyqt5"],
   "components": {
     "ui": true,
     "tools": true

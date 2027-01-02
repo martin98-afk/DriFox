@@ -45,6 +45,19 @@ from .proxy import get_proxy_config
 extensions_manager = use("service.extension_host:manager")
 extensions_plugin_management = use("service.extension_host:plugin_management")
 tools_process_registry = use("service.tool_service:process_registry")
+frontend_compat = use("service.foundation:frontend_compat")
+
+
+def frontend_status(meta: dict, frontend: str = "pyqt5") -> dict:
+    return frontend_compat.evaluate(meta, frontend)
+
+
+def _frontend_allowed(installer, meta: dict) -> bool:
+    status = frontend_status(meta)
+    if not status["frontend_ok"]:
+        installer.last_error = status["frontend_reason"]
+        return False
+    return True
 
 
 # 仅审核当前安装目标，备用下载源沿用同一授权。并行任务和前置插件互不借用确认。
@@ -791,6 +804,8 @@ class PluginInstaller:
         name = str(plugin_meta.get("name") or "")
         if not name:
             return False
+        if not _frontend_allowed(self, plugin_meta):
+            return False
         plan, missing = self.resolve_plugin_deps(plugin_meta, find_meta=find_meta)
         if missing:
             self.last_error = (
@@ -802,6 +817,8 @@ class PluginInstaller:
         # 清单或本地版本在排队期间变化时，不给新进入计划的插件借用主插件授权。
         if dependency_checks is not None and any(meta["name"] not in dependency_checks for meta in plan):
             self.last_error = "前置插件列表变化，请重新审查"
+            return False
+        if any(not _frontend_allowed(self, dep_meta) for dep_meta in plan):
             return False
         total = len(plan) + 1
         for idx, dep_meta in enumerate(plan, start=1):
@@ -852,6 +869,8 @@ class PluginInstaller:
         name = plugin_meta.get("name", "")
         if not isinstance(name, str) or not PLUGIN_NAME_RE.fullmatch(name):
             self.last_error = "无效的插件名"
+            return False
+        if not _frontend_allowed(self, plugin_meta):
             return False
 
         target = self._plugins_dir / name
@@ -914,6 +933,8 @@ class PluginInstaller:
         name = plugin_meta.get("name", "")
         if not isinstance(name, str) or not PLUGIN_NAME_RE.fullmatch(name):
             self.last_error = "无效的插件名"
+            return False
+        if not _frontend_allowed(self, plugin_meta):
             return False
 
         target = self._plugins_dir / name
@@ -1379,6 +1400,8 @@ class PluginInstaller:
                     raise PermissionError(f"{name} 使用外部运行时，请先在插件市场确认运行时和入口")
             if not isinstance(actual, dict) or actual.get("name", name) != name:
                 raise ValueError(f"{name} 的下载清单 plugin.json 缺失或名称不符")
+            if not _frontend_allowed(self, actual):
+                raise ValueError(self.last_error)
 
             def commit_grants():
                 if self._read_manifest_at(target) != actual:

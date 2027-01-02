@@ -15,6 +15,9 @@
     "process_pool": {
       "exports": {
         "host": {
+          "runtime": [
+            "service.interaction_service:mcp_launch_consent"
+          ],
           "ui": [
             "browser.open",
             "document.preview"
@@ -26,7 +29,8 @@
       }
     },
     "uses": [
-      "interaction.entries"
+      "interaction.entries",
+      "frontend.mcp_launch_consent"
     ],
     "provides": {
       "browser.register": {
@@ -93,6 +97,7 @@
   },
   "reload_paths": {
     "entries.py": ["services"],
+    "consent.py": ["services"],
     "routes.py": [
       "services"
     ]

@@ -117,7 +117,9 @@ def prepare_group(name, root, components, group):
                 from ..managers.plugin_manager import PluginManager
 
                 root = getattr(PluginManager.get_instance().get_plugin(name), "path", None)
-            prepare_changes(group["ui"], ui=True, ui_root=root / "ui" if root is not None else None)
+            from ..dependencies import frontend_compat
+            ui_root = frontend_compat.pyqt5_directory(root) if root is not None else None
+            prepare_changes(group["ui"], ui=True, ui_root=ui_root)
         except Exception as exc:
             logger.debug("[PluginHost] {} 的 UI 预处理跳过，加载时重新检查: {}", name, exc)
     if "tools" in components:

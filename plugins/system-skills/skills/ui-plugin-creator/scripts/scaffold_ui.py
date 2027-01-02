@@ -38,15 +38,15 @@ def register_ui(registry):
 """
 
 
-def scaffold(root: Path, title: str, position: str, ui: str) -> None:
+def scaffold(root: Path, title: str, position: str, ui: str, *, canonical: bool = False) -> None:
     name = root.name
     if not re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", name) or name.startswith("system-") or name == "command":
         raise ValueError("目录名请用小写英文字母开头，仅用小写字母、数字和短横线，避开系统保留名称")
     if not title or not title.isprintable():
         raise ValueError("请输入单行插件标题")
     root.mkdir(parents=True, exist_ok=False)
-    page = root / "ui"
-    page.mkdir()
+    page = root / "ui" / "pyqt5" if canonical else root / "ui"
+    page.mkdir(parents=True)
     if ui == "surface":
         shutil.copyfile(ASSETS / "starter_surface.py", page / "__init__.py")
     else:
@@ -66,6 +66,7 @@ def scaffold(root: Path, title: str, position: str, ui: str) -> None:
         "description": title,
         "version": "0.1.0",
         "components": {"ui": True},
+        "frontends": ["pyqt5"],
         "api_version": 2,
         "capabilities": ["ui.surfaces" if ui == "surface" else "ui.slots"],
     }
@@ -81,9 +82,10 @@ def main() -> None:
     parser.add_argument("--title", required=True)
     parser.add_argument("--position", choices=POSITIONS, required=True)
     parser.add_argument("--ui", choices=UI_MODES, default="native")
+    parser.add_argument("--canonical", action="store_true", help="使用 ui/pyqt5/ 运行时目录；旧工作台默认保持 ui/")
     args = parser.parse_args()
     try:
-        scaffold(args.directory, args.title.strip(), args.position, args.ui)
+        scaffold(args.directory, args.title.strip(), args.position, args.ui, canonical=args.canonical)
     except FileExistsError:
         parser.error("目标已存在，未覆盖。修改插件时请直接编辑原代码。")
     except (ValueError, OSError) as exc:

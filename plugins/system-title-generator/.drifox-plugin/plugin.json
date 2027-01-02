@@ -19,6 +19,7 @@
     "ui.events",
     "session.title.commit"
   ],
+  "frontends": ["pyqt5"],
   "components": {"ui": true},
   "config_schema": {
     "title": "标题生成设置",

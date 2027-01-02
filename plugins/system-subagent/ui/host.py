@@ -300,11 +300,29 @@ class SubAgentHost(QObject):
         manager = self.manager_for(window_id)
         if manager is None:
             return
-        info = manager.stop_task(task_id)
-        if not info:
+        binding = self._bindings.get(window_id)
+        if binding is None:
             return
-        agent_name = info["agent"]
-        description = info["description"]
+        presentation = getattr(manager, "presentation", None)
+        if callable(presentation):
+            # 优先取 Qt 已绑定的视图身份，无需为常规动作额外请求一次 Worker。
+            # Worker 对父会话和 task_id 再做权威校验；若窗口切走则不会取消旧任务。
+            session_id = getattr(binding.main_widget, "_current_session_id", "") or self.current_session_id(window_id)
+            if not session_id:
+                return
+            receipt = presentation("stop", session_id, task_id)
+            info = receipt.get("task") if receipt.get("accepted") else None
+            if not info:
+                return
+            agent_name = info["agent_name"]
+            description = info["description"]
+        else:
+            # 兼容旧 Worker：旧协议仅处理已绑定管理器的任务。
+            info = manager.stop_task(task_id)
+            if not info:
+                return
+            agent_name = info["agent"]
+            description = info["description"]
         _notify(
             window_id,
             self._bindings,

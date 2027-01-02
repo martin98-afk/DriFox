@@ -14,6 +14,8 @@ def serve(channel, directory, config):
     os.chdir(directory)
     sys.dont_write_bytecode = True
     ui = Path(directory) / "ui"
+    if (ui / "pyqt5").is_dir():
+        ui = ui / "pyqt5"
     try:
         spec = importlib.util.spec_from_file_location(
             "_drifox_view_worker", ui / "worker.py", submodule_search_locations=[str(ui)]

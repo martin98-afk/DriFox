@@ -208,8 +208,13 @@ def team_view(manager, service, sid, failures):
             "members": members, "states": states, "leader": manager.get_leader_window_id(run_id=key) or "",
             "origin": manager.origin_session(key) or "", "info": links.get(key, {}),
         }
-    return {"run_id": rid, "runs": runs, "progress": manager.get_team_progress(sid) if rid else None,
-            "failed": list(failures)}
+    snapshot = {"run_id": rid, "runs": runs, "progress": manager.get_team_progress(sid) if rid else None,
+                "failed": list(failures)}
+    # Additive, curated feature state. Existing clients keep their legacy fields.
+    from .presentation import project
+
+    snapshot["presentation"] = project(snapshot, sid)
+    return snapshot
 
 
 def management_view(manager, service, sid, failures, templates):

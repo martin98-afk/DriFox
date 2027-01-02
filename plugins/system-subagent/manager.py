@@ -271,6 +271,34 @@ class SubAgentTaskStore:
         rows = self._db.query(f"SELECT * FROM {self._table} WHERE task_id = ?", (task_id,))
         return self._row_to_task(rows[0]) if rows else None
 
+    def get_for_session(self, session_id, task_id):
+        """在读取归档日志前先以数据库中的会话归属做限制；不按任意 ID 查询。"""
+        if not self.ensure():
+            return None
+        rows = self._db.query(
+            f"SELECT * FROM {self._table} WHERE session_id=? AND task_id=?",
+            (session_id, task_id),
+        )
+        return self._row_to_task(rows[0]) if rows else None
+
+    def presentation_rows(self, session_id, threads):
+        """按归属获取最近 64 条展示记录，不解码日志、正文和执行器完整摘要。"""
+        if not self.ensure():
+            return []
+        source = f"{self._table} t"
+        status, thread = "t.status", "t.task_id"
+        if threads is not None and getattr(threads, "db", None) is self._db:
+            threads.ensure()
+            source += f" LEFT JOIN {threads.turns} a ON a.turn_id=t.task_id AND a.session_id=t.session_id"
+            status = "COALESCE(a.status,t.status)"
+            thread = "COALESCE(a.thread_id,t.task_id)"
+        return self._db.query(
+            f"SELECT t.task_id,t.agent_name,t.task_description,t.session_id,{status} AS status,"
+            f"{thread} AS thread_id FROM {source} WHERE t.session_id=? "
+            "ORDER BY t.updated_at DESC,t.task_id DESC LIMIT 64",
+            (session_id,),
+        )
+
     def status_rows(self, task_ids, threads, with_result):
         """按派发 ID 一次读取状态。跳过历史日志及流式片段，轮次状态优先于任务表。"""
         if not self.ensure():
@@ -484,6 +512,29 @@ def _inject_subagent_result(
             "event_id": str(task_id),
         }
     return bool(send(content, **send_kwargs))
+
+
+def task_presentation(task_id, snapshot, *, status="running", elapsed_seconds=0):
+    """稳定的子代理行 DTO；仅使用展示字段，与 UI 控件、执行器和存储无关。
+
+    旧 panel_events 快照字段保留；新前端使用相同投影，并按 task_id 去重。
+    thread_id 只用于呈现线程/历史关联，不替代任务身份或授权。
+    """
+    return {
+        "task_id": str(task_id),
+        "thread_id": str(snapshot.get("thread") or task_id),
+        "session_id": str(snapshot.get("session") or ""),
+        "agent_name": str(snapshot.get("agent") or ""),
+        "description": str(snapshot.get("description") or ""),
+        "model_name": str(snapshot.get("model") or ""),
+        "started_at": snapshot.get("started"),
+        "phase": str(snapshot.get("phase") or ""),
+        "phase_detail": str(snapshot.get("detail") or ""),
+        "tool_count": int(snapshot.get("tools") or 0),
+        "context": str(snapshot.get("context") or ""),
+        "status": str(status or "unknown"),
+        "elapsed_seconds": int(elapsed_seconds or 0),
+    }
 
 
 class PanelEvents:
@@ -1636,7 +1687,7 @@ class SubAgentManager:
                 summary = executor.get_summary() or {}
             except Exception as exc:
                 logger.debug(f"恢复子代理摘要失败 {task_id}: {exc}")
-        return {
+        data = {
             "agent": getattr(executor, "display_name", "") or getattr(executor, "agent_name", ""),
             "description": getattr(executor, "task_description", ""),
             "model": str(config.get("模型名称") or config.get("model") or ""),
@@ -1648,6 +1699,73 @@ class SubAgentManager:
             "tools": int(summary.get("tool_call_count") or 0),
             "context": str(summary.get("context_usage") or ""),
         }
+        data["presentation"] = task_presentation(
+            task_id, data, elapsed_seconds=summary.get("elapsed_seconds") or 0,
+        )
+        return data
+
+    def presentation(self, action, session_id, task_id=""):
+        """仅供持有当前 runtime 作用域的前端使用，永不以活跃窗口回退。
+
+        snapshot 返回当前任务及有限条已归档记录，logs/stop 均核验具体任务归属。
+        视图关闭只解除现有 panel_events 订阅；这里不拥有执行器生命周期。
+        """
+        parent = self._parent_session
+        if not isinstance(session_id, str) or not session_id or parent is None or not parent.owns(session_id):
+            raise PermissionError("会话不属于该子代理运行时")
+        if action == "snapshot":
+            if task_id:
+                raise ValueError("snapshot 不接受任务 ID")
+            self._sync_finished()
+            rows = {}
+            for tid, executor in tuple(self._running_tasks.items()):
+                if getattr(executor, "_task_session_id", "") != session_id:
+                    continue
+                if snapshot := self.task_snapshot(tid, progress=True):
+                    if snapshot["session"] == session_id:
+                        rows[tid] = snapshot["presentation"]
+            if self._task_store is not None:
+                for row in self._task_store.presentation_rows(session_id, self.thread_store):
+                    tid = row["task_id"]
+                    if tid not in rows:
+                        rows[tid] = task_presentation(tid, {
+                            "session": row["session_id"], "thread": row["thread_id"],
+                            "agent": row["agent_name"], "description": row["task_description"],
+                        }, status=row["status"])
+            for tid, row in reversed(tuple(self._finished_tasks.items())):
+                if tid in rows or len(rows) >= self._MAX_RUNNING_TASKS + 64 or row.get("session_id") != session_id:
+                    continue
+                rows[tid] = task_presentation(tid, {
+                    "session": session_id, "thread": self._task_thread_ids.get(tid),
+                    "agent": row.get("display_name") or row.get("agent_name"),
+                    "description": row.get("task_description"),
+                    "tools": row.get("tool_call_count"),
+                }, status="error" if row.get("error") else "finished", elapsed_seconds=row.get("elapsed_seconds"))
+            return {"session_id": session_id, "tasks": list(rows.values())}
+
+        if action not in ("logs", "stop") or not isinstance(task_id, str) or not task_id:
+            raise ValueError("未知子代理呈现操作或缺少任务 ID")
+        executor = self._running_tasks.get(task_id)
+        if executor is not None and getattr(executor, "_task_session_id", "") != session_id:
+            raise PermissionError("任务不属于该会话")
+        if action == "stop":
+            # 只取消此会话内仍在运行的确切任务；不能借 thread_id 或旧会话操控。
+            if executor is None:
+                return {"accepted": False}
+            stopped = self.stop_task(task_id)
+            return {"accepted": stopped is not None, "task": stopped["presentation"] if stopped else None}
+
+        # 先限制数据库查询的归属，再加载日志；不要调用不带作用域的 get_task_logs。
+        if self._task_store is not None:
+            self._sync_finished()
+            if row := self._task_store.get_for_session(session_id, task_id):
+                return self._stored_task(task_id, row)
+        row = self._finished_tasks.get(task_id)
+        if executor is not None or row is not None and row.get("session_id") == session_id:
+            data = self._memory_task(task_id, with_log=True)
+            if data.get("session_id") == session_id:
+                return data
+        return {"found": False, "status": "unknown", "summary": {}, "logs": []}
 
     def running_snapshot(self):
         return {key: info for key in list(self._running_tasks) if (info := self.task_snapshot(key))}

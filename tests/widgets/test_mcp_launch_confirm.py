@@ -254,3 +254,64 @@ async def test_worker_consent_uses_remote_callback_without_local_frontend(monkey
     monkeypatch.setattr(dependencies, "dispatch", SimpleNamespace(frontend_attached=lambda: False))
     assert await MCPClientManager._ask_launch_consent("fixture", ["python", "test.py"], "fixture") == "deny"
     assert receipts == [("fixture", ["python", "test.py"], "fixture")] and cancelled == [True]
+
+
+def test_neutral_consent_route_preserves_user_callback_and_cancellation(monkeypatch):
+    from plugins.interaction_service import consent
+
+    seen = []
+    closed = []
+
+    def frontend(name, argv, source, done):
+        seen.append((name, argv, source))
+        done("deny")
+        return lambda: closed.append(True)
+
+    choices = []
+    monkeypatch.setattr(consent, "_frontend_consent", frontend)
+    cancel = consent.mcp_launch_consent("fixture", ["node", "fixture.js"], "fixture", choices.append)
+    assert seen == [("fixture", ["node", "fixture.js"], "fixture")]
+    assert choices == ["deny"]
+    cancel()
+    assert closed == [True]
+
+
+@pytest.mark.asyncio
+async def test_neutral_consent_missing_frontend_denies_launch(monkeypatch):
+    from types import SimpleNamespace
+    from plugins.interaction_service import consent
+    from plugins.tool_backend import dependencies
+    from plugins.tool_backend.toolkit.mcp_tools import MCPClientManager
+
+    monkeypatch.setattr(consent, "_frontend_consent", None)
+    monkeypatch.setattr(dependencies, "mcp_launch_consent", consent.mcp_launch_consent)
+    monkeypatch.setattr(dependencies, "dispatch", SimpleNamespace(frontend_attached=lambda: False))
+    with pytest.raises(PermissionError, match="未提供 MCP 启动确认能力"):
+        await MCPClientManager._ask_launch_consent("fixture", ["node", "fixture.js"], "fixture")
+
+
+def test_neutral_route_resolves_desktop_provider_and_requires_button(qapp, monkeypatch):
+    from plugins.interaction_service import consent
+    from plugins.qt_frontend import frontend
+
+    parent = QWidget()
+    bridge = mcp_confirm_bar._ConfirmBridge(qapp)
+    monkeypatch.setattr(TabManagerWindow, "get_instance", lambda: parent)
+    monkeypatch.setattr(mcp_confirm_bar, "_bridge", bridge)
+    monkeypatch.setattr(frontend, "available", lambda: True)
+    choices = []
+    try:
+        cancel = consent.mcp_launch_consent("fixture", ["node", "fixture.js"], "fixture", choices.append)
+        assert callable(cancel)
+        qapp.processEvents()
+        bar, = bridge._bars.values()
+        assert choices == []
+        deny = next(button for button in bar.findChildren(PushButton) if button.text() == "本次拒绝")
+        deny.click()
+        qapp.processEvents()
+        assert choices == ["deny"] and not bridge._bars
+        assert not cancel()
+    finally:
+        parent.close()
+        bridge.deleteLater()
+        qapp.processEvents()

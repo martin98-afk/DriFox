@@ -342,6 +342,7 @@ def test_scaffold_registers_at_requested_location(qapp, tmp_path, position, mode
     info = PluginManager.get_instance()._scan_one_plugin_dir(root, "user", activate=False)
     assert info and not info.load_blocked and not info.manifest_warnings
     assert info.manifest["capabilities"] == ["ui.slots"]
+    assert info.manifest["frontends"] == ["pyqt5"]
     registry = UIPluginRegistry()
     try:
         assert registry.load_plugin(name, root)
@@ -474,3 +475,21 @@ assert handle.snapshot()["status"] == "disposed"
         [sys.executable, "-I", "-c", script, str(kit)], cwd=tmp_path, capture_output=True, text=True, timeout=20
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_canonical_scaffold_and_static_preview(qapp, tmp_path):
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    root = tmp_path / "canonical-card"
+    out = _run(UI / "scripts/scaffold_ui.py", root, "--title", "规范目录",
+               "--position", "right", "--canonical")
+    assert out.returncode == 0, out.stderr
+    assert (root / "ui/pyqt5/__init__.py").is_file()
+    assert not (root / "ui/__init__.py").exists()
+    check = _run(UI / "scripts/preview_ui.py", root, "--check-only")
+    assert check.returncode == 0, check.stderr
+    registry = UIPluginRegistry()
+    try:
+        assert registry.load_plugin(root.name, root)
+        assert registry.get_floating_cards()[root.name].title == "规范目录"
+    finally:
+        registry.unload_plugin(root.name)

@@ -716,6 +716,8 @@ function renderDrawer() {
             addKv(kv, '支持平台', platText);
         }
     }
+    if (p.frontends && p.frontends.length) addKv(kv, '支持前端', p.frontends.join(' / '));
+    if (p.frontend_reason) addKv(kv, '当前前端', p.frontend_reason, p.frontend_ok === false);
     if (p.license) addKv(kv, 'License', p.license);
     if (p.tags && p.tags.length) addKv(kv, '标签', tagChips(p.tags));
     if (p.downloads != null) addKv(kv, '下载量', formatExact(p.downloads) + ' 次下载');
@@ -809,7 +811,7 @@ function renderDrawer() {
         drawerProg = progressBlock(p);
         foot.insertBefore(drawerProg.node, foot.firstChild);
     } else if (!p.plat_ok) {
-        const b = kit.button(p.version_ok ? '当前平台不支持' : '版本过低', { size: 'sm', disabled: true });
+        const b = kit.button(!p.version_ok ? '版本过低' : p.platform_ok === false ? '当前平台不支持' : '当前前端不支持', { size: 'sm', disabled: true });
         if (p.plat_reason) b.title = p.plat_reason;
         foot.appendChild(b);
     } else if (p.has_update) {
@@ -1202,7 +1204,7 @@ function cardNode(p) {
             }
         };
     } else if (!p.plat_ok) {
-        foot.appendChild(el('span', 'mk-ok off', p.version_ok ? '当前平台不支持' : '版本过低'));
+        foot.appendChild(el('span', 'mk-ok off', !p.version_ok ? '版本过低' : p.platform_ok === false ? '当前平台不支持' : '当前前端不支持'));
         const b = kit.button('安装', { size: 'sm', disabled: true });
         if (p.plat_reason) b.title = p.plat_reason;
         b.classList.add('mk-act');
@@ -1227,6 +1229,7 @@ function cardNode(p) {
         foot.appendChild(folder);
         card.appendChild(foot);
     } else {
+        if (p.frontend_partial) foot.appendChild(el('span', 'mk-ok', '后端可用'));
         const checking = !!p._checking_install;
         const b = kit.button(checking ? '核实中…' : '安装', {
             size: 'sm',
@@ -1252,7 +1255,7 @@ function syncGrid(grid, plugins) {
         const sig = JSON.stringify([
             state.query, p.name, p.display, p.author, p.version, p.downloads, p.description,
             (p.tags || []).slice(0, 2), p.status, p.busy, p.cancellable, p.plat_ok, p.version_ok,
-            p.plat_reason, p.has_update, p.installed, p._checking_install, p.initial, p.color,
+            p.plat_reason, p.frontend_partial, p.frontend_reason, p.has_update, p.installed, p._checking_install, p.initial, p.color,
         ]);
         let card = grid.children[index++];
         if (!card || card._sig !== sig) {

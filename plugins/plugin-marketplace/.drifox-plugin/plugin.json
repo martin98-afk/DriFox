@@ -28,10 +28,12 @@
         "plugin.control",
         "plugin.reload_components",
         "service.extension_host:manager",
+        "service.foundation:frontend_compat",
         "service.extension_host:permission_review",
         "service.extension_host:plugin_management",
         "service.tool_service:process_registry"
     ],
+    "frontends": ["pyqt5"],
     "components": {
         "ui": true,
         "tools": true

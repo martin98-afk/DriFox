@@ -6,6 +6,7 @@
   "version": "0.4.0",
   "type": "system",
   "api_version": 2,
+  "frontends": ["pyqt5"],
   "components": {"ui": true},
   "capabilities": ["ui.slots", "ui.events", "plugin.config.read", "plugin.config.write", "runtime.turn.metrics", "runtime.turn.subscribe", "runtime.session.metrics"],
   "config_schema": {

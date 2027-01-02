@@ -11,6 +11,7 @@
   "license": "GPL-3.0-or-later",
   "type": "system",
   "api_version": 2,
+  "frontends": ["pyqt5"],
   "components": {
     "ui": true,
     "tools": true

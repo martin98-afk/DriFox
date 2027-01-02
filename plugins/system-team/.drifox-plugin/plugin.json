@@ -17,10 +17,12 @@
   "license": "GPL-3.0-or-later",
   "type": "system",
   "api_version": 2,
+  "frontends": ["pyqt5"],
   "components": {
     "tools": true,
     "hooks": true,
-    "ui": true
+    "ui": true,
+    "services": true
   },
   "config_schema": {
     "title": "智能体团队",
@@ -33,6 +35,14 @@
         "description": "开启后显示输入框的团队入口，并为智能体提供团队工具和组队指引。关闭不会删除已有团队和会话。"
       }
     ]
+  },
+  "service_contracts": {
+    "service.system-team:presentation": {
+      "summary": "将经过授权的团队快照投影为前端无关的只读数据",
+      "surfaces": ["ui"],
+      "version": 1,
+      "signature": "(action, *, snapshot=None, session_id='')"
+    }
   },
   "capabilities": [
     "plugin.config.read",
@@ -52,6 +62,7 @@
     "team.spawn",
     "conversation.activity",
     "action.queue",
-    "service.session_service:action_queue"
+    "service.session_service:action_queue",
+    "service.system-team:presentation"
   ]
 }

@@ -31,7 +31,7 @@
     "service.extension_host:plugin_management",
     "service.extension_host:roots",
     "service.extension_host:tool_preflight",
-    "service.qt_frontend:mcp_launch_consent",
+    "service.interaction_service:mcp_launch_consent",
     "service.foundation:dispatch",
     "service.foundation:event_bus",
     "service.foundation:events",

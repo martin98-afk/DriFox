@@ -6,6 +6,7 @@ import importlib.util
 import sys
 from contextlib import ExitStack
 from dataclasses import dataclass
+from pathlib import Path
 
 from loguru import logger
 
@@ -70,7 +71,7 @@ def load(registry, name, path, spec, entry_code, previous):
             module = importlib.util.module_from_spec(spec)
             if sys.modules.setdefault(spec.name, module) is not module:
                 raise RuntimeError("候选 UI 模块名被占用")
-            bind_ui_webview_imports(module, path / "ui", owner=name)
+            bind_ui_webview_imports(module, Path(spec.origin).parent, owner=name)
             execute_entry(entry_code, module)
             if callable(getattr(module, "unload_ui", None)):
                 raise ValueError("事务布局不接受独立 unload_ui；组件资源应跟随布局生命周期")

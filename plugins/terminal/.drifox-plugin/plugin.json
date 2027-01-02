@@ -15,6 +15,7 @@
     "type": "user",
     "reload_paths": {"drifox_terminal": ["ui", "tools"]},
     "module_prefixes": ["drifox_terminal.shell", "drifox_terminal.tasks"],
+    "frontends": ["pyqt5"],
     "components": {
         "ui": true,
         "tools": true

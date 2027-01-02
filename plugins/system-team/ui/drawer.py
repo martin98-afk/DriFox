@@ -1,6 +1,7 @@
 """团队会话与发起会话共用输入区的一个抽屉位置。"""
 
 from collections import Counter
+from importlib import import_module
 
 from PyQt5 import sip
 from PyQt5.QtCore import QEvent, QRect, QSize, Qt, QTimer
@@ -25,6 +26,9 @@ from drifox_zero.sdk import get_unified_font
 from drifox_zero.sdk import scale_font_size
 from drifox_zero.sdk import stable_text_hue as _stable_text_hue
 from drifox_zero.sdk import Member, TeamMemberTray
+
+
+_presentation = import_module("plugins.system-team.services.presentation")
 
 
 def session_id(window):
@@ -80,7 +84,7 @@ class MemberDrawer(TeamMemberTray):
     def _progress(self):
         if not self.current:
             return
-        counts = self.controller._view(self.current).get("progress")
+        counts = self.controller._projected_view(self.current).get("progress")
         if not counts or counts["run_id"] != self.team_id:
             return
         total, done, blocked = counts["total"], counts["completed"], counts["blocked"]
@@ -448,24 +452,27 @@ class TeamDrawers:
 
         current.backend.query_team_view(sid, settled)
 
+    def _projected_view(self, sid):
+        snapshot = self._view(sid)
+        view = snapshot.get("presentation")
+        if (isinstance(view, dict) and view.get("session_id") == sid
+                and view.get("version") == _presentation.VERSION
+                and view.get("feature_id") == _presentation.FEATURE_ID):
+            return view
+        # Older Worker remains usable without any additional IPC. Do not use a
+        # stale typed view as an authorization source or call a service on Qt.
+        if isinstance(view, dict) and view.get("session_id") != sid:
+            return _presentation.project({}, sid)
+        return _presentation.project(snapshot, sid)
+
     def _member_run_id(self, sid):
-        return self._view(sid).get("run_id", "")
+        return self._projected_view(sid).get("run_id", "")
 
     def _member_rows(self, run):
-        records = run.get("members", ())
-        states = run.get("states", {})
-        counts = Counter(str(m.get("agent_name") or "") for m in records)
-        members = []
-        for m in sorted(records, key=lambda x: str(x.get("agent_name") or "") != "leader"):
-            role = str(m.get("agent_name") or "")
-            mid = str(m.get("window_id") or "")
-            if role and mid:
-                name = role if counts[role] == 1 else f"{role} · {mid[:6]}"
-                members.append(Member(window_id=mid, role=role, name=name, state=states.get(mid, "idle")))
-        return tuple(members)
+        return tuple(Member(**row) for row in _presentation.member_rows(run))
 
     def _origin_session(self, rid):
-        return self._snapshot.get("runs", {}).get(rid, {}).get("origin", "")
+        return self._projected_view(self._sid).get("runs", {}).get(rid, {}).get("origin", "")
 
     def return_action(self, rid):
         sid = self._origin_session(rid)
@@ -500,13 +507,10 @@ class TeamDrawers:
         if self._member_run_id(cur_sid) == rid:
             self.host._show_conversation_view()
             return True
-        run = self._view(cur_sid).get("runs", {}).get(rid, {})
+        run = self._projected_view(cur_sid).get("runs", {}).get(rid, {})
         if not cur_sid or run.get("origin") != cur_sid or self._member_run_id(cur_sid):
             return False
-        members = [str(m["window_id"]) for m in run.get("members", ())]
-        leader = run.get("leader")
-        if leader not in members:
-            leader = members[0] if members else ""
+        leader = run.get("entry_member")
         if not leader:
             return False
         try:
@@ -542,14 +546,14 @@ class TeamDrawers:
         if cur_sid and (changed or not self._refresh.isActive()):
             self._refresh.start()
             self._refresh_view(current, cur_sid)
-        view = self._view(cur_sid)
+        view = self._projected_view(cur_sid)
         rid = view.get("run_id", "")
         if rid:
             if self.members is None or sip.isdeleted(self.members):
                 self.members = MemberDrawer(self)
             tray = self.members
             run = view.get("runs", {}).get(rid, {})
-            rows = self._member_rows(run)
+            rows = tuple(Member(**row) for row in run.get("members", ()))
             if not rows:
                 return None
             tray.pinned_window_id = run.get("leader", "")
@@ -559,44 +563,12 @@ class TeamDrawers:
             if tray.parentWidget() is current._composer_tray:
                 current._composer_tray._sync_visibility()
             return tray
-        runs = {}
-        for run, row in view.get("runs", {}).items():
-            info = dict(row.get("info") or {})
-            member_ids = [str(m["window_id"]) for m in row.get("members", ())]
-            if not member_ids and not info.get("reply"):
-                continue
-            states = set(row.get("states", {}).values())
-            state = next(
-                (
-                    v
-                    for k, v in (
-                        ("question", "待确认"),
-                        ("error", "出错"),
-                        ("streaming", "执行中"),
-                        ("thinking", "思考中"),
-                    )
-                    if k in states
-                ),
-                None,
-            )
-            leader = row.get("leader", "")
-            if leader not in member_ids:
-                leader = ""
-            info.update(
-                number="#" + (leader[-4:] if leader else run[:6]),
-                count=len(member_ids),
-                leader=leader,
-                urgent=state in ("待确认", "出错"),
-                state=state or ("已关闭" if not member_ids else "已回复" if info.get("reply") else "空闲"),
-            )
-            runs[run] = info
+        runs = _presentation.origin_rows(view)
         if not runs:
             return None
         if self.origin is None or sip.isdeleted(self.origin):
             self.origin = OriginDrawer(self)
-        self.origin.bind(
-            cur_sid, dict(sorted(runs.items(), key=lambda row: (not row[1]["urgent"], not row[1]["count"])))
-        )
+        self.origin.bind(cur_sid, runs)
         return self.origin
 
     def release(self):

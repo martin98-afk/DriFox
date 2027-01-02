@@ -58,8 +58,9 @@ def register_ui(registry):
         icon_path=str(icons / "icon_dark.svg"),
         icon_light_path=str(icons / "icon.svg"),
         tooltip="智能体团队 · 选择团队并进入队长会话",
-        metadata={"inline_label": "团队", "recipient_label": "离开团队"},
+        metadata={"inline_label": "团队", "recipient_label": "离开团队", "feature_id": "team.members", "frontend": "pyqt5"},
         position="start",
         on_click=_open_team,
     )
-    slots("register", slot="drawer:composer", entry_id="system-team", payload=_factory)
+    slots("register", slot="drawer:composer", entry_id="system-team", payload=_factory,
+          metadata={"feature_id": "team.members", "frontend": "pyqt5"})

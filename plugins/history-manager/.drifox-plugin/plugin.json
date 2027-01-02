@@ -36,6 +36,7 @@
     "conversation.activity",
     "service.extension_host:plugin_config_store"
   ],
+  "frontends": ["pyqt5"],
   "components": {
     "ui": true
   }

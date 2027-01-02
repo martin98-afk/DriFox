@@ -14,16 +14,17 @@ from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 from tools.eol_guard import write_text_keep_eol as write
 
 
-@pytest.fixture
-def isolated(tmp_path, qtbot):
+@pytest.fixture(params=["legacy", "canonical"])
+def isolated(tmp_path, qtbot, request):
     name = "isolated"
     path = tmp_path / name
     (path / ".drifox-plugin").mkdir(parents=True)
-    (path / "ui").mkdir()
+    ui = path / "ui" / "pyqt5" if request.param == "canonical" else path / "ui"
+    ui.mkdir(parents=True)
     write(path / ".drifox-plugin/plugin.json", json.dumps({"ui_process": {"cards": [{"id": name}], "lazy": True}}))
     mark = tmp_path / "input"
     write(
-        path / "ui/__init__.py",
+        ui / "__init__.py",
         f"""
 import os
 from pathlib import Path

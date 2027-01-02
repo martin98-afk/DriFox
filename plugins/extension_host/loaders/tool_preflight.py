@@ -570,7 +570,7 @@ def prepare_changes(events, *, ui: bool = False, ui_root: Path | None = None, pa
                 if not path.is_relative_to(ui_root) or ".." in path.parts:
                     continue
                 child = path != ui_root / "__init__.py"
-            elif path.name != "__init__.py" or path.parent.name != "ui":
+            elif path.name != "__init__.py" or not (path.parent.name == "ui" or (path.parent.name == "pyqt5" and path.parent.parent.name == "ui")):
                 continue
         elif path.parent.name == "tools" and path.name.startswith("_") and not path.name.startswith("__"):
             child = True
@@ -624,7 +624,7 @@ def take_code(path: Path, source: str) -> CodeType | None:
         item = _pending.pop(path, None)
     if not isinstance(item, _Prepared) or item.expires < time.monotonic() or item.source != source:
         return None
-    if path.parent.name == "ui":
+    if path.parent.name == "ui" or (path.parent.name == "pyqt5" and path.parent.parent.name == "ui"):
         _ast_guard.remember_analysis(source, ("register_ui",), item.analysis, live=True)
     else:
         _ast_guard.remember_analysis(source, ("register",), item.analysis)
@@ -643,9 +643,10 @@ def prepare_ui_startup(directories) -> None:
         for directory in directories:
             if batch is not None and batch.is_set():
                 return
-            folder = directory / "ui"
-            entry = folder / "__init__.py"
             try:
+                from ..dependencies import frontend_compat
+                folder = frontend_compat.pyqt5_directory(directory)
+                entry = folder / "__init__.py"
                 if folder.is_symlink() or folder.is_junction() or not entry.is_file() or entry.is_symlink():
                     continue
                 folders.append(folder)

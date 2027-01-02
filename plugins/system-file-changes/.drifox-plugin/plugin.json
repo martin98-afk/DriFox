@@ -23,6 +23,7 @@
     "service.session_service:session_directory",
     "service.tool_service:file_changes"
   ],
+  "frontends": ["pyqt5"],
   "components": {
     "ui": true
   }

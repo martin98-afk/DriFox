@@ -5,10 +5,12 @@ def register_system(services):
     if services.surface == "runtime":
         from drifox_zero.loaders.registration import publish
         from ..entries import available, launch
+        from ..consent import mcp_launch_consent
 
         publish(services)
         services.provide("launch", launch)
         services.provide("available", available)
+        services.provide("mcp_launch_consent", mcp_launch_consent)
         return
 
     from ..routes import browser, document

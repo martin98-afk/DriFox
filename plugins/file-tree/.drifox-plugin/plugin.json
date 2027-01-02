@@ -15,6 +15,7 @@
     "homepage": "https://github.com/martin98-afk/DriFox",
     "license": "GPL-3.0-or-later",
     "type": "user",
+    "frontends": ["pyqt5"],
     "components": {
         "ui": true
     },

@@ -23,6 +23,7 @@
     "input.subscribe",
     "input.suggest"
   ],
+  "frontends": ["pyqt5"],
   "components": {"ui": true},
   "config_schema": {
     "title": "追问推荐设置",

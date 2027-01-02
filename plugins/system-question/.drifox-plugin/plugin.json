@@ -26,6 +26,7 @@
     "session.read",
     "service.qt_frontend:registry"
   ],
+  "frontends": ["pyqt5"],
   "components": {
     "tools": true,
     "ui": true
