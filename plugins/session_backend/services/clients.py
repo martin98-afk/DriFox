@@ -228,6 +228,13 @@ def _commit_shared_project(manager, previous_sid, expected_run, project):
     return True
 
 
+def _commit_legacy_shared_project(manager, previous_sid, team, project):
+    if not manager.is_team_member(previous_sid, team) or manager.get_member_run_id(previous_sid, team):
+        return False
+    manager.set_team_project(project, team_name=team)
+    return True
+
+
 def _prepare_new_session_scope(backend, sid, setup):
     from pathlib import Path
 
@@ -823,6 +830,32 @@ class Client:
             return set_session_model(backend, *args, **kwargs)
         if name == "sync_startup_workdir":
             return _sync_startup_workdir(backend, *args)
+        if name == "apply_shared_project":
+            from ..dependencies import teams
+
+            sid, previous, project, group = args
+            manager = teams()
+            run, team = group["run"], group["team"]
+            session = backend.get_current_session()
+            if (session is None or session.session_id != sid or session.is_temp
+                    or backend.current_project != previous or not manager.is_team_member(sid, team)
+                    or manager.get_member_run_id(sid, team) != run):
+                return None
+            current = manager.get_project_for_run_id(run, team_name=team) if run else manager.get_team_project(team)
+            if current != project:
+                return None
+            resources = backend.tool_resources
+            if resources is None:
+                return None
+            backend._current_project = project
+            resources.set_current_project(project)
+            try:
+                receipt = _sync_startup_workdir(backend, project, sid, None)
+            except Exception:
+                backend._current_project = previous
+                resources.set_current_project(previous)
+                raise
+            return receipt
         if name == "select":
             # 旁听时只保留 set_current_session 已建立的订阅，不能再 attach_runner 抢走后台队列。
             if args and self._background_runner(args[0]) is not None:
@@ -847,10 +880,17 @@ class Client:
                 backend.history_manager.release_messages_except(set(ids))
             result = {"agent": agent, "session_ids": ids, "old_pinned": backend._is_session_pinned(setup["previous_sid"])}
             if scope is not None:
-                if run := setup.get("shared_project_run"):
+                run = setup.get("shared_project_run")
+                team = setup.get("shared_project_team")
+                if run or team:
                     from ..dependencies import teams
 
-                    _commit_shared_project(teams(), setup["previous_sid"], run, scope["project"])
+                    manager = teams()
+                    previous = setup["previous_sid"]
+                    if run and _commit_shared_project(manager, previous, run, scope["project"]):
+                        scope["shared_project"] = {"run": run, "team": team or "default"}
+                    elif not run and _commit_legacy_shared_project(manager, previous, team, scope["project"]):
+                        scope["shared_project"] = {"run": "", "team": team}
                 if current := backend.get_current_session(sid):
                     backend.trigger_session_start_hook(current)
                 record = backend.get_agent(agent)

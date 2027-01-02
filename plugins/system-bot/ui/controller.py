@@ -332,7 +332,7 @@ class Controller(QObject):
             members = [b for b in members if b["id"] in pending]
         configs = {}
         participants = []
-        workspace = self.api._workspaces_locked().get("current") or ""
+        workspace = self.api._published_workspace()
         room_folder = target.get("workDir") if "members" in target else ""
         skill_cache = {}
         for bot in members:

@@ -1145,6 +1145,16 @@ class Services:
         self._save_locked()
         return {"deleted": task_id}
 
+    def _published_workspace(self) -> str:
+        from drifox_zero.sdk import caps_for
+
+        try:
+            getter = caps_for("workdir.read", plugin=PLUGIN_NAME, surface="ui")
+            return str(getter(published_only=True) or "") if callable(getter) else ""
+        except Exception as error:  # noqa: BLE001
+            logger.debug("[DriFox Bot] 读取当前工作目录失败：{}", error)
+            return ""
+
     def _workspaces_locked(self) -> dict[str, Any]:
         current = ""
         projects: list[dict[str, Any]] = []

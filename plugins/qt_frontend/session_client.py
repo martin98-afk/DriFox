@@ -284,6 +284,9 @@ class SessionClient(QObject):
     set_session_model = partialmethod(_send, "set_session_model")
     bind_ui_session = partialmethod(_send, "select")
 
+    def apply_shared_project_async(self, sid, previous, project, group, settled):
+        return self._transport.command(self._key, "submit_shared_project", settled, sid, previous, project, group)
+
     def bind_ui_session_async(self, sid, session, settled, **options):
         self.__dict__.pop("_activation_projection", None)
         return self._transport.command(self._key, "submit_select_session", settled, sid, session, **options)

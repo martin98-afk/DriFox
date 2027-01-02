@@ -500,6 +500,44 @@ class ProjectMixin(ConversationHost):
             logger.warning(f"[MainWidget] 获取项目根目录异常: {e}")
         return root_dir_map
 
+    def _notify_shared_project_receivers(self, previous, project, group):
+        for view in window_registry.alive_window_instances():
+            if view is self:
+                continue
+            state = view.__dict__
+            if (state.get("_is_destroyed") or state.get("_is_temp_scope") or not state.get("_team_agent_name")
+                    or state.get("_current_project") != previous
+                    or (state.get("_team_run_id") or "") != group["run"]
+                    or (state.get("_team_name") or "default") != group["team"]):
+                continue
+            view._receive_shared_project(previous, project, group)
+
+    def _receive_shared_project(self, previous, project, group):
+        sid = self._current_session_id
+        submit = getattr(self.backend, "apply_shared_project_async", None)
+        if not sid or not callable(submit):
+            return
+
+        def settled(projection, error):
+            if (error is not None or not projection or self.__dict__.get("_is_destroyed")
+                    or self._current_session_id != sid or self._current_project != previous):
+                return
+            workdir = projection["workdir"]
+            self._current_project = project
+            self._current_workdir[project] = workdir
+            self._last_synced_wd_key = (project, workdir)
+            self._project_label.setText(project)
+            self._invalidate_welcome_card()
+            self._update_branch(workspace_roots=projection["workspace_roots"])
+            self._push_workbench_project(project, workdir)
+            self._publish_project_changed(project, workdir)
+            if self._history_popup_card is not None:
+                self._history_popup_card.set_current_project(project)
+                self._notify_history_data_changed()
+            _refresh_project_icon(self, project)
+
+        submit(sid, previous, project, group, settled)
+
     def _apply_team_project(self, project: str):
         """团队级项目同步接收方：应用同团队其他成员广播的项目切换
 
@@ -667,9 +705,7 @@ class ProjectMixin(ConversationHost):
     def _on_project_selected(self, project: str):
         """切换到选中的项目"""
         # 团队 run 随新建请求送往执行端，由原成员归属复核后写共享项目。
-        if (not self.__dict__.get("_team_agent_name") or self.__dict__.get("_team_run_id")) and callable(
-            getattr(self.backend, "bind_ui_session_async", None)
-        ):
+        if callable(getattr(self.backend, "bind_ui_session_async", None)):
             tm = TabManagerWindow.get_instance()
             if tm is not None and tm.get_current_window() is self:
                 self._collapse_project_selector_panel()

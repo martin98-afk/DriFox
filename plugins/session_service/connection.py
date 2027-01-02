@@ -425,6 +425,7 @@ class SessionViews:
             single_result = name in (
                 "activate_history", "is_session_pinned", "team_view_snapshot", "team_management_snapshot",
                 "workspace_team_scope", "create_session", "select", "session_todos", "sync_startup_workdir",
+                "apply_shared_project",
             )
 
             def complete(reply):
@@ -597,6 +598,9 @@ class SessionViews:
             client["history_activation_generation"] = generation
             kwargs["generation"] = generation
             return self._request("command", token, "activate_history", payload, kwargs, settled=settled)
+        if name == "submit_shared_project":
+            settled, *payload = args
+            return self._request("command", token, "apply_shared_project", payload, kwargs, settled=settled)
         if name == "submit_startup_workdir":
             settled, *payload = args
             return self._request("command", token, "sync_startup_workdir", payload, kwargs, settled=settled)

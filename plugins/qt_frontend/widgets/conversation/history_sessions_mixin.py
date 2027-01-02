@@ -412,8 +412,10 @@ class HistorySessionMixin(ConversationHost):
                         view._store_window_model_for_session(session, persist=False)
                         setup.update(project=project or "默认项目", temporary=temporary,
                                      workdir_hint=view._current_workdir.get(project), model=session.metadata.get("model"))
-                        if not temporary and project != view._current_project and view.__dict__.get("_team_run_id"):
-                            setup["shared_project_run"] = view._team_run_id
+                        if (not temporary and project != view._current_project
+                                and view.__dict__.get("_team_agent_name")):
+                            setup["shared_project_run"] = view.__dict__.get("_team_run_id") or ""
+                            setup["shared_project_team"] = view.__dict__.get("_team_name") or "default"
                     async_bind(session.session_id, session, selected, new_session_setup=setup)
                 except Exception as exc:
                     if live_view() is not None:
@@ -601,6 +603,8 @@ class HistorySessionMixin(ConversationHost):
             if self._history_popup_card is not None:
                 self._history_popup_card.set_current_project(project)
             _refresh_project_icon(self, project)
+            if group := projection.get("shared_project"):
+                self._notify_shared_project_receivers(previous, project, group)
 
     def _release_inactive_session_messages(self):
         """释放非活跃会话在 HistoryManager 中的消息数据。

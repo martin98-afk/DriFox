@@ -4,12 +4,12 @@
 from __future__ import annotations
 
 import json
-from threading import Event
+from threading import Event, Thread
 from typing import Any, Dict, List, Optional
 
 from drifox_zero.sdk import use
 from loguru import logger
-from PyQt5.QtCore import QObject, QTimer
+from PyQt5.QtCore import QObject, Qt, QTimer, pyqtSignal
 
 
 ui_window_services = use("service.qt_frontend:window_services")
@@ -18,6 +18,13 @@ SERVICE_KEY = "subagent"
 _PLUGIN_NAME = "system-subagent"
 _RUNTIME = "service.system-subagent:runtime"
 _HEARTBEAT_MS = 1000
+
+
+def _remote_runtime():
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+
+    node = CapabilityRegistry.get_instance().process_pool
+    return node is not None and any(node.imports(_RUNTIME, side) for side in ("runtime", "ui"))
 
 
 def _alive(widget: Any) -> bool:
@@ -115,11 +122,15 @@ class _WindowFacade:
 class SubAgentHost(QObject):
     """订阅各窗口所属连接的任务事件。"""
 
+    _remote_ready = pyqtSignal(str, object, object, object)
+
     def __init__(self, registry: Any, parent: Optional[QObject] = None):
         super().__init__(parent)
         self._registry = registry
         self._bindings: Dict[str, _WindowBinding] = {}
         self._services = None
+        self._pending_bindings = {}
+        self._remote_ready.connect(self._finish_remote_binding, Qt.ConnectionType.QueuedConnection)
         self._heartbeat = QTimer(self)
         self._heartbeat.setInterval(_HEARTBEAT_MS)
         self._heartbeat.timeout.connect(self._sync_windows)
@@ -133,6 +144,7 @@ class SubAgentHost(QObject):
 
     def stop(self) -> None:
         self._heartbeat.stop()
+        self._pending_bindings.clear()
         for binding in list(self._bindings.values()):
             self._teardown(binding)
         self._bindings.clear()
@@ -156,6 +168,44 @@ class SubAgentHost(QObject):
         return pool_for(surface="ui", host=mw, plugin=_PLUGIN_NAME)
 
     def _attach(self, window_id: str, mw: Any) -> None:
+        if not _remote_runtime():
+            if binding := self._prepare_binding(window_id, mw):
+                self._install_binding(window_id, binding)
+            return
+        previous = self._pending_bindings.get(window_id)
+        if previous is not None and previous[0] is mw:
+            return
+        ticket = (mw, object())
+        self._pending_bindings[window_id] = ticket
+
+        def prepare():
+            binding, error = None, None
+            try:
+                binding = self._prepare_binding(window_id, mw)
+            except Exception as exc:
+                error = exc
+            try:
+                self._remote_ready.emit(window_id, ticket, binding, error)
+            except RuntimeError:
+                self._teardown(binding)
+
+        Thread(target=prepare, name="subagent-window-bind", daemon=True).start()
+
+    def _finish_remote_binding(self, window_id, ticket, binding, error):
+        if self._pending_bindings.get(window_id) is not ticket:
+            self._teardown(binding)
+            return
+        self._pending_bindings.pop(window_id)
+        mw = self._registry.chat_window_snapshot().get(window_id)
+        if not _alive(mw) or mw is not ticket[0] or binding is not None and binding.retired is not None and binding.retired.is_set():
+            self._teardown(binding)
+            return
+        if error is not None:
+            logger.warning(f"[system-subagent] 异步挂载窗口 {window_id} 失败: {error}")
+        elif binding is not None:
+            self._install_binding(window_id, binding)
+
+    def _prepare_binding(self, window_id: str, mw: Any):
         pool = self._build_pool(mw)
         if pool is None or _RUNTIME not in pool:
             return
@@ -199,6 +249,9 @@ class SubAgentHost(QObject):
                 binding.connections.append((signal, slot))
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[system-subagent] 信号连接失败: {e}")
+        return binding
+
+    def _install_binding(self, window_id: str, binding: _WindowBinding) -> None:
         self._bindings[window_id] = binding
         if self._services is not None:
             binding.facade = _WindowFacade(self, window_id)

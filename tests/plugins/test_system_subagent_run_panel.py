@@ -1320,3 +1320,32 @@ def test_bridge_projection_yields_and_rechecks_session(bridge_env, monkeypatch):
     bridge._resume_projection()
     assert not bridge._projection_tail
     project.assert_called_once()
+
+
+def test_remote_host_lookup_does_not_block_qt(fresh_registry, monkeypatch, qtbot):
+    from threading import Event, current_thread, main_thread
+
+    ui = importlib.import_module(f'{_PKG}.host')
+    widget = QObject()
+    fresh_registry._window_main_widgets['w1'] = widget
+    owner = ui.SubAgentHost(fresh_registry)
+    manager = _FakeManager()
+    release = Event()
+    threads = []
+
+    def lookup(wid):
+        threads.append(current_thread())
+        assert release.wait(0.5)
+        return manager
+
+    monkeypatch.setattr(ui, '_remote_runtime', lambda: True, raising=False)
+    monkeypatch.setattr(owner, '_build_pool', lambda host: {'service.system-subagent:runtime': lookup})
+    try:
+        owner._sync_windows()
+        assert 'w1' not in owner._bindings
+        release.set()
+        qtbot.waitUntil(lambda: 'w1' in owner._bindings)
+        assert threads and all(t is not main_thread() for t in threads)
+    finally:
+        release.set()
+        owner.stop()
