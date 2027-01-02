@@ -111,6 +111,76 @@ def test_backend_on_hook_finished_parses_and_checks_session_id(monkeypatch, qapp
     backend.cleanup()
 
 
+@pytest.mark.parametrize("foreground", [False, True])
+def test_session_start_does_not_create_empty_project_history(monkeypatch, qapp, tmp_path, foreground):
+    from types import SimpleNamespace
+
+    from plugins.hook_dispatch.core.hooks.hook_manager import HookManager
+    from plugins.session_backend.core.conversation.backend import ChatBackend
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
+    from plugins.storage_backend.utils.history_manager import HistoryManager
+
+    monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("LLM_SESSION_SQLITE", "0")
+    monkeypatch.setattr(SessionStore, "_instance", None)
+    monkeypatch.setattr(DatabaseManager, "_instance", None)
+    monkeypatch.setattr(SessionStore, "_start_background_maintenance", lambda *args: None)
+    backend = ChatBackend(window_id="late-project-hooks")
+    store = SessionStore(str(tmp_path))
+    try:
+        history = HistoryManager()
+        history._session_store = store
+        history._use_sqlite = True
+        backend._history_manager = history
+        callbacks = []
+
+        class CallbackReady(Exception):
+            pass
+
+        def capture(_, callback):
+            callbacks.append(callback)
+            raise CallbackReady
+
+        monkeypatch.setattr(HookManager, "set_on_finished_callback", capture)
+        with pytest.raises(CallbackReady):
+            backend.initialize(lambda: {})
+        finish = callbacks[0]
+        drafts = [_make_session(f"draft-{i}") for i in range(3)]
+        started, registered = _make_session("started"), _make_session("registered")
+        started.add_user_message("第一条问题")
+        assert history.save_session([], session_id=registered.session_id, project="团队项目", allow_empty=True)
+        sessions = {s.session_id: s for s in [*drafts, started, registered]}
+        monkeypatch.setattr(backend, "_session_by_id", sessions.get)
+        monkeypatch.setattr(backend, "get_current_session", lambda: sessions.get(backend._ui_session_id))
+        for i, session in enumerate(sessions.values()):
+            session.originating_project = f"项目-{i}"
+            sid = session.session_id
+            backend._ui_session_id = sid if foreground else f"next-project-{i}"
+            finish(f"__async__:SessionStart:{sid}", "启动上下文", True)
+            if foreground:
+                backend._session_runners[sid] = SimpleNamespace(session=session)
+                backend._ui_callbacks_wrapped["messages_updated"] = lambda *_: None
+                bridge = backend._make_service_bridge("messages_updated", sid)
+                backend._chat_engine = SimpleNamespace(_emit=lambda name, messages: bridge(messages))
+                try:
+                    backend._on_hook_messages_changed()
+                finally:
+                    backend._chat_engine = None
+                    backend._session_runners.pop(sid)
+
+        with backend._runner_persist_condition:
+            assert backend._runner_persist_condition.wait_for(lambda: not backend._runner_persist_worker_running, 5)
+        assert history.flush_for_exit()
+        assert all(session.messages[0]["_hook_event"] == "SessionStart" for session in drafts)
+        assert {row["session_id"] for row in history.get_history_list()} == {"started", "registered"}
+        for sid in ("started", "registered"):
+            assert store.session_repo.get(sid, full=True)["messages"][-1]["_hook_event"] == "SessionStart"
+    finally:
+        backend.cleanup()
+        store.close()
+
+
 # ──────────────────────────────────────────────
 # 行为级：on_hook_finished 校验逻辑（独立模拟）
 # ──────────────────────────────────────────────

@@ -464,6 +464,9 @@ class WebView(QWidget):
             self._zoom = float(factor)
             self._view.setPageZoom(self._zoom)
 
+    def setViewportResizePreview(self, enabled: bool) -> None:
+        self._view.setViewportResizePreview(enabled)
+
     def zoomFactor(self):
         return self._zoom
 

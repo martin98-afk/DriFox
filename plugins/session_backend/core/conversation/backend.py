@@ -2733,6 +2733,17 @@ class ChatBackend:
             if updated:
                 return
 
+            from .message_content import _is_hook_message, counts_as_session_input
+
+            # SessionStart 会经前台 messages_updated 或后台回补到这里。内部上下文
+            # 可以更新已有记录，但不能单独创建历史；持久投递仍可创建记录。
+            if all(
+                (message.get("role") == "system" or _is_hook_message(message))
+                and not (counts_as_session_input(message) or message.get("_delivery_id"))
+                for message in snapshot["messages"]
+            ):
+                return
+
             existing = None
             try:
                 existing = hm.get_session_by_session_id(sid, cache_messages=False)

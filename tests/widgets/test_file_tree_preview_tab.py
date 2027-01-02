@@ -126,3 +126,44 @@ def test_double_click_preview_falls_back_to_inline_without_capability(monkeypatc
     card._on_file_activated(str(path))
 
     assert fallback == [str(path)]
+
+
+def test_preview_tab_retains_background_during_viewport_resize(tmp_path, qtbot):
+    from plugins.qt_frontend.widgets.servo_view import servo_host_path
+
+    if servo_host_path() is None:
+        pytest.skip("需要 Servo 宿主")
+    cards = _load_ui()
+    card = cards.FileTreeCard()
+    qtbot.addWidget(card)
+    card.set_context(_ctx())
+    path = tmp_path / "resize.html"
+    path.write_text(
+        "<!doctype html><html><head><style>"
+        "html { background: #405060 }"
+        "@media (min-width: 580px) { html { background: #283848 } }"
+        "</style></head><body>Resize preview</body></html>",
+        encoding="utf-8",
+    )
+    page = cards.PreviewTabPage(card, str(path), "preview-resize")
+    qtbot.addWidget(page)
+    page.resize(530, 330)
+    page.show()
+    qtbot.waitUntil(lambda: page._page._md_web is not None, timeout=5000)
+    view = page._page._md_web._view
+
+    def edge_color():
+        image = view.grab().toImage()
+        return image.pixelColor(image.width() - 12, image.height() - 12).name()
+
+    narrow, wide = "#405060", "#283848"
+    qtbot.waitUntil(lambda: edge_color() == narrow, timeout=10000)
+    observed = []
+    view.framePresented.connect(lambda: observed.append(edge_color()))
+    for _ in range(2):
+        for width, height, before, after in ((650, 400, narrow, wide), (530, 330, wide, narrow)):
+            page.resize(width, height)
+            # 新 viewport 尚未绘制，窗口新出现的区域也应该沿用旧页面背景。
+            assert edge_color() == before
+            qtbot.waitUntil(lambda: edge_color() == after, timeout=5000)
+    assert observed and set(observed) <= {narrow, wide}

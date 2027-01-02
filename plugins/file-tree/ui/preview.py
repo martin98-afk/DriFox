@@ -4462,6 +4462,8 @@ class FilePreviewPage(QWidget):
             from drifox_zero.sdk import WebView
 
             web = WebView(self._md_stack)
+            if callable(enable_preview := getattr(web, "setViewportResizePreview", None)):
+                enable_preview(True)
             web.setAttribute(Qt.WA_TranslucentBackground, True)
             channel = QWebChannel(web)
             bridge = _MdLinkBridge(self, web)

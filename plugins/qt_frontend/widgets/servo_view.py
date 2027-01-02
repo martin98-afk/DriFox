@@ -1002,6 +1002,7 @@ class ServoView(QWidget):
     _manage_hidden_frame_pause = True
     _silent_scripts = False
     _preview_splitter_resize = True
+    _preview_viewport_resize = False
     _pending_splitter_views: WeakSet["ServoView"] = WeakSet()
     _resize_columns: tuple[tuple[int, int, int], ...] = ()
     _resize_preview: QImage | None = None
@@ -2207,6 +2208,10 @@ class ServoView(QWidget):
         """整页列表可指定随右缘平移的区域，每项为逻辑像素 (上沿, 下沿, 距右边缘宽度)。"""
         self._resize_columns = columns
 
+    def setViewportResizePreview(self, enabled: bool) -> None:
+        """Allow the resize preview even when this view is outside a splitter."""
+        self._preview_viewport_resize = bool(enabled)
+
     def _begin_resize_preview(self, width: int, height: int, scale: float) -> None:
         image = self._image
         if (
@@ -2221,11 +2226,12 @@ class ServoView(QWidget):
             # 只对分栏内的完整页面做临时预览。收起时的占位小图不能拿来放大。
             if min(width, height, image.width(), image.height()) < 16 * scale:
                 return
-            parent = self.parentWidget()
-            while parent is not None and not isinstance(parent, QSplitter):
-                parent = parent.parentWidget()
-            if parent is None:
-                return
+            if not self._preview_viewport_resize:
+                parent = self.parentWidget()
+                while parent is not None and not isinstance(parent, QSplitter):
+                    parent = parent.parentWidget()
+                if parent is None:
+                    return
         if self._resize_guard is None:
             self._resize_guard = QTimer(self)
             self._resize_guard.setSingleShot(True)
