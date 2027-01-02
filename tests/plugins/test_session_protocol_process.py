@@ -105,9 +105,19 @@ def _public(registry, dispatch):
     call("command", session_id=child, action="close")
 
     # 正常生成中连续两轮插话，第二次不能被 Stop 钩子防重逻辑吞掉。
-    sid = call("command", action="open", title="正常续轮")["session_id"]
+    initial = call("state", query="sessions")
+    try:
+        call("command", action="start", text=" ", request_id="invalid")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("空首问创建了会话")
+    assert call("state", query="sessions") == initial
     (barrier / "normal").touch()
-    command("send", text="第一问", request_id="normal")
+    start = dict(action="start", title="正常续轮", text="第一问", request_id="normal")
+    opened = call("command", **start)
+    sid = opened["session_id"]
+    assert call("command", **start) == opened and sid in bridge.feeds
     for step, text in enumerate(("第一次插话", "第二次插话"), 1):
         assert dispatch.wait_for((barrier / f"request-{step}").exists, 10000), str(read())[:500]
         assert command("interject", request_id="normal", turn_id=f"step-{step}", text=text)["accepted"]

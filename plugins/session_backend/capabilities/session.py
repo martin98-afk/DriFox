@@ -22,6 +22,7 @@ from ..dependencies import model_meta_api as model_meta
 VERSION = 1
 COMMANDS = (
     "open",
+    "start",
     "send",
     "stop",
     "answer",
@@ -174,6 +175,7 @@ class Frontend:
         self.sessions = {}
         self.subscriptions = {}
         self.receipts = OrderedDict()
+        self.starts = OrderedDict()
         self.undos = OrderedDict()
 
     def session(self, sid):
@@ -188,7 +190,7 @@ class Frontend:
             return False
         return may_open(record.get("metadata") or {}, self.owner, personal=self.personal)
 
-    def _open(self, sid, title="", project="默认项目", agent="build", model=None, *, initial_messages=None):
+    def _open(self, sid, title="", project="默认项目", agent="build", model=None, *, initial_messages=None, persist_empty=True):
         _identifier(sid, optional=True)
         if not sid or sid not in self.sessions:
             if not isinstance(title, str) or len(title) > 512:
@@ -212,6 +214,7 @@ class Frontend:
                     model=_choice(model),
                     personal=self.personal,
                     initial_messages=initial_messages,
+                    persist_empty=persist_empty,
                 )
             except (KeyError, PermissionError):
                 raise PermissionError("会话不可用") from None
@@ -256,6 +259,52 @@ class Frontend:
             self.receipts.popitem(last=False)
         return result
 
+    def _start(self, text, request_id="", features=(), attachments=(), **options):
+        """One first-turn command, idempotent for a frontend request ID."""
+        import hashlib
+        from ..core.conversation.message_content import _is_hook_message
+
+        if not isinstance(text, str) or not (text.strip() or attachments):
+            raise ValueError("消息不能为空")
+        if not isinstance(features, (list, tuple)) or any(f not in FEATURES for f in features):
+            raise ValueError("未知的前端能力")
+        _content(text, attachments)
+        rid = _identifier(request_id, optional=True) or uuid4().hex
+        fingerprint = hashlib.sha256(json.dumps([text, attachments, features, options], sort_keys=True).encode()).digest()
+        if rid in self.starts:
+            old_fingerprint, result = self.starts[rid]
+            if old_fingerprint != fingerprint:
+                raise ValueError("同一请求 ID 不能用于不同的消息")
+            if result is None:
+                raise BlockingIOError("首条消息正在提交")
+            return dict(result)
+        self.starts[rid] = fingerprint, None
+        opened = None
+        try:
+            opened = self._open("", persist_empty=False, **options)
+            sid = opened["session_id"]
+            self._send(sid, text, rid, features, attachments)
+        except Exception:
+            if opened is None:
+                self.starts.pop(rid, None)
+                raise
+            sid = opened["session_id"]
+            state = self.service.snapshot(sid)
+            session = self.session(sid).session
+            accepted = state.get("running") or state.get("queued") or any(
+                isinstance(m, dict) and m.get("role") == "user" and not _is_hook_message(m)
+                for m in session.messages
+            )
+            if not accepted:
+                self.detach(sid)
+                self.starts.pop(rid, None)
+                raise
+        result = {**opened, "request_id": rid}
+        self.starts[rid] = fingerprint, result
+        if len(self.starts) > 1024:
+            self.starts.popitem(last=False)
+        return dict(result)
+
     def _respond(self, sid, action, request_id, call_id, answer="", decision="", reason=""):
         pending = self.service.snapshot(sid)
         kind = ev.QUESTION_REQUESTED if action == "answer" else ev.PERMISSION_REQUESTED
@@ -274,6 +323,10 @@ class Frontend:
         return self.backend.decide_tool_permission(call_id, decision, reason=reason, session_id=sid)
 
     def command(self, action, session_id="", **params):
+        if action == "start":
+            if session_id or params.keys() - {"text", "request_id", "features", "attachments", "title", "project", "agent", "model"}:
+                raise ValueError("无效的新会话参数")
+            return self._start(**params)
         if action == "open":
             if params.keys() - {"title", "project", "agent", "model"}:
                 raise ValueError("无效的会话参数")

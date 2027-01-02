@@ -37,6 +37,9 @@ export class Sessions {
   deleteRound(id, index, message_version) { return this.command(id, "message_action", { operation: "delete_round", index, message_version }) }
   rewindRound(id, index, message_version) { return this.command(id, "message_action", { operation: "rewind_round", index, message_version }) }
   open(options = {}) { return this.call("session.command", { ...options, action: "open" }) }
+  start(text, request_id = "", options = {}, attachments = []) {
+    return this.call("session.command", { ...options, action: "start", text, request_id, features: this.features, attachments })
+  }
   command(session_id, action, options = {}) {
     return this.call("session.command", { ...options, session_id, action })
   }

@@ -226,3 +226,5 @@ Qt 中，团队和子代理插件都通过 SDK 的 `render_agent_quote` 渲染�
 的 `message_action` 处理（`operation="delete_round"` 或 `"rewind_round"`，
 `index` 与 `message_version` 来自分页）。后端负责归属、版本、忙碌状态和范围检查；
 不执行文件回滚。旧的 `truncate` / `undo` 仍是独立的可撤销截断语义。
+
+新会话首问可以使用 `session.command(action="start", text=..., request_id=...)`；同一前端作用域内同一请求 ID 不重复创建会话。空首问不创建历史，订阅如错过前缀应重新获取快照。

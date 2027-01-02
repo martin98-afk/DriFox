@@ -64,6 +64,7 @@ def open_owned(
     catalog=None,
     personal=False,
     initial_messages=None,
+    persist_empty=True,
 ):
     history = backend.history_manager
     if history is None:
@@ -94,7 +95,7 @@ def open_owned(
             from ...services.session_actions import replace_messages
 
             replace_messages(session, initial_messages)
-        if not history.save_session(
+        if (persist_empty or initial_messages) and not history.save_session(
             session.messages,
             title=session.name,
             session_id=session.session_id,

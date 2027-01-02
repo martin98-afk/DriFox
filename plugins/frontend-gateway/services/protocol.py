@@ -98,11 +98,15 @@ class Bridge:
         if method == "session.command":
             result = self.command(**params)
             action = params.get("action")
-            if action in ("open", "branch"):
+            if action in ("open", "branch", "start"):
                 sid = result["session_id"]
                 if sid not in self.feeds:
                     feed = Events(result["seq"])
                     self.feeds[sid] = feed, self.subscribe(sid, feed.append)
+                    if action == "start":
+                        # A first turn may publish before subscription. Force a snapshot if
+                        # that prefix already advanced, including a very short completed turn.
+                        feed.advance(self.state(sid, query="status")["seq"])
             elif action == "close":
                 feed, unsubscribe = self.feeds.pop(params["session_id"])
                 feed.close()
