@@ -137,6 +137,9 @@ class SqliteStorageEngine:
     def get_sessions_lightweight(self, limit: int = 100, offset: int = 0, project: str | None = None):
         return self._store.get_sessions_lightweight(limit=limit, offset=offset, project=project)
 
+    def replace_team_snapshot(self, sid, run_id, previous, snapshot) -> bool:
+        return self._store.replace_team_snapshot(sid, run_id, previous, snapshot)
+
     def get_sessions_by_team_run_id(self, run_id: str):
         return self._store.get_sessions_by_team_run_id(run_id)
 

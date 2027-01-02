@@ -916,6 +916,9 @@ class SessionStore:
             return self._session_repo.get_by_team_run_id(run_id)
         return []
 
+    def replace_team_snapshot(self, sid, run_id, previous, snapshot) -> bool:
+        return bool(self._session_repo and self._session_repo.replace_team_snapshot(sid, run_id, previous, snapshot))
+
     def get_team_first_question_candidates(self, run_id: str) -> List[Tuple[str, str]]:
         """取团队首问候选（纯字符串列，零反序列化）"""
         if self._session_repo:

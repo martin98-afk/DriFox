@@ -55,6 +55,7 @@ _HISTORY_COMMANDS = frozenset(
         "rename_session",
         "set_session_pinned",
         "move_to_project_by_id",
+        "prune_team_member_snapshot",
         "delete_history_by_id",
         "rename_project",
         "delete_project",

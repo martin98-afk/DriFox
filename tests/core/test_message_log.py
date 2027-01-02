@@ -37,6 +37,56 @@ def history(store, monkeypatch, tmp_path):
     return hm
 
 
+@pytest.mark.parametrize("loaded", [False, True])
+def test_leaving_team_discards_only_blank_member_and_refreshes_group(store, monkeypatch, tmp_path, qtbot, loaded):
+    import json
+
+    from plugins.session_backend.core.conversation.chat_session import ChatSession
+    from plugins.session_backend.services import team_history
+    from plugins.session_storage.connection import _watch_history
+
+    hm = history(store, monkeypatch, tmp_path)
+    roster = json.dumps([{"window_id": sid, "agent_name": role} for sid, role in (
+        ("blank", "plan"), ("letter", "build"), ("stay", "leader"),
+    )])
+    hook = {"role": "user", "_hook_event": "SessionStart", "content": "启动上下文"}
+    mail = {"role": "user", "_hook_event": "TeamMail", "_hook_injected": True,
+            "_delivery_id": "team-mail:1", "content": "请处理"}
+    for sid, role, messages in (("blank", "plan", [hook]), ("letter", "build", [mail]), ("stay", "leader", [])):
+        assert hm.save_session(messages, session_id=sid, title=role, project="项目", team_run_id="run",
+                               agent_name=role, team_members=roster, allow_empty=True)
+    assert hm.flush_for_exit()
+    patches = []
+    _, _, initial = _watch_history(hm, lambda version, patch: patches.append(patch))
+    assert initial[2][0]["member_count"] == 3
+
+    blank = None
+    if loaded:
+        blank = ChatSession()
+        blank.session_id = "blank"
+        blank.metadata["team"] = {"run_id": "run", "agent": "plan"}
+        blank.set_messages([hook])
+    team_history.clear_member(hm, "blank", blank, "项目")
+    stale_letter = None
+    if loaded:
+        stale_letter = ChatSession()
+        stale_letter.session_id = "letter"
+        stale_letter.set_messages([hook])
+    team_history.clear_member(hm, "letter", stale_letter, "项目")
+    assert hm.flush_for_exit()
+    assert store.session_repo.get("blank") is None
+    saved_mail, = store.session_repo.get("letter", full=True)["messages"]
+    assert {key: saved_mail[key] for key in mail} == mail
+    persisted_groups = [row for row in history(store, monkeypatch, tmp_path).get_history_list(merge_team=True)
+                        if row.get("team_merged")]
+    assert [[m["agent_name"] for m in row["members"]] for row in persisted_groups] == [["leader"]]
+    qtbot.waitUntil(lambda: bool(patches))
+    rows = initial[2][:]
+    for start, stop, changed, _ in patches:
+        rows[start:stop] = changed
+    assert [row["member_count"] for row in rows if row.get("team_merged")] == [1]
+
+
 def test_edit_delete_undo_truncate_and_duplicate_positions(store):
     repo = store.session_repo
     conn = store._db._conn

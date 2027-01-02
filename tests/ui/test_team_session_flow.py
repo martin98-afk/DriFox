@@ -348,7 +348,7 @@ def test_team_switch_new_chat_click_member_and_archive_reset(ui_app, qtbot, tmp_
         qtbot.wait(300)
         for ag, sid in by_agent.items():
             rec = mw.history_manager.get_session_by_session_id(sid)
-            assert (rec or {}).get("team_run_id") == "", f"{ag} 离队后仍带 team_run_id"
+            assert rec is None, f"空成员 {ag} 解散后不应留下历史记录"
             assert ((rec or {}).get("metadata") or {}).get("team") is None, f"{ag} 离队后 metadata.team 残留"
             assert not tmgr.is_team_member(sid)
 
@@ -885,6 +885,8 @@ def test_leave_member_keeps_team_view_and_reenter_does_not_restore_departed(ui_a
         ids.update(members.values())
         run = manager.get_member_run_id(members["leader"])
         left = members[departing]
+        assert mw.history_manager.update_session_by_id(left, [{"role": "user", "content": "离队前的问题"}])
+        mw.history_manager.flush()
         assert host._bind_session(left) is not None
         qtbot.waitUntil(lambda: mw._current_session_id == left, timeout=10000)
         api = team_controls(mw)

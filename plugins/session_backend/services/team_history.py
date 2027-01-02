@@ -91,6 +91,15 @@ def label_departing_member(history, sid, session=None, record=None) -> str:
         return ""
 
 
+def _has_member_content(messages) -> bool:
+    return any(
+        message_content.counts_as_session_input(message)
+        or message.get("_delivery_id")
+        or (message.get("role") in ("user", "assistant", "tool") and not message_content._is_hook_message(message))
+        for message in messages
+    )
+
+
 def clear_member(history, sid, session, project) -> None:
     """清除一个会话的团队身份（会话 metadata + 历史库 team 列）。
 
@@ -100,6 +109,22 @@ def clear_member(history, sid, session, project) -> None:
     """
     if not sid:
         return
+    rec = history.get_session_by_session_id(sid, cache_messages=False) if history is not None else None
+    meta = getattr(session, "metadata", None) or {}
+    identity = meta.get("team") or {}
+    run = (rec or {}).get("team_run_id") or identity.get("run_id") or ""
+    local_content = _has_member_content(getattr(session, "messages", None) or ())
+    saved_content = _has_member_content((rec or {}).get("messages") or ())
+    if history is not None and run:
+        history.prune_team_member_snapshot(run, sid)
+        keep_placeholder = (rec or {}).get("user_edited_title") or (rec or {}).get("pinned")
+        if not (local_content or saved_content or keep_placeholder):
+            if rec is not None and not history.delete_history_by_id(sid, missing_ok=True):
+                raise OSError(f"无法移除空团队成员会话: {sid[:8]}")
+            if session is not None:
+                _remember_team_link(getattr(session, "metadata", None), run)
+                tools_team_members.set_session_team_meta(session, run_id="")
+            return
     if session is not None:
         label_departing_member(history, sid, session=session)
         _remember_team_link(getattr(session, "metadata", None))
@@ -107,12 +132,13 @@ def clear_member(history, sid, session, project) -> None:
             tools_team_members.set_session_team_meta(session, run_id="")
         except Exception:  # noqa: BLE001
             pass
-        persist_member(history, session, project, run_id="", team_name="", agent_name="")
-        return
+        if local_content or not saved_content:
+            persist_member(history, session, project, run_id="", team_name="", agent_name="")
+            return
+        # 只加载了启动上下文的镜像不能覆盖存储中已有的正文。
     try:
         if history is None:
             return
-        rec = history.get_session_by_session_id(sid, cache_messages=False)
         if not rec:
             return
         member_title = label_departing_member(history, sid, record=rec)

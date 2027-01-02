@@ -2378,6 +2378,14 @@ class SessionRepository:
     def update_project(self, session_id: str, project: str) -> bool:
         return self._update_metadata(session_id, "project", project)
 
+    def replace_team_snapshot(self, sid, run_id, previous, snapshot) -> bool:
+        """只更新同版成员快照，不覆盖并发保存的正文。"""
+        with self._db.atomic_write() as conn:
+            return conn.execute(
+                "UPDATE sessions SET team_members=? WHERE session_id=? AND team_run_id=? AND team_members=?",
+                (snapshot, sid, run_id, previous),
+            ).rowcount == 1
+
     def update_pinned(self, session_id: str, pinned: bool) -> bool:
         return self._update_metadata(session_id, "pinned", int(bool(pinned)))
 

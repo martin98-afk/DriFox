@@ -3409,6 +3409,46 @@ class HistoryManager:
         sessions = self.get_history_list(with_messages=False)
         return [s for s in sessions if (s.get("team_run_id") or "").strip() == run_id]
 
+    def prune_team_member_snapshot(self, run_id: str, member_id: str) -> None:
+        """既有历史快照不能让离队成员在侧栏或冷恢复时复活。"""
+        if not run_id or not member_id:
+            return
+        self._ensure_history_loaded()
+        for row in self.get_team_sessions_by_run_id(run_id) or ():
+            sid = row.get("session_id")
+            if not sid or sid == member_id:
+                continue
+            with self._edit_header(sid):
+                record = self._history_by_id.get(sid, row)
+                if record.get("team_run_id") != run_id:
+                    continue
+                raw = record.get("team_members") or ""
+                try:
+                    members = json.loads(raw) if raw else []
+                except ValueError:
+                    continue
+                if not isinstance(members, list):
+                    continue
+                remaining = [
+                    member for member in members
+                    if not isinstance(member, dict) or str(member.get("window_id") or "").strip() != member_id
+                ]
+                if len(remaining) == len(members):
+                    continue
+                value = json.dumps(remaining).decode()
+                if self._use_sqlite:
+                    if replace := getattr(self._session_store, "replace_team_snapshot", None):
+                        saved = replace(sid, run_id, raw, value)
+                    else:
+                        saved = history_storage.edit(self._session_store, sid, self._pending_body(sid), team_members=value)
+                    if not saved:
+                        raise OSError(f"无法更新成员快照: {sid[:8]}")
+                record["team_members"] = value
+                for pending in (self._failed_records.get(sid), self._whole_writes.get(sid)):
+                    if pending is not None:
+                        pending["team_members"] = value
+                self._mark_cache_dirty()
+
     def frontend_team_restore_snapshot(self, run_id):
         """One authoritative cold-team query; discard stale members that left."""
         members = self.get_team_sessions_by_run_id(run_id) or []
