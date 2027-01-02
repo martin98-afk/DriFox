@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+from threading import Timer
 from concurrent.futures import Future, InvalidStateError
 
 from loguru import logger
@@ -160,6 +161,33 @@ def notify_connection_failure(name: str, hint: str, recovery=None) -> None:
     """提示用户自行检查，不阻塞工具线程，也不代替启动授权。"""
     if _bridge is not None:
         _bridge.failed.emit(name, hint, recovery)
+
+
+def begin_mcp_launch(name, argv, source, done):
+    """跨进程确认的宿主入口：不允许调用者提供审批结果。"""
+    bridge = _bridge
+    if bridge is None or not callable(done):
+        return None
+    if not isinstance(name, str) or not isinstance(argv, list) or not all(isinstance(arg, str) for arg in argv):
+        return None
+    reply = Future()
+    deadline = Timer(120, reply.cancel)
+    deadline.daemon = True
+
+    def settled(future):
+        deadline.cancel()
+        try:
+            decision = None if future.cancelled() else future.result()
+            done(decision)
+        except Exception as exc:
+            logger.debug(f"[MCP] 确认回执的连接已失效: {type(exc).__name__}")
+        finally:
+            bridge.dismissed.emit(reply)
+
+    reply.add_done_callback(settled)
+    deadline.start()
+    bridge.requested.emit(name, list(argv), str(source or ""), reply)
+    return reply.cancel
 
 
 async def ask_mcp_launch(name: str, argv: list, source: str | None) -> str | None:

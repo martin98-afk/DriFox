@@ -680,3 +680,39 @@ def test_queued_send_keeps_its_own_prompt_until_dispatch(qapp, kind):
     assert "_pending_" + kind not in sb.metadata
     engines["sess-a"].emit("stream_finished", "完成")
     assert engines["sess-b"].sent == [("排队", {"_turn_prompt": prompt})]
+
+
+def test_management_refresh_checks_current_session_authorization_and_idle(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from plugins.session_backend import dependencies
+
+    opt_in = SimpleNamespace(value=False)
+    monkeypatch.setattr(dependencies, "base_settings", lambda: SimpleNamespace(ai_capability_management=opt_in))
+    registry = Mock()
+    registry.has.return_value = True
+    monkeypatch.setattr(dependencies, "tools_registry", lambda: registry)
+    service = Mock()
+    service.refresh_idle_session_version.return_value = True
+    backend = SimpleNamespace(
+        _ui_session_id="current",
+        owns_session=lambda sid: sid == "current",
+        session_removal_busy=Mock(return_value=False),
+        _service_instance=lambda: service,
+        session_runner=Mock(return_value=SimpleNamespace(engine=Mock())),
+    )
+    refresh = ChatBackend.refresh_management_session
+    assert not refresh(backend, "other")
+    assert not refresh(backend, "current")
+    opt_in.value = True
+    backend.session_removal_busy.return_value = True
+    assert not refresh(backend, "current")
+    backend.session_removal_busy.return_value = False
+    registry.has.return_value = False
+    assert not refresh(backend, "current")
+    service.refresh_idle_session_version.assert_not_called()
+    registry.has.return_value = True
+    assert refresh(backend, "current")
+    service.refresh_idle_session_version.assert_called_once_with("current")
+    backend.session_runner.return_value.engine.invalidate_tools_snapshot.assert_called_once_with("current")

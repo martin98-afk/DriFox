@@ -1026,6 +1026,18 @@ class ConversationService:
             run = self._running.get(session_id)
             return run is not None and run.request_id == request_id
 
+    def refresh_idle_session_version(self, session_id):
+        """用户确认刷新才换代；在途 run、排队、审批不会被抢占。"""
+        with self._lock:
+            runtime = self._runtimes.get(session_id)
+            if runtime is None or runtime.run_active or runtime.queued:
+                return False
+            if session_id in self._running or self._queues.get(session_id) or session_id in self._pending:
+                return False
+            # 旧 Version 仍由延迟回调/执行分支持有；下一轮才绑定新版本。
+            runtime.version = None
+            return True
+
     def session_version(self, session_id):
         """在首次派发时确定版本。空白页和仅查看历史的订阅不提前绑定。"""
         with self._lock:

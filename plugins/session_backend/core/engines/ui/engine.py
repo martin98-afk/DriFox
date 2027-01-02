@@ -424,7 +424,17 @@ class UIEngine(BaseEngine):
                     in_team = teams().is_team_member(window_id)
                 except Exception:
                     pass
-        return (session_id, self._current_agent or "", bool(in_team))
+        key = (session_id, self._current_agent or "", bool(in_team))
+        # 用户显式授权/撤回是角色权限边界的变化，不属于普通插件热重载。
+        # 等待执行端完成注册时也不能把缺失入口的快照永久冻结。
+        from ....dependencies import base_settings, tools_registry
+
+        cfg = base_settings()
+        if getattr(getattr(cfg, "ai_capability_management", None), "value", False) is True:
+            registry = tools_registry()
+            effective = tuple(registry.has(name) for name in ("manage_capabilities", "manage_settings"))
+            return (*key, "management", effective)
+        return key
 
     def _aggregate_tools(self, session_id: str) -> tuple[List[Dict], dict]:
         """聚合工具 schema（含 MCP/LSP/subagent 动态注入 + schema 过滤器）"""
@@ -451,6 +461,19 @@ class UIEngine(BaseEngine):
                 schemas = [s for s in schemas if s["function"]["name"] not in team_only]
             schemas = _schemas_service.compact_tool_schemas(schemas)
         return schemas, projection
+
+    def invalidate_tools_snapshot(self, session_id: str) -> None:
+        """仅由用户显式刷新调用；普通插件热重载仍保持模型前缀稳定。"""
+        lock = getattr(self, "_tools_snapshot_lock", None)
+        if lock is None:
+            self._tools_snapshot_lock = lock = threading.Lock()
+        with lock:
+            snap = getattr(self, "_tools_snapshot", None)
+            if snap is not None and (snap.get("key") or (None,))[0] == session_id:
+                self._tools_snapshot = None
+            recent = getattr(self, "_recent_tool_snapshots", None)
+            if recent is not None:
+                recent.pop(session_id, None)
 
     def _get_tools_snapshot(self, session_id: str) -> Dict[str, Any]:
         """取（或建立）当前会话的工具 schema 快照，返回快照字典（调用方只读）"""
@@ -484,6 +507,12 @@ class UIEngine(BaseEngine):
             cfg = base_settings()
             catalog = self._aggregate_tools(session_id)
             schemas, projection = catalog if isinstance(catalog, tuple) else (catalog, {})
+            if getattr(getattr(cfg, "ai_capability_management", None), "value", False) is not True:
+                schemas = [
+                    schema
+                    for schema in schemas
+                    if schema["function"]["name"] not in ("manage_capabilities", "manage_settings")
+                ]
             direct = projection.get("direct")
             manager = getattr(self, "_session_manager", None)
             session = manager.get_current_session() if manager is not None and session_id else None

@@ -38,6 +38,12 @@ def can_discover(name: str, session_id: str, denied, *, child=False) -> bool:
     """按实际工具复核可见性。只去掉按需加载的裁剪，保留角色、只读等限制。"""
     from .registry import ToolRegistry
 
+    # 旧会话可保留注册快照，但用户撤回接管授权后不能搜索到这些入口。
+    if name in ("manage_capabilities", "manage_settings"):
+        from ..dependencies import base_settings
+
+        if getattr(getattr(base_settings(), "ai_capability_management", None), "value", False) is not True:
+            return False
     if name.lower() in denied or (name.startswith("mcp__") and "mcp" in denied):
         return False
     if name == "send_parent" and not child:

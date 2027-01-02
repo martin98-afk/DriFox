@@ -70,3 +70,24 @@ def test_drop_pending_emits_dropped_terminal_and_keeps_running_slot():
         assert svc.pending_count("s1") == 0
     finally:
         sub.unsubscribe()
+
+
+def test_idle_refresh_keeps_current_session_and_refuses_active_requests():
+    svc, dispatched = _make_service()
+    sub = svc.subscribe("s1", lambda *_: None)
+    try:
+        first = svc.send("s1", "first")
+        old_version = svc.session_version("s1")
+        assert old_version is not None
+        assert not svc.refresh_idle_session_version("s1")
+        assert svc.session_version("s1") is old_version
+        svc.publish("s1", ev.RUN_FINISHED, {"request_id": first, "ok": True})
+        assert svc.refresh_idle_session_version("s1")
+        assert svc.runtime_alive("s1") and svc.activity("s1") is None
+        assert svc.session_version("s1") is not old_version
+        assert not svc.refresh_idle_session_version("unowned")
+        second = svc.send("s1", "second")
+        assert [row[0] for row in dispatched] == ["s1", "s1"]
+        svc.publish("s1", ev.RUN_FINISHED, {"request_id": second, "ok": True})
+    finally:
+        sub.unsubscribe()

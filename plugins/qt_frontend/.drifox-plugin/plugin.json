@@ -167,6 +167,9 @@
     "process_pool": {
       "exports": {
         "host": {
+          "runtime": [
+            "service.qt_frontend:mcp_launch_consent"
+          ],
           "tool": [
             "service.qt_frontend:timer_scheduler",
             "service.qt_frontend:desktop_inspect",

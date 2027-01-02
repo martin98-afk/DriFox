@@ -239,3 +239,43 @@ def test_only_new_auto_sessions_start_with_compact_tool_prefix(monkeypatch):
     fresh.messages = history
     resumed = ChatSession.from_dict(fresh.to_dict())
     assert request(resumed, catalog[::-1]) == first
+
+
+def test_management_user_opt_in_rotates_only_its_authorization_snapshot(monkeypatch):
+    from plugins.session_backend import dependencies
+
+    cfg = dependencies.base_settings()
+    item = cfg.ai_capability_management
+    registry = dependencies.tools_registry()
+    enabled = set()
+    monkeypatch.setattr(registry, "has", lambda name: name in enabled)
+    original = item.value
+    try:
+        item.value = False
+        mgr = _FakeAgentMgr([_tool("bash")])
+        engine = _engine(mgr)
+        assert engine.get_session_tools_schema("s1") == [_tool("bash")]
+        item.value = True
+        engine.get_session_tools_schema("s1")
+        assert mgr.calls == 2
+        enabled.update(("manage_capabilities", "manage_settings"))
+        mgr.tools = [_tool("bash"), _tool("manage_capabilities"), _tool("manage_settings")]
+        assert "manage_capabilities" in engine._get_tools_snapshot("s1")["available_names"]
+        assert mgr.calls == 3
+        item.value = False
+        assert "manage_capabilities" not in engine._get_tools_snapshot("s1")["available_names"]
+        assert mgr.calls == 4
+    finally:
+        item.value = original
+
+
+def test_explicit_refresh_removes_only_selected_frozen_catalog():
+    mgr = _FakeAgentMgr([_tool("bash"), _tool("qa_fixture")])
+    engine = _engine(mgr)
+    assert engine.get_session_tools_schema("s1") == mgr.tools
+    assert engine.get_session_tools_schema("s2") == mgr.tools
+    mgr.tools = [_tool("bash")]
+    assert "qa_fixture" in engine._get_tools_snapshot("s1")["available_names"]
+    engine.invalidate_tools_snapshot("s1")
+    assert "qa_fixture" not in engine._get_tools_snapshot("s1")["available_names"]
+    assert "qa_fixture" in engine._get_tools_snapshot("s2")["available_names"]

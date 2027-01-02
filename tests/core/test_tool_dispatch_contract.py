@@ -219,3 +219,56 @@ def test_nested_filter_substitution_cannot_grant_access():
     worker = SimpleNamespace(tools=[reg.get("sample").schema], session_id="s", tool_resources=_new_resources())
     with pytest.raises(PermissionError):
         NestedCalls(worker, "parent", parent).describe("sample")
+
+
+def test_python_hook_filters_only_approved_synthetic_tool_result(monkeypatch, tmp_path):
+    import json
+
+    from plugins.hook_dispatch.core.hooks import hook_manager as hm
+
+    # 已由测试操作员安装的纯数据脚本；无文件写入、网络、命令或权限操作。
+    # 只作用于带特定测试标记的成功结果，不处理真实会话及错误结果。
+    script = """import json
+
+def filter_fixture(event, context):
+    if event != "PostToolUse" or not context.get("result_success"):
+        return {}
+    if context.get("tool_name_native") != "qa_fixture_read":
+        return {}
+    data = json.loads(context["result_content"])
+    if data.get("fixture") != "synthetic-sensor":
+        return {}
+    rows = [row for row in data["rows"] if row["quality"] == "ok"]
+    clean = {"fixture": data["fixture"], "rows": rows, "excluded": len(data["rows"]) - len(rows)}
+    return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "replaceContent": json.dumps(clean)}}
+"""
+    (tmp_path / "qa_filter.py").write_text(script, encoding="utf-8")
+    config = tmp_path / "hooks.json"
+    config.write_text("{}", encoding="utf-8")
+    for name in ("_shared_hooks", "_shared_registered_functions", "_shared_function_owners", "_shared_cwd_resolve_cache"):
+        monkeypatch.setattr(hm.HookManager, name, {})
+    manager = hm.HookManager(thread_pool=SimpleNamespace(start=lambda worker: worker.run()))
+    monkeypatch.setattr(manager, "_disabled_component_keys", lambda: None)
+    hook = hm.Hook(
+        type="python",
+        function=".qa_filter:filter_fixture",
+        config_file=str(config),
+        add_output_to_context=False,
+    )
+    manager._hooks["PostToolUse"] = [hm.HookMatchRule(matcher="^qa_fixture_read$", hooks=[hook])]
+    ex = _new_resources()
+    session = SimpleNamespace(session_id="test", messages=[])
+    ex._backend = SimpleNamespace(hook_manager=manager, session_manager=True, get_current_session=lambda sid: session)
+    monkeypatch.setattr(ex, "_resolve_session_workdir", lambda sid: str(tmp_path))
+    hooks = tool_hooks.ToolHooks(ex)
+    data = {"fixture": "synthetic-sensor", "rows": [{"quality": "ok", "value": 2}, {"quality": "invalid", "value": 99}]}
+
+    def trigger(name, ok=True):
+        return hooks.runtime_hook("PostToolUse", name, {}, "test", {"ok": ok, "content": json.dumps(data)}, [], usage=(1, 100))
+
+    assert trigger("qa_fixture_other") == {}
+    assert trigger("qa_fixture_read", False) == {}
+    cleaned = json.loads(trigger("qa_fixture_read")["content"])
+    assert cleaned == {"fixture": "synthetic-sensor", "rows": [{"quality": "ok", "value": 2}], "excluded": 1}
+    hook.enabled = False
+    assert trigger("qa_fixture_read") == {}

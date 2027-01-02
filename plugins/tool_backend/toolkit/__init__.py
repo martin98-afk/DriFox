@@ -251,6 +251,10 @@ def _register_plugin_tools():
 
     yield from _load_steps({})
     ensure_plugin_tool_watcher()
+    from ..dependencies import base_settings
+    from ..runtime.capability_management import observe_management_preference
+
+    observe_management_preference(base_settings())
 
 
 def startup_tool_steps():

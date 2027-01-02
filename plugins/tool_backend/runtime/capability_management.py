@@ -35,6 +35,48 @@ def set_management_enabled(cfg, enabled):
     logger.warning("[能力管理] 接管工具未能正常加载，已关闭 AI 接管")
 
 
+def observe_management_preference(cfg):
+    """执行进程只响应用户授权镜像，不写回授权，也不修改其他插件开关。"""
+    logger.debug("[能力管理] 观察器初始化：镜像={}", getattr(cfg, "_replica", None) is not None)
+    if getattr(cfg, "_replica", None) is None:
+        return
+    changed = cfg.ai_capability_management.valueChanged
+    if not changed.has_listeners(_refresh_management_registration):
+        changed.connect(_refresh_management_registration, mode="queued")
+
+
+def _refresh_management_registration():
+    """在执行进程主循环中按最新配置更新注册；禁止使用过期的事件值。"""
+    from ..loaders.plugin_tool_loader import ensure_plugin_tool_watcher
+    from ..toolkit.registry import ToolRegistry
+
+    watcher = None
+    try:
+        watcher = ensure_plugin_tool_watcher()
+        if watcher and watcher.reload_plugin("capability-manager"):
+            registry = ToolRegistry.get_instance()
+            logger.debug(
+                "[能力管理] 执行进程注册更新结果：manage={}, settings={}",
+                registry.has("manage_capabilities"),
+                registry.has("manage_settings"),
+            )
+            return
+    except Exception:
+        logger.exception("[能力管理] 执行进程注册更新失败")
+    # 失败时不保留旧管理入口，也不让副本改写用户的授权选择。
+    if watcher:
+        try:
+            watcher.unload_plugin("capability-manager")
+        except Exception:
+            logger.exception("[能力管理] 执行进程清理失败")
+    registry = ToolRegistry.get_instance()
+    for name in ("manage_capabilities", "manage_settings"):
+        entry = registry.get(name)
+        if entry and entry.source == "plugin:capability-manager":
+            registry.unregister(entry.name)
+    logger.warning("[能力管理] 执行进程接管入口不可用")
+
+
 def manual_override(cfg, kind, name):
     """用户手动操作优先，避免助手下一轮改回去。"""
     state = dict(cfg.ai_capability_state.value or {})
@@ -86,7 +128,7 @@ def _apply(cfg, req, denied):
         if kind in ("", "tool"):
             section("常驻工具（自选）", sorted(pinned_names(cfg) - set(denied)))
             section(
-                "AI 暂停的工具",
+                "历史暂停工具（请用户在能力页恢复）",
                 [
                     k[5:]
                     for k, v in state.items()
@@ -125,11 +167,11 @@ def _apply(cfg, req, denied):
         if action == "check":
             return message
     elif kind == "tool" and action in ("enable", "disable"):
-        message = _toggle_tool(cfg, state, name, action == "enable")
+        raise ValueError("AI 不改变工具启用权限；使用 pin/unpin 管理常驻与按需，用户禁用项需由用户恢复。")
     elif kind in ("tool", "skill") and action in ("pin", "unpin"):
         message = _favorite(cfg, state, kind, name, action == "pin", denied)
     else:
-        raise ValueError("工具和技能用 pin/unpin，工具和钩子用 enable/disable，保存钩子用 save。")
+        raise ValueError("工具和技能用 pin/unpin，钩子用 enable/disable，保存钩子用 save。")
     state["last"] = message
     cfg.set(cfg.ai_capability_state, state, save=True)
     return message
@@ -186,46 +228,6 @@ def _favorite(cfg, state, kind, name, pin, denied):
         raise ValueError("只能移除 AI 自己添加的常用项。")
     cfg.set(item, values, save=True)
     return f"已将「{name}」{'加入' if pin else '移出'}{label}，新对话生效。"
-
-
-def _toggle_tool(cfg, state, name, enable):
-    from ..dependencies import host_service
-    from ..dependencies import extensions_manager
-    from ..toolkit.registry import ToolRegistry
-
-    key = "tool:" + name
-    pm = extensions_manager()
-    reg = ToolRegistry.get_instance().get(name)
-    if name in _DIRECT or name in pinned_names(cfg):
-        raise ValueError("请保留基础工具和常驻工具。")
-    if enable:
-        source = state.get(key, "")
-        if not source.startswith("paused:") or reg:
-            raise ValueError("只能恢复由 AI 暂停的工具。")
-        plugin = source.removeprefix("paused:")
-    else:
-        if not reg or reg.team_only or not reg.source.startswith("plugin:"):
-            raise ValueError("仅可暂停已启用的普通插件工具。")
-        plugin = reg.source.removeprefix("plugin:")
-    if not pm.is_enabled(plugin) or not pm.is_component_enabled(plugin, "tools"):
-        raise ValueError("不能更改已关闭的插件和分组。")
-    if pm.is_item_enabled(plugin, "tools", name) == enable:
-        raise ValueError("工具状态已改变，请重新查询。")
-    host = host_service()
-    pm.set_item_enabled(plugin, "tools", name, enable)
-    try:
-        host.on_plugin_item_toggled(plugin, "tools", name, enable)
-        if ToolRegistry.get_instance().has(name) != enable:
-            raise ValueError("工具注册未更新，已回退开关。")
-    except Exception:
-        pm.set_item_enabled(plugin, "tools", name, not enable)
-        host.on_plugin_item_toggled(plugin, "tools", name, not enable)
-        raise
-    if enable:
-        state.pop(key, None)
-    else:
-        state[key] = "paused:" + plugin
-    return f"已{'恢复' if enable else '暂停'}工具「{name}」。"
 
 
 def _read_hooks():

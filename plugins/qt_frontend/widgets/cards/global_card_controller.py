@@ -166,6 +166,32 @@ class GlobalCardController:
                 result.append(w)
         return result
 
+    def refresh_management_session(self):
+        """仅供能力页用户动作：异步刷新当前会话的运行时版本。"""
+        from ...qt.info_bar import InfoBar, InfoBarPosition
+
+        win = self._active_window()
+        if win is None:
+            return
+        session = win.session_manager.get_current_session()
+        if session is None:
+            return
+        sid = session.session_id
+
+        def settled(ok, error=None, queued=False):
+            if self._active_window() is not win:
+                return
+            current = win.session_manager.get_current_session()
+            if current is None or current.session_id != sid:
+                return
+            options = {"parent": self._tab_manager, "duration": 3000, "position": InfoBarPosition.BOTTOM}
+            if ok and error is None:
+                InfoBar.success("能力已刷新", "保留当前会话与历史，下次发送生效。", **options)
+            else:
+                InfoBar.warning("尚未刷新", "请确认接管已开启、当前会话已结束生成，再点击刷新。", **options)
+
+        win.backend.refresh_management_session(sid, settled)
+
     def bind_ability_owner(self, page):
         """每个窗口的能力页各自持有桥，编辑结果应回到发起页。"""
         import weakref

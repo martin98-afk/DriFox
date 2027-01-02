@@ -19,6 +19,7 @@ ModelSelection = selection_api.ModelSelection
 _COMMANDS = {
     "set_tool_permission_controller": ChatBackend.set_tool_permission_controller,
     "apply_agent_permissions": ChatBackend.apply_agent_permissions,
+    "refresh_management_session": ChatBackend.refresh_management_session,
     "ensure_deferred_components": ChatBackend.ensure_deferred_components,
     "create_session": ChatBackend.create_session,
     "create_detached_session": ChatBackend.create_detached_session,

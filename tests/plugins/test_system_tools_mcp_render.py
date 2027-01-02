@@ -202,3 +202,17 @@ def test_failed_server_does_not_expose_stderr_or_encourage_retries():
         [{"name": "docs", "onDemand": True, "state": "failed", "error": "secret-output"}]
     )
     assert "检查" in out and "secret-output" not in out and "enable" not in out
+
+
+def test_mcp_list_hides_removed_closed_record_but_keeps_configured_off_server():
+    from types import SimpleNamespace
+
+    service = SimpleNamespace(get_status=lambda: [
+        {"name": "removed-fixture", "state": "disabled", "configured": False, "connected": False},
+        {"name": "configured-fixture", "state": "disabled", "configured": True, "connected": False},
+        {"name": "disconnecting-fixture", "state": "disabled", "configured": False, "busy": True},
+    ])
+    result = m._mcp_manage_impl({"services": {"mcp": service}}, action="list")
+    assert result.success
+    assert "removed-fixture" not in result.content
+    assert "configured-fixture" in result.content and "disconnecting-fixture" in result.content

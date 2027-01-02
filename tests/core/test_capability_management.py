@@ -95,29 +95,17 @@ def test_list_favorites_by_installed_name_and_ownership(env, monkeypatch):
     assert cfg.llm_enabled_skills.value == ["mine"]
 
 
-def test_only_ai_paused_tools_can_be_restored(env, monkeypatch):
+def test_ai_tool_management_only_changes_pins(env):
     cfg, registry, pm = env
-    host = Mock()
-    monkeypatch.setattr("plugins.extension_host.host.PluginHostService.get_instance", lambda: host)
-    schema = {"function": {"name": "wiki"}}
-    registry.register("wiki", schema, danger="safe", source="plugin:docs")
-    pm.is_item_enabled.side_effect = lambda p, k, n: registry.has(n)
-
-    def toggle(p, k, name, on):
-        if on:
-            registry.register(name, schema, danger="safe", source="plugin:docs")
-        else:
-            registry.unregister(name)
-
-    host.on_plugin_item_toggled.side_effect = toggle
+    registry.register("wiki", {"function": {"name": "wiki"}}, danger="safe", source="plugin:docs")
     assert not invoke(env, "enable", "tool", "user-disabled").success
-    assert not invoke(env, "disable", "tool", "manage_capabilities").success
-    assert invoke(env, "disable", "tool", "wiki").success
-    assert not registry.has("wiki")
-    assert "wiki" in invoke(env, "list").content
-    assert invoke(env, "enable", "tool", "wiki").success
+    assert not invoke(env, "disable", "tool", "wiki").success
     assert registry.has("wiki")
-    assert "tool:wiki" not in cfg.ai_capability_state.value
+    assert invoke(env, "pin", "tool", "wiki").success
+    assert invoke(env, "unpin", "tool", "wiki").success
+    assert registry.has("wiki")
+    assert cfg.pinned_tools.value == []
+    pm.set_item_enabled.assert_not_called()
 
 
 def test_prompt_hook_create_edit_disable_and_reload(env, monkeypatch):
@@ -336,3 +324,34 @@ def test_limits_preserve_manual_favorites_and_bound_ai_prompts(env):
     assert not invoke(env, "enable", "hook", "note0").success
     assert len(invoke(env, "list", "hook").content) < 1600
     assert "0" * 1200 in invoke(env, "list", "hook", "note0").content
+
+
+def test_replica_observer_only_binds_once():
+    from plugins.foundation.utils.config_items import ConfigItem
+
+    item = ConfigItem("Tools", "AIManagement", False)
+    cfg = SimpleNamespace(ai_capability_management=item, _replica=None)
+    service.observe_management_preference(cfg)
+    assert not item.valueChanged.has_listeners()
+    cfg._replica = object()
+    service.observe_management_preference(cfg)
+    service.observe_management_preference(cfg)
+    assert item.valueChanged.has_listeners(service._refresh_management_registration)
+    assert len(item.valueChanged._listeners) == 1
+
+
+def test_replica_refresh_failure_withdraws_management_only(env, monkeypatch):
+    from plugins.tool_backend.loaders import plugin_tool_loader as loader
+
+    cfg, registry, _ = env
+    registry.register("wiki", {"function": {"name": "wiki"}}, danger="safe", source="plugin:docs")
+    watcher = Mock()
+    watcher.reload_plugin.return_value = False
+    monkeypatch.setattr(loader, "ensure_plugin_tool_watcher", lambda: watcher)
+    service._refresh_management_registration()
+    watcher.reload_plugin.assert_called_once_with("capability-manager")
+    watcher.unload_plugin.assert_called_once_with("capability-manager")
+    assert not registry.has("manage_capabilities")
+    assert not registry.has("manage_settings")
+    assert registry.has("wiki")
+    assert cfg.ai_capability_management.value is True

@@ -12,7 +12,7 @@ _SCHEMA = {
             "DriFox AI 接管，管理常用技能、常驻工具和钩子。用户要加提醒或钩子时直接调用本工具 save，自动创建全局配置并热加载。"
             "无需查项目、目录、源码或手写文件。结束时提醒用 kind=hook,event=Stop,name=英文短名,body=提醒指令。"
             "修改时 list 查 ID，再 save、check 试匹配。可 enable/disable、remove 自有提示钩子。"
-            "脚本、HTTP、用户规则只提交草稿。常用技能用 kind=skill，常驻工具用 kind=tool。"
+            "脚本、HTTP、用户规则只提交草稿。常用技能用 kind=skill，常驻/按需工具用 kind=tool；不会停用工具或恢复用户禁用项。"
             "list 查常用技能可用 name 精确筛选。pin 加入，unpin 只移出 AI 添加的项，新对话生效。MCP 用 mcp_manage。"
         ),
         "parameters": {

@@ -314,6 +314,9 @@ class SessionClient(QObject):
     def commit_generated_title(self, sid, title, done):
         self._transport.command(self._key, "commit_generated_title", done, sid, title)
 
+    def refresh_management_session(self, sid, settled):
+        self._transport.command(self._key, "refresh_management_session", settled, sid)
+
     edit_queued = partialmethod(_send, "edit_queued")
 
     def queue_message(self, sid, request_id, text, options, *, _settled):

@@ -418,7 +418,10 @@ def _mcp_manage_impl(tool_ctx, **kwargs):
     name = (kwargs.get("name") or "").strip()
 
     if action == "list":
-        servers = service.get_status()
+        servers = [
+            row for row in service.get_status()
+            if row.get("configured", True) or row.get("connected") or row.get("busy") or row.get("state") != "disabled"
+        ]
         if name:
             servers = [row for row in servers if name.casefold() in row["name"].casefold()]
             if not servers:
@@ -441,7 +444,7 @@ def _mcp_manage_impl(tool_ctx, **kwargs):
     ok, error = service.disable_ephemeral(name)
     if not ok:
         return ToolResult(False, error=error)
-    return ToolResult(True, content=f"MCP 服务器 '{name}' 的临时开启已关闭，子进程已回收。")
+    return ToolResult(True, content=f"MCP 服务器 '{name}' 的临时连接已关闭。")
 
 
 
