@@ -24,8 +24,15 @@ def window(qapp, monkeypatch):
     QWidget.__init__(win)
     win._is_destroyed = False
     win._displayed_session_id = "local"
-    session = SimpleNamespace(metadata={})
-    win.backend = SimpleNamespace(session_by_id=lambda sid: session if sid == "local" else None)
+    from plugins.session_backend.services.clients import Client
+    session = SimpleNamespace(metadata={}, is_temp=False)
+    client = Client.__new__(Client)
+    client.backend = SimpleNamespace(
+        owns_session=lambda sid: sid == "local", _session_by_id=lambda sid: session if sid == "local" else None,
+        get_current_session=lambda: session, history_manager=None,
+    )
+    client._base_session_model_config = lambda sid: win._get_current_model_config()
+    win.backend = SimpleNamespace(session_by_id=client.backend._session_by_id, session_effort=client.session_effort)
     win._current_provider_name = "id"
     win._current_model_name = "model"
     win._valid_configs = {"id": {"provider_name": "Test"}}

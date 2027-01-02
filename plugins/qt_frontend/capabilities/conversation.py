@@ -193,22 +193,16 @@ def _model_set(host: Any):
         if effort_only:
             if not session_id or not window_id:
                 return {"ok": False, "error": "会话已关闭，请重新选择"}
-            from ..dependencies import model_selection
-
-            session = target_host.backend.session_by_id(session_id)
-            if session is None:
-                return {"ok": False, "error": "会话已关闭，请重新选择"}
-            # Read the base configuration again after resetting an override, not a stale merged copy.
-            config = target_host._get_session_model_config(session_id)
-            if effort is not None:
-                error = model_selection.set_effort(session, config, config_id, model, effort)
-                if error:
-                    return {"ok": False, "error": error}
-                if target_host.backend.get_current_session() is session:
-                    target_host._session_dirty = True
-                    target_host._update_settings_effort_btn()
-                config = target_host._get_session_model_config(session_id)
-            return {"ok": True, "effort": model_selection.describe_effort(session, config)}
+            try:
+                result = target_host.backend.session_effort(session_id, provider=config_id, model=model, effort=effort)
+            except (ConnectionError, LookupError, RuntimeError, TimeoutError, ValueError):
+                return {"ok": False, "error": "执行端未能更新思考强度，请重试"}
+            if not result.get("ok"):
+                return result
+            if result.get("changed") and result.get("selected"):
+                target_host._session_dirty = True
+                target_host._update_settings_effort_btn()
+            return {"ok": True, "effort": result["effort"]}
         resolver = getattr(target_host, "_resolve_history_model_target", None)
         if not callable(resolver):
             return {"ok": False, "error": "not_found", "detail": "宿主窗口不支持模型解析"}

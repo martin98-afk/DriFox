@@ -754,14 +754,19 @@ def test_effort_host_applies_only_to_next_config_and_target_session(monkeypatch)
     from plugins.model_backend.core.modelmeta import session_effort
     from plugins.qt_frontend.capabilities import conversation
 
-    front, background = (SimpleNamespace(metadata={}) for _ in range(2))
+    from plugins.session_backend.services.clients import Client
+    front, background = (SimpleNamespace(metadata={}, is_temp=False) for _ in range(2))
     sessions = {"front": front, "background": background}
     config = {
         "config_id": "p", "模型名称": "m", "思考等级": "low",
         "声明_支持思考": True, "声明_思考参数": "reasoning_effort", "声明_思考强度": ["low", "high"],
     }
     backend = SimpleNamespace(owns_session=sessions.__contains__, session_by_id=sessions.get,
-                              get_current_session=lambda: front)
+                              _session_by_id=sessions.get, get_current_session=lambda: front, history_manager=None)
+    client = Client.__new__(Client)
+    client.backend = backend
+    client._base_session_model_config = lambda sid: config
+    backend.session_effort = client.session_effort
     host = SimpleNamespace(backend=backend, _get_session_model_config=lambda sid: session_effort.effective_session_config(
         sessions[sid], config
     ))

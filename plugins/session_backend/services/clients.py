@@ -354,13 +354,49 @@ class Client:
         resolve = self.listeners.get("model")
         return resolve() if resolve else ModelSelection()._get_current_model_config()
 
-    def _get_session_model_config(self, sid):
+    def _base_session_model_config(self, sid):
         resolve = self.listeners.get("session_model")
         if resolve:
-            return resolve(sid)
+            return resolve(sid) or {}
         session = self.backend._session_by_id(sid) if sid else None
         choice = (session.metadata or {}).get("model") if session is not None else None
         return ModelSelection(choice)._get_current_model_config() if choice else self._get_current_model_config()
+
+    def _get_session_model_config(self, sid):
+        session = self.backend._session_by_id(sid) if sid else None
+        return selection_api.effective_session_config(session, self._base_session_model_config(sid))
+
+    def session_effort(self, sid, *, provider="", model="", effort=None, cycle=False):
+        """Read or mutate the owned session, never its frontend projection."""
+        backend = self.backend
+        if type(cycle) is not bool or (effort is not None and type(effort) is not str) or (cycle and effort is not None):
+            return {"ok": False, "error": "无效思考强度操作"}
+        if not backend.owns_session(sid):
+            return {"ok": False, "error": "会话已关闭，请重新选择"}
+        session = backend._session_by_id(sid)
+        if session is None:
+            return {"ok": False, "error": "会话已关闭，请重新选择"}
+        selected = (backend.get_current_session() is session
+                    and getattr(backend, "_ui_session_id", sid) in (None, "", sid))
+        config = self._base_session_model_config(sid) or {}
+        data = selection_api.describe_effort(session, config)
+        changed = False
+        if cycle:
+            if not selected or (provider, model) != (data["provider"], data["model"]):
+                return {"ok": False, "error": "模型或会话已变更，请重试"}
+            changed = bool(selection_api.cycle_effort(session, config))
+        elif effort is not None:
+            error = selection_api.set_effort(session, config, provider, model, effort)
+            if error:
+                return {"ok": False, "error": error}
+            changed = True
+        if changed and not session.is_temp and backend.history_manager is not None:
+            from .history_edits import metadata_for
+
+            # Update only existing history; never create a record for an empty draft.
+            backend.history_manager.update_session_by_id(sid, session.messages, metadata=metadata_for(session))
+        return {"ok": True, "effort": selection_api.describe_effort(session, config),
+                "selected": selected, "changed": changed}
 
     def selection(self):
         current = self._get_current_model_config() or {}
@@ -893,6 +929,8 @@ class Client:
             return self.initialize(*args, **kwargs)
         if name == "set_session_model":
             return set_session_model(backend, *args, **kwargs)
+        if name == "session_effort":
+            return self.session_effort(*args, **kwargs)
         if name == "sync_startup_workdir":
             return _sync_startup_workdir(backend, *args)
         if name == "apply_shared_project":

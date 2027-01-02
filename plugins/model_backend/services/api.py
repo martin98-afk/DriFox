@@ -228,7 +228,10 @@ def register(services):
     publish_module("stream_sink_registry", "..registries.stream_sink_registry", "StreamSinkRegistry")
     publish_module("stream_validation", "..contracts.stream_validation", "require_stream_finish")
     publish_module("transport_registry", "..registries.transport_registry", "TransportRegistry")
-    publish_module("selection_api", "..core.modelmeta.selection", "ContextWindow", "ModelSelection")
+    publish_module(
+        "selection_api", "..core.modelmeta.selection", "ContextWindow", "ModelSelection",
+        "describe_effort", "effective_session_config", "set_effort", "cycle_effort",
+    )
     publish_module(
         "request_control_api",
         "..contracts.request_control",

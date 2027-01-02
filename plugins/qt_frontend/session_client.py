@@ -314,6 +314,7 @@ class SessionClient(QObject):
         return applied
 
     set_session_model = partialmethod(_send, "set_session_model")
+    session_effort = partialmethod(_send, "session_effort")
     bind_ui_session = partialmethod(_send, "select")
 
     def apply_shared_project_async(self, sid, previous, project, group, settled):
