@@ -361,56 +361,104 @@ def _session_read(host: Any):
     return read
 
 
+
+
+def _send_background_thread(client, session, text, attachments):
+    sid = session.session_id
+    extra = {}
+    if attachments:
+        build = client.listeners.get("prepare_attachments")
+        if not build:
+            return False
+        text, extra = build(sid, text, attachments)
+    if session.metadata.pop("_thread_draft", False):
+        if not session.topic_summary:
+            session.set_topic_summary(
+                " ".join(str(extra.get("_raw_input_text", text)).split())[:60] or "附件消息"
+            )
+        client.backend.trigger_session_start_hook(session)
+    return bool(
+        client.backend.send_to_session(
+            sid, text, session=session, title=session.name, project=session.originating_project, **extra
+        )
+    )
+
+
+def _remote_thread_has_input(backend, session):
+    if any(msg.get("role") == "user" for msg in session.messages):
+        session.__dict__.pop("_remote_first_send_pending", None)
+        return True
+    state = backend.session_snapshot(session.session_id)
+    return bool(state.get("running") or state.get("queued"))
+
+
+def _ensure_thread_runner(client, session):
+    if not (session.metadata.get("model") or {}).get("model_name"):
+        cfg = client._get_current_model_config() or {}
+        session.metadata["model"] = {
+            "model_name": cfg.get("模型名称", ""),
+            "config_id": cfg.get("config_id", ""),
+            "provider_name": cfg.get("provider_name", ""),
+        }
+    return client.backend.ensure_session_runner(session.session_id, session)
+
+
 def _session_thread(host: Any):
     """以现有客户端为执行环境，创建或恢复独立会话，不绑定窗口。"""
     from ..core.conversation.delegated_threads import prepare
 
-    def open_thread(window_id, *, source_id="", session_id="", project="", title=""):
+    def open_thread(window_id, *, session_id):
         client = _resolve_window_by_id(window_id)
-        if not client or bool(source_id) == bool(session_id):
+        if not client or not session_id:
             return {}
         backend = client.backend
-        if session_id:
-            history = backend.history_manager
-            record = history.peek_session_record(session_id) or history.get_session_by_session_id(
-                session_id, cache_messages=False
-            )
-            if not record or record.get("archived") or record.get("is_temp") or record.get("team_run_id"):
-                return {}
-            if "background_owner" in (record.get("metadata") or {}):
-                return {}
-            if backend.bind_service().runner_of(session_id) and not backend.owns_session(session_id):
-                return {}
-            session = backend.get_current_session(session_id)
-            if session is None:
-                backend.register_owned_session(record)
-                session = backend._load_session_from_history(session_id)
-            if not session or session.session_id != session_id:
-                return {}
-        else:
-            if not backend.owns_session(source_id):
-                return {}
-            if source_id in client.open_threads and not backend.ensure_session_runner(source_id):
-                return {}
-            session = prepare(backend, source_id, project=project, title=title[:120], draft=True)
-            if not title:
-                session.name = "新对话"
-        sid = session.session_id
-        if not (session.metadata.get("model") or {}).get("model_name"):
-            cfg = client._get_current_model_config() or {}
-            session.metadata["model"] = {
-                "model_name": cfg.get("模型名称", ""),
-                "config_id": cfg.get("config_id", ""),
-                "provider_name": cfg.get("provider_name", ""),
-            }
-        if not backend.ensure_session_runner(sid, session):
-            if not session_id:
-                backend.forget_session(sid)
+        history = backend.history_manager
+        record = history.peek_session_record(session_id) or history.get_session_by_session_id(
+            session_id, cache_messages=False
+        )
+        if not record or record.get("archived") or record.get("is_temp") or record.get("team_run_id"):
             return {}
-        client.open_threads[sid] = {}
-        return {"session_id": sid, "window_id": window_id}
+        if "background_owner" in (record.get("metadata") or {}):
+            return {}
+        if backend.bind_service().runner_of(session_id) and not backend.owns_session(session_id):
+            return {}
+        session = backend.get_current_session(session_id)
+        if session is None:
+            backend.register_owned_session(record)
+            session = backend._load_session_from_history(session_id)
+        if not session or session.session_id != session_id or not _ensure_thread_runner(client, session):
+            return {}
+        client.open_threads[session_id] = {}
+        return {"session_id": session_id, "window_id": window_id}
 
-    return {"open": open_thread}
+    def start_thread(window_id, *, source_id, text, project="", attachments=None):
+        client = _live_session(window_id, source_id)
+        if not client or not (str(text or "").strip() or attachments):
+            return {}
+        backend = client.backend
+        if source_id in client.open_threads and not backend.ensure_session_runner(source_id):
+            return {}
+        session = prepare(backend, source_id, project=project, title="", draft=True)
+        sid = session.session_id
+        accepted = False
+        try:
+            session.name = "新对话"
+            if not _ensure_thread_runner(client, session):
+                return {}
+            # send_to_session 返回的是队列回执；引擎也可能同步拒绝派发，例如模型未配置。
+            session._remote_first_send_pending = True
+            accepted = _send_background_thread(client, session, text, attachments) and _remote_thread_has_input(
+                backend, session
+            )
+            if not accepted:
+                return {}
+            client.open_threads[sid] = {}
+            return {"session_id": sid, "window_id": window_id}
+        finally:
+            if not accepted:
+                backend.forget_session(sid)
+
+    return {"open": open_thread, "start": start_thread}
 
 
 def _session_list(host: Any):
@@ -441,6 +489,11 @@ def _session_list(host: Any):
                 threads.pop(sid, None)
                 continue
             if thread := target.backend.get_current_session(sid):
+                if getattr(thread, "_remote_first_send_pending", False) and not _remote_thread_has_input(target.backend, thread):
+                    # 排队的首条消息也可能在稍后派发时被拒绝，不能留下空线程。
+                    threads.pop(sid, None)
+                    target.backend.forget_session(sid)
+                    continue
                 sessions.append(thread)
             elif cached and target.backend.history_manager.peek_session_record(sid):
                 out.append(dict(cached))
@@ -695,23 +748,7 @@ def _session_control(host: Any):
             if not runner:
                 return False
             session = runner.session
-            extra = {}
-            if attachments:
-                build = client.listeners.get("prepare_attachments")
-                if not build:
-                    return False
-                text, extra = build(sid, text, attachments)
-            if session.metadata.pop("_thread_draft", False):
-                if not session.topic_summary:
-                    session.set_topic_summary(
-                        " ".join(str(extra.get("_raw_input_text", text)).split())[:60] or "附件消息"
-                    )
-                client.backend.trigger_session_start_hook(session)
-            return bool(
-                client.backend.send_to_session(
-                    sid, text, session=session, title=session.name, project=session.originating_project, **extra
-                )
-            )
+            return _send_background_thread(client, session, text, attachments)
         if request_id:
             # 限本轮的用户插话必须走 worker 的插话回收路径。普通 mailbox 会留给下一轮。
             if mode != "hook" or not event_id or not str(text or "").strip() or attachments:

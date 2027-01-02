@@ -530,17 +530,21 @@ def interrupt(window_id: str, session_id: str, request_id: str = "") -> bool:
         return False
 
 
-def create_session(window_id: str, session_id: str, project: str = "", title: str = "") -> dict:
-    """网页只允许创建独立后台线程，旧宿主不得回退到桌面导航。"""
-    threads = _cap("session.thread")
-    if not threads:
-        return {"ok": False, "error": "电脑端未加载后台会话能力，请重启更新后的 DriFox"}
+
+
+def start_session(window_id: str, session_id: str, text: str, project: str = "", attachments=None) -> dict:
+    """首条消息与独立后台会话一并提交，不回退到先建空会话的旧宿主。"""
+    if not (text.strip() or attachments):
+        return {"ok": False, "error": "请先输入消息或添加附件"}
+    start = (_cap("session.thread") or {}).get("start")
+    if not start:
+        return {"ok": False, "error": "电脑端未加载新版后台会话能力，请重启更新后的 DriFox"}
     if project and project not in projects():
-        return {"ok": False}
+        return {"ok": False, "error": "项目已不可用，请重新选择"}
     if not any(r["session_id"] == session_id and r["window_id"] == window_id for r in windows()):
-        return {"ok": False}
-    created = threads["open"](window_id, source_id=session_id, project=project, title=title)
-    return {"ok": bool(created.get("session_id")), **created}
+        return {"ok": False, "error": "来源窗口或会话已切换，草稿已保留"}
+    created = start(window_id, source_id=session_id, project=project, text=text, attachments=attachments)
+    return {**created, "ok": bool(created.get("session_id"))}
 
 
 def select_session(window_id: str, session_id: str) -> bool:

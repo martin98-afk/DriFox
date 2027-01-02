@@ -14,9 +14,13 @@ const actionsPending = new Set();
 const sendingSessions = new Set();
 const SESSION_KEY = 'mobile_remote_selection';
 try { chosen = sessionStorage.getItem(SESSION_KEY) || ''; } catch {}
-let openingThread = false;
+const NEW_DRAFT_ID = '*new-draft*';
+const NEW_DRAFT_KEY = 'mobile_remote_new_draft';
+let newDraft = null, draftSource = '';
+try { newDraft = JSON.parse(sessionStorage.getItem(NEW_DRAFT_KEY) || 'null'); } catch {}
 let desktopId = '', following = chosen === '*';
 if (following) chosen = '';
+if (newDraft) following = false;
 const unread = new Set();
 const positions = new Map();
 function revisionGuard() {
@@ -27,6 +31,7 @@ function revisionGuard() {
 function selectSession(id) {
   if (actionsPending.has('session')) return;
   $('toast').hidden = true;
+  setNewDraft(null);
   following = !id;
   chosen = id;
   try { sessionStorage.setItem(SESSION_KEY, id || '*'); } catch {}
@@ -79,7 +84,7 @@ async function api(path, body, version = '', controller = new AbortController())
     headers['Content-Type'] = 'application/json';
   }
   opts.signal = controller.signal;
-  const timeout = setTimeout(() => controller.abort(), path === '/api/send-files' ? 120000 :
+  const timeout = setTimeout(() => controller.abort(), path.endsWith('-files') ? 120000 :
     path.startsWith('/api/live?') ? 20000 : body ? 30000 : isState ? 18000 : 12000);
   try {
     const response = await fetch(path, opts);
@@ -398,11 +403,69 @@ function saveDraft(id, text) {
   persistDrafts(id);
 }
 
+function setNewDraft(draft) {
+  newDraft = draft;
+  if (!draft) draftSource = '';
+  try {
+    if (draft) sessionStorage.setItem(NEW_DRAFT_KEY, JSON.stringify(draft));
+    else sessionStorage.removeItem(NEW_DRAFT_KEY);
+  } catch {}
+}
+function showNewDraft(wid, sid, project) {
+  windowId = wid;
+  draftSource = sid;
+  $('currentProject').textContent = newDraft.project || project || '等待电脑窗口';
+  if (sessionId !== NEW_DRAFT_ID) {
+    sessionId = NEW_DRAFT_ID;
+    busy = false;
+    runId = '';
+    leftEdge = null;
+    messageVersion = '';
+    clearOutput();
+    if ($('modelSheet').open) $('modelSheet').close();
+    if ($('workSheet').open) $('workSheet').close();
+    if (typeof resetInlineWork === 'function') resetInlineWork();
+    switchSessionDraft(sessionId, false);
+    $('currentTitle').textContent = '新对话草稿';
+    $('origin').textContent = '未创建会话';
+    $('origin').hidden = false;
+    $('modelBtn').firstElementChild.textContent = '模型';
+    $('modelBtn').title = '发送首条消息后可切换模型';
+    renderPending({}, null);
+    renderMessages([], true);
+    showWelcome();
+  }
+  renderSessionStatus();
+  controls();
+  status(wid && sid ? '已连接' : '等待电脑窗口', wid && sid ? 'on' : '');
+}
+function openNewDraft(project = '') {
+  if (switching || actionsPending.has('session') || sendingSessions.has(NEW_DRAFT_ID)) return;
+  const source = newDraft ? draftSource : sessionId;
+  revisionGuard();
+  following = false;
+  setNewDraft({source, project});
+  dismissDrawer();
+  showNewDraft(windowId, source, windows.find(w => w.session_id === source)?.project);
+  refresh();
+}
+function showWelcome() {
+  const empty = $('messageRows').querySelector('.empty');
+  if (!empty) return;
+  const logo = node('img');
+  logo.src = '/fox.png';
+  logo.alt = '';
+  empty.replaceChildren(logo, node('strong','想聊点什么？'),node('span','发送消息，或从历史会话继续。'));
+  const history = node('button','搜索会话');
+  history.onclick = () => { openSidebar(); $('historySearch').focus(); };
+  empty.append(history);
+}
+
 function controls() {
   const sending = sendingSessions.has(sessionId);
   $('running').hidden = !busy;
   $('steerBtn').disabled = !busy || sending || switching || !online || !$('input').value.trim() || Boolean(fileDrafts.get(sessionId)?.length);
-  $('workBtn').disabled = switching || !sessionId;
+  $('workBtn').disabled = switching || !sessionId || Boolean(newDraft);
   const waiting = !$('pending').hidden && Boolean($('pending').querySelector('form,.actions'));
   if ($('composer').hidden !== waiting) {
     $('composer').hidden = waiting;
@@ -410,12 +473,12 @@ function controls() {
   }
   $('input').placeholder = busy ? '补充或排队…' : physicalKeyboard.matches ? '给 DriFox 发消息，Shift + Enter 换行' : '给 DriFox 发消息…';
   $('input').disabled = waiting || switching || !sessionId;
-  $('modelBtn').disabled = waiting || switching || !online || !windowId || !sessionId;
+  $('modelBtn').disabled = waiting || switching || !online || !windowId || !sessionId || Boolean(newDraft);
   $('attachBtn').disabled = switching || sending || !sessionId;
   $('sendBtn').firstElementChild.textContent = sending ? '发送中' : busy ? '排队' : '发送';
-  $('sendBtn').disabled = waiting || !online || switching || sending || !sessionId || !($('input').value.trim() || fileDrafts.get(sessionId)?.length);
+  $('sendBtn').disabled = waiting || !online || switching || sending || !sessionId || (newDraft && (!windowId || !draftSource)) || !($('input').value.trim() || fileDrafts.get(sessionId)?.length);
   $('stopBtn').disabled = switching || !online || actionsPending.has('/api/interrupt:' + sessionId);
-  $('newSessionBtn').disabled = switching || !online || !windowId || !sessionId || actionsPending.has('session');
+  $('newSessionBtn').disabled = switching || !online || !windowId || !sessionId || sendingSessions.has(NEW_DRAFT_ID) || actionsPending.has('session');
   $('quickNew').disabled = $('newSessionBtn').disabled;
   $('newlineBtn').disabled = $('input').disabled;
   for (const button of $('pending').querySelectorAll('button')) button.disabled = !online || switching || actionsPending.has('pending:' + sessionId);
@@ -560,25 +623,27 @@ async function readState(controller) {
   try {
     const position = output && Date.now() - output.updated >= 1000 ? output.position : null;
     const sync = position ? '&sync_live=1&' + new URLSearchParams(position) : '';
-    const known = messageVersion && !switching && (following || chosen === sessionId);
+    const target = newDraft ? newDraft.source : chosen;
+    const known = !newDraft && messageVersion && !switching && (following || chosen === sessionId);
     const version = known ? '&message_version=' + encodeURIComponent(messageVersion) : '';
-    const path = '/api/state?view=chat' + version + sync + (following ? '&follow=1' : chosen ? '&session_id=' + encodeURIComponent(chosen) : '');
+    const path = '/api/state?view=chat' + version + sync + (!newDraft && following ? '&follow=1' : target ? '&session_id=' + encodeURIComponent(target) : '');
     const data = await api(path, undefined, online && !switching && path === statePath ? stateTag : '', controller);
     if (request !== revision || !token) return;
     failures = 0;
     pairing.forgetInvitation();
     if (!data) {
       if (busy && !output) stateTag = '';
-      if (typeof syncInlineWork === 'function') syncInlineWork();
+      if (!newDraft && typeof syncInlineWork === 'function') syncInlineWork();
       return;
     }
     received = true;
     stateTag = data.stamp;
     statePath = path;
     const snap = data.snapshot || {};
-    const changed = windowId !== data.window_id || sessionId !== (snap.session_id || data.session_id || '');
+    const nextSession = snap.session_id || data.session_id || '';
+    const changed = windowId !== data.window_id || sessionId !== nextSession;
     const nextWindows = data.windows || [];
-    if (changed && sessionId) {
+    if (changed && sessionId && sessionId !== NEW_DRAFT_ID) {
       const box = $('messages');
       positions.delete(sessionId);
       if (box.scrollHeight - box.clientHeight - box.scrollTop > 90) {
@@ -593,19 +658,25 @@ async function readState(controller) {
     }
     desktopId = data.active_session_id || '';
     windows = nextWindows;
-    windowId = data.window_id || '';
-    sessionId = snap.session_id || data.session_id || '';
     online = true;
     $('offline').hidden = true;
     displayFailed = false;
     $('retryBtn').textContent = '立即重试';
     switching = false;
+    if (!newDraft && !chosen && !following && windows.some(w => w.session_id === nextSession && w.desktop)) {
+      setNewDraft({source:'', project:''});
+    }
+    if (newDraft) {
+      showNewDraft(data.window_id || '', nextSession, snap.project);
+      return;
+    }
+    windowId = data.window_id || '';
+    sessionId = nextSession;
     if (changed && $('modelSheet').open) $('modelSheet').close();
     if (changed && $('workSheet').open) $('workSheet').close();
     if (changed || !data.live) clearOutput();
     $('currentProject').textContent = snap.project || (windowId ? '项目名暂不可用' : '等待电脑窗口');
     if (changed || draftOwner !== sessionId) switchSessionDraft(sessionId, draftOwner === '');
-    const initial = !chosen && !following;
     if (!following && sessionId && chosen !== sessionId) {
       if (chosen) notify('原会话已关闭，已切换到可用会话');
       chosen = sessionId;
@@ -613,10 +684,6 @@ async function readState(controller) {
     }
     unread.delete(sessionId);
     const win = windows.find(w => w.session_id === sessionId);
-    if (win?.desktop && initial && !openingThread) {
-      openingThread = true;
-      queueMicrotask(() => $('quickNew').click());
-    }
     $('origin').textContent = win?.desktop ? '电脑当前' : win?.thread ? '网页后台' : '';
     $('origin').hidden = !$('origin').textContent;
     $('currentTitle').textContent = win?.title || snap.name || '选择会话';
@@ -645,20 +712,12 @@ async function readState(controller) {
       } else renderMessages([...older,...tail], changed);
       messageVersion = snap.message_version || '';
     }
-    if (typeof syncInlineWork === 'function' && !(win?.desktop && initial)) syncInlineWork();
+    if (typeof syncInlineWork === 'function') syncInlineWork();
     const empty = $('messageRows').querySelector('.empty');
     if (empty && win && !tail.length) {
       if (win.permission_id || win.question_id || win.state === 'question') empty.textContent = '请处理下方请求，对话将继续。';
       else if (busy) empty.textContent = '';
-      else {
-        const logo = node('img');
-        logo.src = '/fox.png';
-        logo.alt = '';
-        empty.replaceChildren(logo, node('strong','想聊点什么？'),node('span','发送消息，或从历史会话继续。'));
-        const history = node('button','搜索会话');
-        history.onclick = () => { openSidebar(); $('historySearch').focus(); };
-        empty.append(history);
-      }
+      else showWelcome();
     }
     const prevPending = pendingKey;
     renderPending(data.pending || {}, win);
@@ -843,7 +902,8 @@ function logout(message = '') {
   resetTree();
   if (typeof resetInlineWork === 'function') resetInlineWork();
   unread.clear();
-  following = openingThread = false;
+  following = false;
+  setNewDraft(null);
   try { sessionStorage.removeItem(SESSION_KEY); } catch {}
   $('sessions').replaceChildren();
   $('sessions').signature = '';
@@ -1413,8 +1473,8 @@ $('retryBtn').onclick = async () => {
 };
 window.addEventListener('online', refresh);
 $('followBtn').onclick = () => { dismissDrawer(); selectSession(following ? sessionId : ''); };
-$('quickNew').onclick = () => submitAction($('quickNew'), '/api/session/new', {window_id:windowId, session_id:sessionId});
-$('newSessionBtn').onclick = () => submitAction($('newSessionBtn'), '/api/session/new', {window_id:windowId, session_id:sessionId, project:$('projectSel').hidden ? '' : $('projectSel').value});
+$('quickNew').onclick = () => openNewDraft();
+$('newSessionBtn').onclick = () => openNewDraft($('projectSel').hidden ? '' : $('projectSel').value);
 $('logoutBtn').onclick = () => $('logoutSheet').showModal();
 $('logoutCancel').onclick = () => $('logoutSheet').close();
 $('logoutConfirm').onclick = async () => {
@@ -1472,11 +1532,13 @@ async function sendMessage(steer) {
   const input = $('input');
   const draft = input.value;
   const target = sessionId;
-  const body = {window_id:windowId, session_id:target, text:draft.trim()};
+  const starting = newDraft;
+  const body = {window_id:windowId, session_id:starting ? draftSource : target, text:draft.trim()};
+  if (starting) body.project = starting.project;
   if (steer) body.request_id = runId;
   const files = fileDrafts.get(target);
   const epoch = generation;
-  if ($('sendBtn').disabled || !online || switching || sendingSessions.has(target) || !sessionId || !(draft.trim() || files?.length) || (steer && (!busy || files?.length))) return;
+  if ($('sendBtn').disabled || !online || switching || sendingSessions.has(target) || !body.session_id || !body.window_id || !(draft.trim() || files?.length) || (steer && (!busy || files?.length))) return;
   const wasBusy = busy;
   sendingSessions.add(target);
   renderFiles();
@@ -1484,7 +1546,9 @@ async function sendMessage(steer) {
   try {
     if (files?.length) body.files = await Promise.all(files.map(encodeFile));
     if (epoch !== generation) return;
-    await api(steer ? '/api/steer' : body.files ? '/api/send-files' : '/api/send', body);
+    const path = steer ? '/api/steer' : '/api/send' + (starting ? '-new' : '') + (body.files ? '-files' : '');
+    const data = await api(path, body);
+    if (starting && !data.session_id) throw new Error('未收到新会话确认，草稿已保留。');
     if (epoch !== generation) return;
     fileDrafts.delete(target);
     $('toast').hidden = true;
@@ -1492,7 +1556,8 @@ async function sendMessage(steer) {
     else if (wasBusy) notify('已提交到该会话的发送队列');
     if (drafts.get(target) === draft) saveDraft(target, '');
     if (target === sessionId && input.value === draft) { input.value = ''; fitInput(); }
-    await refresh();
+    if (starting && starting === newDraft) selectSession(data.session_id);
+    else await refresh();
   } catch (err) { if (epoch === generation) { notify(err.message); await refresh(); } }
   finally { if (epoch === generation) { sendingSessions.delete(target); renderFiles(); controls(); } }
 }

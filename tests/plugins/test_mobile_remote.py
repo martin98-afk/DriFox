@@ -64,14 +64,30 @@ def test_web_refresh_does_not_starve_slow_session_or_sidebar(node_for_template):
     subprocess.run([node_for_template("javascript"), str(script), str(chat)], check=True, timeout=10)
 
 
-def test_new_session_targets_current_session(remote, monkeypatch):
+def test_new_session_requires_a_first_message(remote, monkeypatch):
+    calls = []
+
+    def start(wid, **kwargs):
+        calls.append((wid, kwargs))
+        return dict(window_id=wid, session_id="separate")
+
     caps = {
         "conversation.activity": {"sessions": lambda: [dict(window_id="window", session_id="current")]},
-        "session.thread": {"open": lambda wid, **kw: dict(window_id=wid, session_id="separate")},
+        "session.thread": {"open": start, "start": start},
     }
     monkeypatch.setattr(bridge, "_cap", caps.get)
-    assert remote[1]("/api/session/new", {"window_id": "window", "session_id": "current"})["ok"]
-    assert not remote[1]("/api/session/new", {"window_id": "window", "session_id": "stale"})["ok"]
+    request = remote[1]
+    target = dict(window_id="window", session_id="current")
+    assert not request("/api/session/new", target)["ok"]
+    assert not request("/api/send-new", dict(target, text="  "))["ok"]
+    assert not request("/api/send-new", dict(target, session_id="stale", text="消息"))["ok"]
+    assert not request("/api/send-new-files", dict(target, files=[]))["ok"]
+    assert calls == []
+    assert request("/api/send-new", dict(target, text="消息"))["session_id"] == "separate"
+    assert request("/api/send-new-files", dict(target, files=[{"name": "first.txt", "data": "YQ=="}]))["ok"]
+    assert len(calls) == 2
+    assert calls[0][1]["source_id"] == "current" and calls[0][1]["text"] == "消息"
+    assert Path(calls[1][1]["attachments"][0]).read_bytes() == b"a"
 
 
 def test_closed_window_falls_back_to_live_window(remote, monkeypatch):
@@ -224,12 +240,12 @@ def test_new_session_in_existing_project_checks_target(remote, monkeypatch):
         "session.history": {"projects": lambda: ["甲", "乙"]},
         "window.current": lambda: {"window_id": "w"},
         "conversation.activity": {"sessions": lambda: [{"window_id": "w", "session_id": "s"}]},
-        "session.thread": {"open": lambda wid, **kw: changes.append(kw["project"]) or {"session_id": "new"}},
+        "session.thread": {"start": lambda wid, **kw: changes.append(kw["project"]) or {"session_id": "new"}},
     }
     monkeypatch.setattr(bridge, "_cap", caps.get)
 
     def create(**data):
-        return remote[1]("/api/session/new", dict(window_id="w", **data))["ok"]
+        return remote[1]("/api/send-new", dict(window_id="w", text="首条消息", **data))["ok"]
 
     assert create(session_id="s", project="乙")
     assert not create(session_id="old", project="甲")
@@ -1069,7 +1085,7 @@ def test_parallel_session_streams_and_selection(remote, monkeypatch):
         },
         "session.list": lambda **kw: [dict(session_id=k, config_id="p", model="chat") for k in streams],
         "session.read": read,
-        "session.thread": {"open": lambda wid, **kw: dict(window_id=wid, session_id="c")},
+        "session.thread": {"start": lambda wid, **kw: dict(window_id=wid, session_id="c")},
         "session.new": lambda *a, **kw: pytest.fail("新建不能走交接队列"),
         "stream.subscribe": lambda *a: None,
         "session.interrupt": lambda **kw: actions.append(kw) or True,
@@ -1095,11 +1111,11 @@ def test_parallel_session_streams_and_selection(remote, monkeypatch):
         dict(target, config_id="p", model="next"),
         dict(window_id="w", expected_session_id="b", request_id="run-b"),
     ]
-    assert request("/api/session/new", target)["session_id"] == "c"
+    assert request("/api/send-new", dict(target, text="首条消息"))["session_id"] == "c"
     assert current["session_id"] == "a"
     assert request("/api/model", dict(target, session_id="a", provider="p", model="chat"))["ok"]
     assert request("/api/interrupt", dict(target, session_id="a", request_id="run-a"))["ok"]
-    assert not request("/api/session/new", dict(target, session_id="stale"))["ok"]
+    assert not request("/api/send-new", dict(target, session_id="stale", text="首条消息"))["ok"]
 
 
 def test_chat_pages_ignore_tools_and_keep_work_accessible(remote, monkeypatch):

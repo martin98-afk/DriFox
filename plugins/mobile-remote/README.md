@@ -81,7 +81,7 @@ Tailscale 设备登录独立于 DriFox 的模型、同步及 MCP OAuth。浏览�
 ### 同时处理几个会话
 
 1. 宽屏左侧直接显示电脑的全局会话树。手机点左上角的会话标题展开。置顶、自定义分区、最近、项目、别名和排序沿用桌面侧栏设置。网页上的展开、收起、搜索和筛选只影响当前页面。点刷新可同步桌面刚做的整理。
-2. 新建和恢复个人历史会话使用独立后台线程，保持电脑前台不变。首次连接优先进入已有网页线程，没有时准备一个空白草稿，发送后才进入历史。每个标签页单独记住选择。选定项目后点「新建」可在该项目开始对话。
+2. 新建和恢复个人历史会话使用独立后台线程，保持电脑前台不变。首次连接优先进入已有网页线程，没有时显示网页本地草稿；手动点「新建」也只进入草稿，不会创建后台会话或写入历史。首条文字或附件消息提交成功后才进入真实会话。每个标签页单独记住选择。选定项目后点「新建」可在该项目开始对话。
 3. 点标有「电脑当前」的会话可直接查看和操作电脑正在使用的对话，包括发送、停止和切换模型。点「跟随电脑」可自动跟随电脑切换。A 还在回复时，可以在 B 里发送，侧栏会显示进行中、待回答和待授权等状态。
 4. 点输入区的模型名，搜索服务商或模型并选中，点「应用到此会话」。网页核对服务商与模型后提示成功。下一次回复使用新模型，正在生成的回复继续使用原模型。此操作不改变其他会话的模型选择或全局默认值。
 
@@ -123,9 +123,9 @@ Tailscale 设备登录独立于 DriFox 的模型、同步及 MCP OAuth。浏览�
 
 - ui/core 负责 HTTP、配对凭证、事件与 Tailscale 线路管理。ui/dispatch.py 将会话与窗口操作投递到 Qt 主线程。设置页用 segno 在本机生成二维码。
 - web/index.html、chat.css 和 chat.js 提供远程对话页。鉴权后 GET /api/sidebar 读取 history-manager 的全局会话数据，/tree.js 提供与桌面共用的无数据树投影代码。pair.js 负责配对，work.js 负责工作记录，sw.js 清理旧缓存，网页与脚本从服务端加载。
-- GET /api/pairing 根据连接来源返回验证模式及公开实例标识。新固定码附带 `pin_digits: 6`，旧长口令不附带该字段。已开启局域网监听时，直连的内网设备使用 once 模式。POST /api/pair 使用 mode（once 或 fixed）和 code 配对。GET /api/live 使用 session_id、cursor 和 offset 获取增量，最长等待 12 秒，游标不匹配时返回当前完整正文。可带 pending_chars 等待核验前的字数变化，不传输待核验的草稿。正文请求延迟时，聊天页在 /api/state 加 sync_live=1、cursor 和 offset，由 live_part 补齐同一会话的增量。GET /api/state 使用 `X-DriFox-State` 请求头，首次传 `initial`，后续传上次成功同步的响应头值。鉴权后若快照相同，返回 HTTP 200 和 `{"ok":true,"unchanged":true}`，否则返回完整快照。旧页面通过带有 X-Forwarded-Proto 的代理访问时返回完整快照，直连时仍支持 If-None-Match 和 304。POST /api/steer 向指定运行中的会话补充文字。GET /api/state（支持 session_id 或 window_id 选会话）、/api/projects、/api/history、/api/events 读取快照、项目列表、历史、事件流。历史接口支持 project、q 和 offset 参数。GET /api/messages 接受 window_id、session_id 和 before，按消息位置向前分页。POST /api/send、/api/interrupt、/api/session/new、/api/session/select、/api/session/focus（仅显式切换电脑）、/api/permission、/api/question 和 /api/unpair 执行对应动作。GET /api/models 按窗口和会话列出可选服务商与模型；POST /api/model 提交 window_id、session_id、provider 和 model 并应用到指定会话。客户端通过 Authorization Bearer 请求头鉴权；旧客户端的 token 查询参数仅在事件流入口兼容。
+- GET /api/pairing 根据连接来源返回验证模式及公开实例标识。新固定码附带 `pin_digits: 6`，旧长口令不附带该字段。已开启局域网监听时，直连的内网设备使用 once 模式。POST /api/pair 使用 mode（once 或 fixed）和 code 配对。GET /api/live 使用 session_id、cursor 和 offset 获取增量，最长等待 12 秒，游标不匹配时返回当前完整正文。可带 pending_chars 等待核验前的字数变化，不传输待核验的草稿。正文请求延迟时，聊天页在 /api/state 加 sync_live=1、cursor 和 offset，由 live_part 补齐同一会话的增量。GET /api/state 使用 `X-DriFox-State` 请求头，首次传 `initial`，后续传上次成功同步的响应头值。鉴权后若快照相同，返回 HTTP 200 和 `{"ok":true,"unchanged":true}`，否则返回完整快照。旧页面通过带有 X-Forwarded-Proto 的代理访问时返回完整快照，直连时仍支持 If-None-Match 和 304。POST /api/steer 向指定运行中的会话补充文字。GET /api/state（支持 session_id 或 window_id 选会话）、/api/projects、/api/history、/api/events 读取快照、项目列表、历史、事件流。历史接口支持 project、q 和 offset 参数。GET /api/messages 接受 window_id、session_id 和 before，按消息位置向前分页。POST /api/send、/api/interrupt、/api/send-new、/api/send-new-files、/api/session/select、/api/session/focus（仅显式切换电脑）、/api/permission、/api/question 和 /api/unpair 执行对应动作。GET /api/models 按窗口和会话列出可选服务商与模型；POST /api/model 提交 window_id、session_id、provider 和 model 并应用到指定会话。客户端通过 Authorization Bearer 请求头鉴权；旧客户端的 token 查询参数仅在事件流入口兼容。
 - 新网页对 /api/state、/api/events 和 /api/messages 使用 `view=chat`。正文单独编号，跳过内部通知、工具调用和工具输出。工作记录使用 /api/messages 的 `view=work`，首屏可省略 before。旧版混合消息接口保留原编号，分页位置不可互用。
-- 新建会话同时传当前 window_id 和 session_id。历史切换传目标 session_id。授权和提问额外携带当前请求的 call_id 以及宿主提供的 request_id，提交时复核目标。过期操作返回错误。
+- 首次发送用 `/api/send-new`（正文）或 `/api/send-new-files`（附件），携带来源 `window_id`、`session_id` 及可选的 `project`；成功返回新会话 ID。旧 `/api/session/new` 不再创建会话。历史切换传目标 session_id。授权和提问额外携带当前请求的 call_id 以及宿主提供的 request_id，提交时复核目标。过期操作返回错误。
 - 文件管理器使用已配对的 POST /api/files/list、preview、download、save 和 upload。文件下载使用请求头鉴权，上传使用二进制请求体。每次访问根据电脑配置校验目录，保存时核对预览版本。
 - 带附件的消息通过已鉴权的 POST /api/send-files 提交 window_id、session_id、text 和 files（每项为 name 与 Base64 编码的 data）。插件将文件保存到自身数据目录的 uploads 子目录，再通过能力池 session.send 交给指定会话。宿主拒收时清理该批文件；已接收的文件保留供会话再次读取，需要释放空间时可在电脑上删除已不用的附件。
 - 回归测试命令为 `python -m pytest -q tests/plugins/test_mobile_remote*.py`。

@@ -4,7 +4,7 @@
 - 静态：``/``、``/manifest.webmanifest``、``/sw.js``、``/icon.svg``（免鉴权，不含设备凭证）
 - 配对：``GET /api/pairing`` 查询方式，``POST /api/pair`` 校验后签发设备凭证
 - 状态：``GET /api/state``、``GET /api/history``、``GET /api/events``（SSE）
-- 动作：``POST /api/send``、``/api/interrupt``、``/api/session/new``、
+- 动作：``POST /api/send``、``/api/send-new``、``/api/send-new-files``、``/api/interrupt``、
   ``/api/session/select``、``/api/permission``、``/api/question``
 
 鉴权：``Authorization: Bearer <token>`` 或查询参数 ``token``（EventSource 不能带自定义头）。
@@ -25,7 +25,7 @@ from typing import Any, Dict
 from urllib.parse import parse_qs, urlparse
 
 from .bridge import change_model, model_choices, session_effort
-from .bridge import create_session, focus_session, history_page, projects, sidebar_data, sidebar_script
+from .bridge import focus_session, history_page, projects, sidebar_data, sidebar_script, start_session
 from .bridge import interrupt as _interrupt
 from .bridge import windows as _windows
 from .bridge import permission_answer as _permission_answer
@@ -391,7 +391,8 @@ class _Handler(BaseHTTPRequestHandler):
         if route.startswith("/api/files/"):
             handle_files(self, route.removeprefix("/api/files/"))
             return
-        body = self._body(MAX_FILE_BODY if route == "/api/send-files" else MAX_BODY)
+        with_files = route in ("/api/send-files", "/api/send-new-files")
+        body = self._body(MAX_FILE_BODY if with_files else MAX_BODY)
         if body is None:
             return
         if route == "/api/unpair":
@@ -422,23 +423,37 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(result, 200 if result["ok"] else 409)
             return
 
-        if route == "/api/send-files":
-            try:
-                ok = send_files(
-                    self.service.auth.data_dir(),
-                    body.get("files"),
-                    lambda paths: call(_send_message, window_id, session_id, str(body.get("text") or ""), paths),
-                )
-            except UploadError as exc:
-                self._json({"ok": False, "error": str(exc)}, 400)
+        if route in ("/api/send", "/api/send-files", "/api/send-new", "/api/send-new-files"):
+            text = str(body.get("text") or "")
+            result = None
+
+            def submit(paths=None):
+                nonlocal result
+                if route in ("/api/send-new", "/api/send-new-files"):
+                    result = call(start_session, window_id, session_id, text, str(body.get("project") or ""), paths)
+                    return result["ok"]
+                if paths:
+                    return call(_send_message, window_id, session_id, text, paths)
+                return call(_send_message, window_id, session_id, text)
+
+            if with_files:
+                try:
+                    ok = send_files(self.service.auth.data_dir(), body.get("files"), submit)
+                except UploadError as exc:
+                    self._json({"ok": False, "error": str(exc)}, 400)
+                    return
+                except OSError:
+                    self._json({"ok": False, "error": "电脑无法保存附件，请检查磁盘空间与目录权限"}, 500)
+                    return
+                error = "附件未发送，请检查会话是否仍然打开"
+            else:
+                ok = submit()
+                error = "未能发送到此会话，草稿已保留"
+            if result is not None and ok:
+                self._json(result)
                 return
-            except OSError:
-                self._json({"ok": False, "error": "电脑无法保存附件，请检查磁盘空间与目录权限"}, 500)
-                return
-            error = "附件未发送，请检查会话是否仍然打开"
-        elif route == "/api/send":
-            ok = call(_send_message, window_id, session_id, str(body.get("text") or ""))
-            error = "未能发送到此会话，草稿已保留"
+            if result is not None:
+                error = result.get("error") or error
         elif route == "/api/steer":
             ok = call(_steer, window_id, session_id, str(body.get("text") or ""), str(body.get("request_id") or ""))
             error = "本轮已结束、等待确认或不支持即时补充，草稿已保留"
@@ -446,13 +461,8 @@ class _Handler(BaseHTTPRequestHandler):
             ok = call(_interrupt, window_id, session_id, str(body.get("request_id") or ""))
             error = "这轮回复已结束或已切换，未停止后续回复"
         elif route == "/api/session/new":
-            project = str(body.get("project") or "")
-            result = call(create_session, window_id, session_id, project, str(body.get("title") or ""))
-            ok = result["ok"]
-            if ok:
-                self._json(result)
-                return
-            error = result.get("error") or "无法新建后台会话，请刷新后重试"
+            ok = False
+            error = "请刷新远程页面，然后发送首条消息以新建会话"
         elif route == "/api/session/focus":
             ok = call(focus_session, window_id, session_id)
             if ok:

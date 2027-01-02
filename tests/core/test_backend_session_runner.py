@@ -89,6 +89,34 @@ def _make_backend():
     return backend, svc, session_a, session_b, engines
 
 
+def test_background_thread_requires_first_message_and_discards_rejected_start(qapp, monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.session_backend.capabilities import ui_core
+
+    backend, _, source, _, engines = _make_backend()
+    backend._history_manager = SimpleNamespace(peek_session_record=lambda sid: None)
+    backend.set_current_session(source)
+    client = SimpleNamespace(backend=backend, open_threads={}, _get_current_model_config=lambda: {})
+    monkeypatch.setattr(ui_core, "_resolve_window_by_id", lambda wid: client)
+    start = ui_core._session_thread(client)["start"]
+    owned = set(backend._owned_session_ids)
+    assert not start("win-p2b", source_id=source.session_id, text="   ")
+    assert not client.open_threads and set(backend._owned_session_ids) == owned
+
+    original = _FakeEngine.send_message
+    monkeypatch.setattr(_FakeEngine, "send_message", lambda *a, **k: False)
+    assert not start("win-p2b", source_id=source.session_id, text="首条消息未通过")
+    assert not client.open_threads and set(backend._owned_session_ids) == owned
+    monkeypatch.setattr(_FakeEngine, "send_message", original)
+
+    result = start("win-p2b", source_id=source.session_id, text="首条消息")
+    sid = result["session_id"]
+    assert list(client.open_threads) == [sid]
+    assert engines[sid].sent == [("首条消息", {})]
+    assert backend._ui_session_id == source.session_id
+
+
 def test_send_to_session_creates_runner_and_drives_engine(qapp):
     backend, svc, sa, sb, engines = _make_backend()
 

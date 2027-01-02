@@ -8,12 +8,13 @@ function page() {
   const el = {open:true, value:'', dataset:{}, addEventListener:noop, querySelector:() => ({})};
   const requests = [];
   const ctx = vm.createContext({
-    AbortController, setInterval:noop, setTimeout:noop, clearTimeout:noop,
+    AbortController, queueMicrotask, setInterval:noop, setTimeout:noop, clearTimeout:noop,
     document:{documentElement:el, getElementById:() => el, querySelector:() => el, querySelectorAll:() => []},
     navigator:{}, window:el, matchMedia:() => el, setupPairing:() => ({show:noop})
   });
   vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);
   const defer = controller => new Promise(resolve => requests.push({controller, resolve}));
+  vm.runInContext('const realReadState = readState', ctx);
   ctx.readState = defer;
   ctx.api = (_path, _body, _version, controller) => defer(controller);
   ctx.drawSidebar = ctx.renderProjects = ctx.controls = noop;
@@ -119,7 +120,49 @@ function fileLinks() {
 
 fileLinks();
 toolGroups();
-Promise.all([conversation(), sidebar()]).catch(err => {
+async function newChatDraft() {
+  const {ctx} = page();
+  const realRead = vm.runInContext('realReadState', ctx);
+  const calls = [];
+  const elements = new Map();
+  ctx.document.getElementById = id => {
+    if (!elements.has(id)) elements.set(id, {value:'', hidden:true, firstElementChild:{}, querySelector:() => null, close(){}});
+    return elements.get(id);
+  };
+  const noop = () => {};
+  ctx.clearOutput = ctx.renderMessages = ctx.renderPending = ctx.fitInput = ctx.renderFiles = ctx.renderSessionStatus = ctx.refresh = noop;
+  ctx.pairingStub = {forgetInvitation:noop};
+  vm.runInContext('pairing.forgetInvitation = pairingStub.forgetInvitation', ctx);
+  let reject = true;
+  ctx.api = async (path, body) => {
+    if (!body) return {snapshot:{session_id:'desktop', project:'甲'}, window_id:'w',
+      windows:[{session_id:'desktop', desktop:true}], active_session_id:'desktop'};
+    calls.push({path, body});
+    if (reject) throw new Error('暂不可发送');
+    return {session_id:'new'};
+  };
+  await realRead(new AbortController());
+  assert.equal(ctx.document.getElementById('currentTitle').textContent, '新对话草稿');
+  assert.equal(calls.length, 0);
+  ctx.document.getElementById('projectSel').value = '乙';
+  ctx.document.getElementById('projectSel').hidden = false;
+  ctx.openNewDraft('乙');
+  const input = ctx.document.getElementById('input');
+  input.value = '首条消息';
+  await realRead(new AbortController());
+  assert.equal(calls.length, 0);
+  await ctx.sendMessage(false);
+  assert.equal(input.value, '首条消息');
+  reject = false;
+  await ctx.sendMessage(false);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[1])), {
+    path:'/api/send-new', body:{window_id:'w', session_id:'desktop', text:'首条消息', project:'乙'}
+  });
+  assert.equal(vm.runInContext('chosen', ctx), 'new');
+  assert.equal(input.value, '');
+}
+
+Promise.all([conversation(), sidebar(), newChatDraft()]).catch(err => {
   console.error(err);
   process.exitCode = 1;
 });
