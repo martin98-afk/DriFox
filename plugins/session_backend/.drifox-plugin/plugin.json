@@ -125,6 +125,7 @@
       "session.ui_session_interrupt": "ui_session_interrupt",
       "session.ui_session_new": "ui_session_new",
       "session.ui_session_thread": "ui_session_thread",
+      "session.ui_session_message_action": "ui_session_message_action",
       "session.ui_session_send": "ui_session_send",
       "session.tool_agent_read": "tool_agent_read",
       "session.tool_get_agent_prompt": "tool_get_agent_prompt",

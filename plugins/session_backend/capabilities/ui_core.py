@@ -430,18 +430,34 @@ def _session_thread(host: Any):
         client.open_threads[session_id] = {}
         return {"session_id": session_id, "window_id": window_id}
 
-    def start_thread(window_id, *, source_id, text, project="", attachments=None):
+    def start_thread(window_id, *, source_id, text, project="", attachments=None, provider="", model=""):
         client = _live_session(window_id, source_id)
         if not client or not (str(text or "").strip() or attachments):
             return {}
         backend = client.backend
         if source_id in client.open_threads and not backend.ensure_session_runner(source_id):
             return {}
+        model_meta = None
+        if provider or model:
+            selection = client.selection()
+            config = selection._valid_configs.get(provider, {})
+            if (
+                not provider or not model
+                or config.get("capability_type") != "chat"
+                or model not in selection._get_model_list_for_provider(provider)
+            ):
+                return {"error": "请选择该服务商下可用的聊天模型"}
+            resolved = selection._resolve_model_config_for(provider, model)
+            if not resolved:
+                return {"error": "所选模型已不可用，请重新选择"}
+            model_meta = {"config_id": provider, "model_name": model, "provider_name": resolved.get("provider_name", "")}
         session = prepare(backend, source_id, project=project, title="", draft=True)
         sid = session.session_id
         accepted = False
         try:
             session.name = "新对话"
+            if model_meta is not None:
+                session.metadata["model"] = model_meta
             if not _ensure_thread_runner(client, session):
                 return {}
             # send_to_session 返回的是队列回执；引擎也可能同步拒绝派发，例如模型未配置。
@@ -458,6 +474,24 @@ def _session_thread(host: Any):
                 backend.forget_session(sid)
 
     return {"open": open_thread, "start": start_thread}
+
+
+
+def _session_message_action(host):
+    """只允许精确归属会话的普通用户轮次操作，不接受任意消息正文补丁。"""
+    from ..services.message_actions import edit_round
+
+    def action(window_id, session_id, operation, index, version):
+        client = _live_session(window_id, session_id)
+        if client is None:
+            return {"ok": False, "error": "该会话已关闭"}
+        try:
+            return edit_round(client.backend, session_id, operation, index, version)
+        except Exception as exc:
+            logger.warning(f"[Capability] 用户轮次修改失败: {exc}")
+            return {"ok": False, "error": "会话修改失败，请刷新后重试"}
+
+    return action
 
 
 def _session_list(host: Any):
@@ -1026,6 +1060,7 @@ def publish(services):
     services.provide("ui_session_interrupt", bind(_session_interrupt))
     services.provide("ui_session_new", bind(_session_new))
     services.provide("ui_session_thread", bind(_session_thread))
+    services.provide("ui_session_message_action", bind(_session_message_action))
     services.provide("ui_session_send", bind(_session_send))
 
 

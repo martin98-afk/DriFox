@@ -237,6 +237,46 @@ def _seed_session(mw, sid: str, title: str, messages: list) -> None:
     mw.history_manager.flush()
 
 
+
+def test_remote_history_mutation_rebuilds_current_qt_view(flow):
+    """远端删一轮后 Qt 实际卡片和持久化历史一起更新，输入草稿不丢。"""
+    from plugins.session_backend.capabilities.chat_projection import message_version
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from drifox_zero.capabilities import bootstrap
+
+    mw, qtbot, backend = flow["mw"], flow["qtbot"], flow["backend"]
+    bootstrap.ensure_registered("ui")
+    pool = CapabilityRegistry.get_instance().build_pool(
+        plugin="remote-message-test", host=mw, surface="ui", declared={"session.message_action"}
+    )
+    edit_round = pool["session.message_action"]
+    sid = "remote-history-view"
+    flow["seeded"].add(sid)
+    flow["history_sids"].add(sid)
+    _seed_session(mw, sid, "远程消息测试", [
+        {"role": "user", "content": "first-remote"},
+        {"role": "assistant", "content": "reply-first"},
+        {"role": "user", "content": "second-remote"},
+        {"role": "assistant", "content": "reply-second"},
+    ])
+    mw._switch_to_session_by_id(sid)
+    qtbot.waitUntil(lambda: mw._current_session_id == sid and len(mw._message_batch) >= 4, timeout=10000)
+    session = backend.get_current_session(sid)
+    assert session is not None
+    mw.input_area.setPlainText("桌面未发送草稿")
+    assert edit_round(mw._window_id, sid, "delete", 0, message_version(session))["ok"]
+
+    def contents():
+        return [m.get("content") for batch in mw._message_batch for m in batch]
+
+    qtbot.waitUntil(lambda: "second-remote" in contents() and "first-remote" not in contents(), timeout=10000)
+    assert mw._current_session_id == sid
+    assert edit_round(mw._window_id, sid, "undo", 0, message_version(session))["ok"]
+    qtbot.waitUntil(lambda: "second-remote" not in contents(), timeout=10000)
+    assert mw._current_session_id == sid
+    assert mw.input_area.toPlainText() == "桌面未发送草稿"
+
+
 @pytest.mark.parametrize("entry", ["startup", "startup_early", "project", "new_chat"])
 def test_first_send_preserves_draft_workbench(flow, monkeypatch, entry):
     """首发保留新建页的插件页、动态页签和选中项，切走后仅本会话能恢复。"""

@@ -808,6 +808,16 @@ class SessionEventsMixin(ConversationHost):
         from ...dependencies import run_events
 
         etype = str(event.get("type") or "")
+        if etype == "remote_history_changed":
+            # 先接收后端权威投影，再重建本地卡片；不走桌面历史写回路径。
+            self._history_preview_messages = None
+            store = self._safe_instance_attr(self, "_undo_delete_store")
+            if store:
+                store.clear("remote-history-change")
+                self._hide_undo_delete_card()
+            self._full_rebuild_after_restore()
+            self._finalize_local_session_mutation(reset_backend=False)
+            return
         if event.get("background_view"):
             # 后台通道另有执行器，桌面只接收当前会话的投影，不会收到本窗口的引擎回调。
             if etype == "messages_updated":

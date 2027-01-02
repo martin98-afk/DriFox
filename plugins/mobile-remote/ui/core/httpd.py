@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Dict
 from urllib.parse import parse_qs, urlparse
 
-from .bridge import change_model, model_choices, session_effort
+from .bridge import change_model, model_choices, session_effort, user_message_action
 from .bridge import focus_session, history_page, projects, sidebar_data, sidebar_script, start_session
 from .bridge import interrupt as _interrupt
 from .bridge import windows as _windows
@@ -454,6 +454,15 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(result, 200 if result["ok"] else 409)
             return
 
+        if route == "/api/message/action":
+            action, index, version = body.get("action"), body.get("index"), body.get("message_version")
+            if action not in ("undo", "delete") or type(index) is not int or index < 0 or not isinstance(version, str) or not version or len(version) > 128:
+                self._json({"ok": False, "error": "消息操作参数无效"}, 400)
+                return
+            result = call(user_message_action, window_id, session_id, action, index, version)
+            self._json(result, 200 if result.get("ok") else 409)
+            return
+
         if route == "/api/model":
             result = call(
                 change_model, window_id, session_id, str(body.get("provider") or ""), str(body.get("model") or "")
@@ -464,11 +473,18 @@ class _Handler(BaseHTTPRequestHandler):
         if route in ("/api/send", "/api/send-files", "/api/send-new", "/api/send-new-files"):
             text = str(body.get("text") or "")
             result = None
+            selection = ()
+            if route in ("/api/send-new", "/api/send-new-files") and ("provider" in body or "model" in body):
+                provider, model = body.get("provider"), body.get("model")
+                if not all(isinstance(v, str) and v.strip() and len(v) <= 512 for v in (provider, model)):
+                    self._json({"ok": False, "error": "模型或服务商标识无效"}, 400)
+                    return
+                selection = (provider, model)
 
             def submit(paths=None):
                 nonlocal result
                 if route in ("/api/send-new", "/api/send-new-files"):
-                    result = call(start_session, window_id, session_id, text, str(body.get("project") or ""), paths)
+                    result = call(start_session, window_id, session_id, text, str(body.get("project") or ""), paths, *selection)
                     return result["ok"]
                 if paths:
                     return call(_send_message, window_id, session_id, text, paths)

@@ -90,6 +90,62 @@ def test_new_session_requires_a_first_message(remote, monkeypatch):
     assert Path(calls[1][1]["attachments"][0]).read_bytes() == b"a"
 
 
+
+def test_new_session_uses_explicit_model_without_changing_source(remote, monkeypatch):
+    calls = []
+
+    def start(wid, **kwargs):
+        calls.append((wid, kwargs))
+        return {"window_id": wid, "session_id": "separate"}
+
+    rows = [{"window_id": "w", "session_id": "source", "config_id": "p1", "model": "m1"}]
+    caps = {
+        "conversation.activity": {"sessions": lambda: rows},
+        "session.thread": {"start": start},
+        "provider.list": lambda: [{"id": "p1"}, {"id": "p2"}],
+        "model.enumerate": lambda p: [{"name": {"p1": "m1", "p2": "m2"}[p]}],
+        "model.set": lambda **kwargs: pytest.fail("草稿不能切换来源会话模型"),
+    }
+    monkeypatch.setattr(bridge, "_cap", caps.get)
+    monkeypatch.setattr(bridge, "current_window", lambda: rows[0])
+    request = remote[1]
+    target = {"window_id": "w", "session_id": "source", "text": "first"}
+    for invalid in (
+        {"provider": "p2"}, {"provider": "p2", "model": "m1"},
+        {"provider": "unknown", "model": "m2"}, {"provider": [], "model": "m2"},
+    ):
+        assert not request("/api/send-new", {**target, **invalid})["ok"]
+    assert calls == []
+    choice = {"provider": "p2", "model": "m2"}
+    assert request("/api/send-new", {**target, **choice})["ok"]
+    assert request("/api/send-new-files", {
+        **target, **choice, "files": [{"name": "first.txt", "data": "YQ=="}],
+    })["ok"]
+    assert len(calls) == 2
+    assert all(c[1]["provider"] == "p2" and c[1]["model"] == "m2" for c in calls)
+    assert rows[0]["model"] == "m1"
+
+
+
+def test_user_round_action_http_scoped_and_validated(remote, monkeypatch):
+    calls = []
+    caps = {
+        "conversation.activity": {"sessions": lambda: [{"window_id": "w", "session_id": "s"}]},
+        "session.message_action": lambda *args: calls.append(args) or {"ok": True, "draft": "fixture"},
+    }
+    monkeypatch.setattr(bridge, "_cap", caps.get)
+    request = remote[1]
+    target = {"window_id": "w", "session_id": "s", "action": "undo", "index": 0, "message_version": "epoch:1"}
+    for invalid in (
+        {"session_id": "other"}, {"window_id": "other"}, {"action": "arbitrary"},
+        {"index": True}, {"index": -1}, {"message_version": ""},
+    ):
+        assert not request("/api/message/action", {**target, **invalid})["ok"]
+    assert not calls
+    assert request("/api/message/action", target)["draft"] == "fixture"
+    assert calls == [("w", "s", "undo", 0, "epoch:1")]
+
+
 def test_closed_window_falls_back_to_live_window(remote, monkeypatch):
     row = dict(window_id="live", session_id="session", permission_id="", question_id="")
     monkeypatch.setattr(service, "list_windows", lambda: [row])

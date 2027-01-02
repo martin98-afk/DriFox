@@ -414,3 +414,9 @@ body.kb-open #composer textarea { max-height:90px }
 #app:has(#messages.previewing) #pending { display:none }
 
 #sessionPreview { pointer-events:none; user-select:none }
+
+/* User-message actions stay reachable on touch screens and with a keyboard. */
+.msg.user .user-actions { display:flex; flex-wrap:wrap; justify-content:flex-end; align-items:center; gap:8px; margin-top:4px; white-space:normal }
+.msg.user .user-actions button { min-height:36px; margin:0; color:var(--muted); font-size:12px; padding:4px 8px; border-radius:8px }
+.msg.user .user-actions button:hover,.msg.user .user-actions button:focus-visible { color:var(--ink); background:var(--paper) }
+@media (pointer:coarse) { .msg.user .user-actions button { min-height:44px } }

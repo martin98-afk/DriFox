@@ -1120,6 +1120,16 @@
           "ui"
         ]
       },
+      "session.message_action": {
+        "flags": [
+          "guard"
+        ],
+        "level": "high",
+        "summary": "按会话归属和消息版本删除或撤销普通用户轮次，不修改文件",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "session.new": {
         "flags": [
           "guard"
