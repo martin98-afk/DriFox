@@ -453,6 +453,31 @@ def test_project_drafts_survive_switch_and_blocked_send(ui_app, qtbot, monkeypat
 
 
 @pytest.mark.ui
+def test_guide_reuses_welcome_with_late_registered_tab(ui_app, qtbot, monkeypatch):
+    """首次使用向导不销毁已经存在的首页，退出时同步尚未回执的直接注册。"""
+    window = ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=30000)
+    registry = UIPluginRegistry.get_instance()
+    owner = "test-welcome-guide-late"
+    monkeypatch.setattr(window, "_first_run_enabled", False)
+    window._create_new_session()
+    window._show_initial_welcome()
+    card = window._welcome_card_cache[window._window_id]
+    registry.register_welcome_tab(owner, owner, "向导期间新增", lambda ctx: "<p>新标签</p>")
+    assert owner not in card._welcome_tab_ids
+    monkeypatch.setattr(window, "_first_run_enabled", True)
+    try:
+        window._show_initial_welcome()
+        assert window._first_run_guide.isVisible()
+        window._first_run_guide.finished.emit()
+        qtbot.waitUntil(lambda: not window._first_run_guide.isVisible())
+        assert window._welcome_card_cache[window._window_id] is card
+        assert owner in card._welcome_tab_ids
+    finally:
+        registry.unload_plugin(owner)
+
+
+@pytest.mark.ui
 def test_guide_precedes_home_and_plugin_round_trip(ui_app, qtbot, monkeypatch, ui_capture):
     from plugins.qt_frontend.widgets.message_card import _EmptyWelcomeViewer
 

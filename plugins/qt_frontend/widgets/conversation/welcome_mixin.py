@@ -657,6 +657,11 @@ class WelcomeMixin(ConversationHost):
         try:
             built_ids = [str(k) for k in (getattr(card, "_welcome_tab_ids", None) or [])]
             current_ids = [str(key) for key, _label in card._welcome_tab_specs()]
+            # 程序可先 set_welcome_mode 再等待注册表刷新。如果选中的插件
+            # 在按钮尚未同步时移除，列表快照虽相同，当前正文也必须退出失效 mode。
+            mode = getattr(card, "_welcome_mode", "")
+            if isinstance(mode, str) and mode and mode not in current_ids:
+                return True
             # 按钮文案只在建卡时写入，热重载改 label（或重名下的 catalog 显示名）后
             # 必须判陈旧走重建，否则 tab 文案永远停在旧值。老卡片缺标签快照时
             # 退化为只比 key（保守兼容）。
@@ -682,8 +687,11 @@ class WelcomeMixin(ConversationHost):
 
     def _prepare_cached_welcome_card(self, card) -> bool:
         """欢迎页即将显示时，一次性收敛插件注册表及有变化的项目上下文。"""
-        if getattr(card, "_welcome_registry_dirty", False):
-            if self._welcome_card_tabs_stale():
+        # 直接注册 welcome tab 以及启动期/向导期间注册可能早于刷新回执；
+        # 复用已有卡片时始终核对列表快照，防止新增页签永远不可见。
+        stale = self._welcome_card_tabs_stale()
+        if stale or getattr(card, "_welcome_registry_dirty", False):
+            if stale:
                 refreshed = self._sync_welcome_card_tabs()
             else:
                 refreshed = self._rerender_welcome_card()

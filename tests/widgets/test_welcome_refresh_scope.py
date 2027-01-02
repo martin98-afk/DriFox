@@ -413,6 +413,28 @@ def test_single_welcome_reused_within_project_and_refreshes_in_place_across_proj
     assert not card._welcome_registry_dirty
     win._invalidate_welcome_card.assert_not_called()
 
+    # 插件直接注册尚未安排 refresh 回执，首次再次显示必须核对当前 tab 注册表。
+    reg.register_welcome_tab("late-owner", "late-mode", "后注册页", lambda ctx: "<p>后注册</p>")
+    assert not card._welcome_registry_dirty and "late-mode" not in card._welcome_tab_ids
+    assert win._get_or_create_welcome_card() is card
+    assert "late-mode" in card._welcome_tab_ids
+    assert len(contexts) == 4
+
+
+def test_unloaded_mode_is_stale_even_when_buttons_were_never_synced(reg, qtbot):
+    card = MessageCard("welcome", animate_entry=False)
+    qtbot.addWidget(card)
+    win = _FakeWelcomeWindow(card)
+    initial_ids = list(card._welcome_tab_ids)
+    reg.register_welcome_tab("late-owner", "late-mode", "后注册页", lambda ctx: "<p>后注册</p>")
+    card.set_welcome_mode("late-mode")
+    assert card._welcome_tab_ids == initial_ids
+    reg._welcome_tabs.pop("late-mode")
+    assert card._welcome_tab_ids == initial_ids
+    assert win._welcome_card_tabs_stale()
+    assert win._sync_welcome_card_tabs()
+    assert card._welcome_mode == "sessions"
+
 
 def test_rerender_welcome_card_returns_bool(qtbot):
     """真实 _rerender_welcome_card：成功 True；set_welcome_mode 抛异常 False。"""
