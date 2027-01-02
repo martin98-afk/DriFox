@@ -139,7 +139,7 @@ def _desktop():
     configure(Path.cwd(), mode="desktop")
     from drifox_zero.process_pool import start_process
     from plugins.foundation.utils import app_state, config
-    from plugins.qt_frontend.dependencies import action_queue, backend_connect, base_settings, dispatch, event_bus
+    from plugins.qt_frontend.dependencies import backend_connect, base_settings, dispatch, event_bus, window_actions
     from plugins.tool_backend.execution.tool_permission_controller import ToolPermissionController
 
     root = Path(os.environ["DRIFOX_DATA_DIR"])
@@ -172,7 +172,6 @@ def _desktop():
         desktop.command(key, "select", session.session_id, session)
         events = []
         event_bus().subscribe("session:turn_ended", lambda event: events.append(event))
-        queue = action_queue.get_action_queue()
         settings.set(settings.ui_compact_tool_area, False, save=True)
         app_state.set("theme_mode_pref", "light")
         controller = ToolPermissionController()
@@ -201,15 +200,15 @@ def _desktop():
         report_member_activity(session.session_id, "idle")
         assert first["pid"] == hub.process.pid != os.getpid()
         dispatch.wait_for(lambda: len(events) >= 2, 500)
-        pending = queue.peek("A")
+        pending = window_actions.pending("A")
         compact = json.loads(settings.file.read_bytes())["UI"]["CompactToolArea"]
         second = step(2)
         with pytest.raises(PermissionError):
             report_member_activity(session.session_id, "idle")
         assert not teams().get_running_tasks(session.session_id)
-        dispatch.wait_for(lambda: len(events) >= 3 and bool(queue.peek("A")), 1000)
+        dispatch.wait_for(lambda: len(events) >= 3 and bool(window_actions.pending("A")), 1000)
         delivered = []
-        queue.drain("A", {"handoff": delivered.append})
+        window_actions.dispatch("A", sid, {"handoff": delivered.append}, busy=lambda: False, running=lambda _: False)
         received = []
         if delivered:
             target = desktop.command(key, "create_detached_session")
@@ -230,7 +229,7 @@ def _desktop():
             events=events,
             delivered=delivered,
             received=received,
-            remaining=queue.peek("A") + queue.peek("B"),
+            remaining=window_actions.pending("A") or window_actions.pending("B"),
             sid=session.session_id,
             compact=compact,
             saved=json.loads(settings.file.read_bytes())["UI"]["CompactToolArea"],

@@ -51,10 +51,21 @@ def _templates(*args, **kwargs):
     return TemplateManager.get_instance(*args, **kwargs)
 
 
+def _mcp_settings():
+    from .mcp_settings import ConnectionSettings
+
+    return exports(
+        ConnectionSettings(),
+        "statuses", "mode", "reconnect", "set_enabled", "set_modes", "refresh_authorization",
+        "disconnect", "probe", "clear_probe", "resume", "begin_shutdown", "plugin_unloaded",
+        "key_page", "settings_usage_snapshot", "MCPState", "get_credential", "set_credential",
+    )
+
+
 def _lsp_settings():
     from ..lsp.lsp_manager import get_lsp_manager
 
-    return exports(get_lsp_manager(), "server_status", "install_hint", "approve_pending", "shutdown")
+    return exports(get_lsp_manager(), "server_status", "install_hint", "installation_command", "approve_pending", "shutdown")
 
 
 def _subscribe_reloads(callback):
@@ -117,6 +128,7 @@ def register(services):
     publish_module("local_mcp_gateway", "..runtime.local_mcp_gateway", "get_gateway")
     publish_module("lsp_manager", "..lsp.lsp_manager", "get_lsp_manager")
     services.interface("lsp_settings", _lsp_settings)
+    services.interface("mcp_settings", _mcp_settings)
     publish_module(
         "mcp",
         "..toolkit.mcp_tools",
@@ -177,6 +189,11 @@ def register(services):
     publish_module(
         "security_settings",
         "..toolkit.security_settings",
+        "security_view",
+        "backup_limit_mb",
+        "change_security",
+        "change_rule",
+        "update_approval",
         "set_execution_mode",
         "set_approval",
         "snapshot_dir",

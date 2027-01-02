@@ -38,3 +38,15 @@ def is_ready():
 
 def add_ready_listener(callback):
     _current().add_ready_listener(callback)
+
+
+def display_templates():
+    from ..core.modelmeta.provider_presentation import _template
+
+    return [_template(p) for p in _current().all()]
+
+
+def display_template(name):
+    from ..core.modelmeta.provider_presentation import provider_template
+
+    return provider_template(name)

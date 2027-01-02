@@ -11,7 +11,7 @@ from PyQt5.QtCore import QRect, QSignalBlocker, Qt, pyqtBoundSignal, pyqtSignal
 from PyQt5.QtGui import QPainter
 from PyQt5.QtWidgets import QHBoxLayout, QListWidgetItem, QStackedWidget, QVBoxLayout, QWidget
 
-from ..dependencies import file_operation_recorder as versions
+from ..dependencies import edit_review
 from ..qt.controls import BodyLabel, CheckBox, ListWidget, PrimaryPushButton, PushButton, StrongBodyLabel
 from ..qt.config import qconfig
 from ..utils.design_tokens import Colors, ControlMetrics, font_size_css, get_unified_scrollbar_style, qcolor_from_token
@@ -20,54 +20,31 @@ from ..utils.theme_manager import is_light_theme
 from ._bounded_caches import _BoundedLRUCache
 from .diff_report_task import DiffReportTask
 from .diff_review_tab import DiffReviewView
-from .diff_snapshot import snapshot_digest
 from .ui_helpers import generate_diff_html
 from .waiting_dots import DOTS_WIDTH, PERIOD_MS, paint_waiting_dots
 
 
 def _file_state(path):
-    try:
-        stat = path.stat()
-    except FileNotFoundError:
-        return None
-    return stat.st_size, stat.st_mtime_ns, stat.st_ino, stat.st_ctime_ns, stat.st_dev
+    return edit_review.file_state(path)
 
 
 def _build_preview(target, backup, current_state, backup_state, light, cache, backups=()):
-    # 排队期间文件可能已变大或已被替换。沿用打开时的大小限制和状态快照。
-    if _file_state(target) != current_state or _file_state(backup) != backup_state:
-        raise OSError("文件状态已变化")
-    current = target.read_bytes() if current_state is not None else None
-    if any(p.suffix == ".dfx" for p in backups):
-        before = versions.plan_restore(target, backups, current, legacy_review=True)
-    else:
-        before = versions.read_snapshot(backup)
-    current, before = current or b"", before or b""
-    if not current and not before:
+    result = edit_review.preview(target, backup, current_state, backup_state, backups)
+    if result is None:
         return ""
-    if b"\x00" in current or b"\x00" in before:
-        raise UnicodeError
-    # 同尺寸、同时间戳也可能已经改写。读完两份文件后只复用内容完全相同的差异报告。
-    key = target, light, snapshot_digest(current), snapshot_digest(before)
+    current, before, current_digest, before_digest = result
+    key = target, light, current_digest, before_digest
     cached = cache.get(key)
     if cached is not None:
         return cached
-    html = generate_diff_html(current.decode(), before.decode(), target, file_path=target, light=light)
+    html = generate_diff_html(current, before, target, file_path=target, light=light)
     if html and sys.getsizeof(html) <= 4 * 1024 * 1024:
         cache[key] = html
     return html
 
 
 def _review_changes(histories):
-    selected = []
-    for path, history in histories.items():
-        try:
-            current, desired = versions.review_change(path, [op["backup_path"] for op in history])
-        except (OSError, ValueError) as exc:
-            raise ValueError(f"{Path(path).name} 无法安全还原，{exc}。可取消勾选此文件。") from exc
-        first = dict(history[0], _reviewed=current, _desired=desired)
-        selected.append(dict(history[0], _history=[first, *history[1:]]))
-    return selected
+    return edit_review.review_changes(histories)
 
 
 class _PreviewNotice(BodyLabel):
@@ -252,13 +229,7 @@ class FileUndoReview(QWidget):
 
     def _state(self, path):
         backup = self.first_operations[path].get("backup_path")
-        backup_state = _file_state(Path(backup)) if backup else None
-        if backup_state is None:
-            raise FileNotFoundError
-        if Path(path).is_symlink() or Path(path).resolve() != Path(path):
-            raise ValueError("目标已改变")
-        versions.backup_info(backup)
-        return _file_state(Path(path)), backup_state
+        return edit_review.preview_state(path, backup)
 
     def _selected_paths(self):
         return {
@@ -317,7 +288,7 @@ class FileUndoReview(QWidget):
         backup = Path(self.first_operations[path]["backup_path"])
         current_state, backup_state = self.states[path][:2]
         try:
-            size, absent = versions.backup_info(backup)
+            size, absent = edit_review.backup_info(backup)
         except OSError, ValueError:
             self._show_notice("无法读取备份，请重新打开预览。")
             return

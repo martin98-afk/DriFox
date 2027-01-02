@@ -40,12 +40,13 @@ class TestTeamWorkdirResetOnLoad:
         install_template(monkeypatch, "build")
         win = team_window(monkeypatch, manager)
         win._resolve_project_workdir.return_value = str(tmp_path)
-        win._spawn_team_members.side_effect = lambda *a, **k: manager.set_team_workdir.assert_called_once_with(
-            str(tmp_path), run_id=k["run_id"]
-        )
+        def create(*args, **kwargs):
+            manager.set_team_workdir.assert_called_once_with(str(tmp_path), run_id=kwargs["run_id"])
+            return Mock(session_id="created")
+        win.backend.create_team_member.side_effect = create
         win._handle_team_load("demo", confirmed_roles=("build",))
         win._resolve_project_workdir.assert_called_once_with()
-        win._spawn_team_members.assert_called_once()
+        win.backend.create_team_member.assert_called_once()
         manager.set_team_workdir.assert_called_once_with(str(tmp_path), run_id="new-run")
 
     def test_residual_team_workdir_reset_on_load(self, fresh_tm, monkeypatch):
@@ -57,8 +58,8 @@ class TestTeamWorkdirResetOnLoad:
         win = team_window(monkeypatch, fresh_tm)
         win._handle_team_load("demo")
 
-        win._spawn_team_members.assert_called_once()
-        run_id = win._spawn_team_members.call_args.kwargs["run_id"]
+        win.backend.create_team_member.assert_called_once()
+        run_id = win.backend.create_team_member.call_args.kwargs["run_id"]
         assert run_id and run_id == fresh_tm.get_team_run_id()
         team_data = fresh_tm._read_json(fresh_tm._team_file(fresh_tm.DEFAULT_TEAM))
         assert team_data["workdirs_by_run_id"][run_id] == "D:/work/DriFox"

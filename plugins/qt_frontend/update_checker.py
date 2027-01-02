@@ -13,9 +13,8 @@ from PyQt5.QtCore import pyqtSignal
 from PyQt5.QtWidgets import QApplication, QWidget
 from .qt.info_bar import InfoBar, InfoBarPosition
 
-from .dependencies import update_proxy as _update_proxy_service
+from .dependencies import desktop_updates
 from .dependencies import base_settings
-from .dependencies import base_resources
 
 
 class UpdateChecker(QWidget):
@@ -53,13 +52,8 @@ class UpdateChecker(QWidget):
         self._parent_ref = weakref.ref(parent) if parent else None
         self.cfg = base_settings()
 
-        # --- 修复报错：初始化 AsyncUpdateChecker 依赖的属性 ---
-        self.platform = self.cfg.patch_platform.value
-        self.repo = self.cfg.github_repo
-        self.token = self.cfg.github_token.value
         self.current_version = self.cfg.current_version
-        # -----------------------------------------------
-
+        self._prepare_download = None
         self.download_thread = None
         self.installer_path = None
         self._available_state = None  # {"version", "release"}：检查到的新版本
@@ -113,22 +107,19 @@ class UpdateChecker(QWidget):
         if parent is None:
             return
 
-        self.async_checker = base_resources.AsyncUpdateChecker(self)
-        # 当前版本本身是预发布版时自动拉 beta 列表：
-        # /releases/latest 恒不返回 prerelease，beta 用户不开开关就永远看不到
-        # 同类更新（如 b3 → b4）。
-        allow_beta = self.cfg.allow_beta_update.value or _is_prerelease(self.current_version)
-        self.async_checker.allow_beta = allow_beta
         # 启动检查可能在手动检查之后才返回，提示策略跟随各自的请求。
         request = self._check_revision = getattr(self, "_check_revision", 0) + 1
-        self.async_checker.check_finished.connect(lambda release: self._on_check_finished(release, silent, request))
-        if silent:
-            self.async_checker.error.connect(lambda msg: logger.warning("[更新] 自动检查失败：{}", msg))
-        else:
-            self.async_checker.error.connect(lambda msg: self.create_errorbar("检查更新失败", msg))
-        self.async_checker.start()
+        def failed(message):
+            if silent:
+                logger.warning("[更新] 自动检查失败：{}", message)
+            else:
+                self.create_errorbar("检查更新失败", message)
 
-    def _on_check_finished(self, latest_release, silent=False, request=None):
+        desktop_updates.check(
+            lambda release, prepare: self._on_check_finished(release, silent, request, prepare), failed,
+        )
+
+    def _on_check_finished(self, latest_release, silent=False, request=None, prepare=None):
         """异步请求完成回调"""
         # 通知外部监听者
         self.finished.emit(latest_release)
@@ -147,6 +138,7 @@ class UpdateChecker(QWidget):
                 self._last_successful_check = max(request, last)
             if newer:
                 # 发现新版本：不弹底部 InfoBar，广播给左下角下载按钮（点击才下载安装）
+                self._prepare_download = prepare
                 self._available_state = {
                     "version": latest_version,
                     "release": latest_release,
@@ -155,6 +147,7 @@ class UpdateChecker(QWidget):
                 return
             if self._available_state is not None:
                 self._available_state = None
+                self._prepare_download = None
                 self.update_available_changed.emit(None)
             if not silent:
                 # 手动触发且已是最新 → 弹 InfoBar 告知用户
@@ -194,7 +187,7 @@ class UpdateChecker(QWidget):
             return False
         self._download_cancel_requested = True
         self._emit_download_state()
-        job.requestInterruption()
+        job()
         return True
 
     def _is_current_download(self, revision) -> bool:
@@ -217,40 +210,15 @@ class UpdateChecker(QWidget):
         if self._installer_started:
             return False
         try:
-            return self._start_download(state["release"])
+            return self._start_download()
         except Exception as exc:
             self._handle_download_error(str(exc))
             return False
 
-    # Release 资产命名约定（见 .github/workflows/release.yml 的 variant matrix）：
-    #   PyQt5 版 → 无后缀 Drifox-Windows-Setup-v0.6.0.exe（历史文件名，存量旧版靠它更新）
-    #   PySide6 版 → 带 -pyside6 后缀
-    # 同一 Release 挂两套包，必须按 build_variant 过滤；跨绑定覆盖安装会让 _internal 里
-    # Qt5 / Qt6 动态库混杂，启动即崩。
     _PYSIDE6_MARK = "pyside6"
 
     def _pick_asset(self, assets, system):
-        """按当前平台与构建变体挑选安装包。
-
-        变体无命中时退回本平台第一个包：历史 Release 只有无后缀的 PyQt5 包，
-        PySide6 版在旧 Release 上找不到对应资产时不该让更新链彻底断掉。
-        """
-        if system not in ("darwin", "windows"):
-            return None
-        ext = ".dmg" if system == "darwin" else ".exe"
-        want_pyside = getattr(self.cfg, "build_variant", "pyqt5") == self._PYSIDE6_MARK
-        fallback = None
-        for asset in assets:
-            if not isinstance(asset, dict) or not isinstance(asset.get("name"), str):
-                continue
-            name = asset["name"].lower()
-            if not name.endswith(ext):
-                continue
-            if fallback is None:
-                fallback = asset
-            if want_pyside == (self._PYSIDE6_MARK in name):
-                return asset
-        return fallback
+        return desktop_updates.pick_asset(assets, system, getattr(self.cfg, "build_variant", "pyqt5"))
 
     def _on_download_progress(self, value: int, revision=None):
         """旧下载迟到的回执不能更新重试后的进度，取消后不再推进进度。"""
@@ -261,40 +229,22 @@ class UpdateChecker(QWidget):
         self._last_download_progress = value
         self.download_progress.emit(value)
 
-    def _start_download(self, latest_release):
-        """下载并安装新版本。"""
-        assets = latest_release.get("assets") or []
-        system = platform.system().lower()
-        asset = self._pick_asset(
-            [item for item in assets if isinstance(item, dict) and item.get("browser_download_url")], system
-        )
-        if not asset:
-            self._handle_download_error("未找到可用的安装程序，请前往 Release 手动下载")
-            return False
-        update_url = asset["browser_download_url"]
-        exe_name = asset["name"]
-
-        # 加速前缀只作用于下载链路（检查更新已直连完成，此处拿到的是原始资产 URL）
-        # exe_name 保持原始名，不受前缀影响：改写过的是请求 URL，落盘名要干净
-        download_url = _update_proxy_service.rewrite_url(update_url)
-
-        # 下载到临时目录
-        self.installer_path = os.path.join(tempfile.gettempdir(), exe_name)
-
+    def _start_download(self):
+        if not self._prepare_download:
+            raise ValueError("请重新检查更新")
         self._last_download_progress = -1
         self._download_cancel_requested = False
         self._download_version = str((self._available_state or {}).get("version") or "")
         self._download_revision = getattr(self, "_download_revision", 0) + 1
         revision = self._download_revision
-        self.download_thread = base_resources.DownloadThread(download_url, self.installer_path, self.token)
-        if isinstance(asset.get("size"), int) and asset["size"] > 0:
-            self.download_thread.expected_size = asset["size"]
-        self.download_thread.progress_signal.connect(lambda value: self._on_download_progress(value, revision))
-        self.download_thread.finished_signal.connect(lambda *_: self._handle_download_finished(revision))
-        self.download_thread.error_signal.connect(lambda error: self._handle_download_error(error, revision))
-        self.download_thread.canceled_signal.connect(lambda: self._handle_download_canceled(revision))
+        self.installer_path, start, self.download_thread = self._prepare_download(
+            lambda value: self._on_download_progress(value, revision),
+            lambda *_: self._handle_download_finished(revision),
+            lambda error: self._handle_download_error(error, revision),
+            lambda: self._handle_download_canceled(revision),
+        )
         self._emit_download_state()
-        self.download_thread.start()
+        start()
         return True
 
     def _handle_download_canceled(self, revision=None):
@@ -522,37 +472,8 @@ class UpdateChecker(QWidget):
         )
 
     def _compare_versions(self, v1, v2):
-        """
-        改进的版本比对：支持 v0.3.5 > v0.3.5-beta
-        规则：如果数字部分相同，有后缀的（预发布版）小于无后缀的（正式版）
-        """
-        import re
-
-        def key(version):
-            match = re.fullmatch(r"v?(\d+(?:\.\d+)*)(.*)", version.strip().lower())
-            if not match:
-                return (), False, ()
-            parts = [int(value) for value in match[1].split(".")]
-            while len(parts) > 1 and not parts[-1]:
-                parts.pop()
-            suffix = match[2].split("+", 1)[0]
-            labels = {"alpha": "a", "beta": "b"}
-            tokens = tuple(
-                (0, int(token)) if token.isdigit() else (1, labels.get(token, token))
-                for token in re.findall(r"\d+|[a-z]+", suffix)
-            )
-            return tuple(parts), not tokens, tokens
-
-        left, right = key(v1), key(v2)
-        return (left > right) - (left < right)
+        return desktop_updates.compare_versions(v1, v2)
 
 
 def _is_prerelease(version: str) -> bool:
-    """判断版本号是否为预发布版（如 0.8.0b3、0.3.5-beta、1.0rc1）。
-
-    正则拆出数字段后剩余后缀非空即为预发布版。
-    """
-    import re
-
-    match = re.match(r"^v?[\d.]+(.*)", version.strip().lower().split("+", 1)[0])
-    return bool(match and match.group(1).strip())
+    return desktop_updates.is_prerelease(version)

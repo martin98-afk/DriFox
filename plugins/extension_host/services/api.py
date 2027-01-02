@@ -34,6 +34,12 @@ def register(services):
     publish_module(
         "ui_catalog",
         ".desktop_plugins",
+        "ui_entries",
+        "command_options",
+        "entry_group",
+        "icon_paths",
+        "search_entries",
+        "edit_metadata",
         "list_plugins",
         "get_plugin",
         "is_enabled",
@@ -50,6 +56,7 @@ def register(services):
     publish_module(
         "ui_settings",
         ".settings_ui",
+        "discover_skills", "hooks_file", "save_server_key",
         "schema_for", "schemas", "config_status", "form_values", "save_form_field",
         "public_value", "save_public_fields", "pipeline_groups", "pipeline_values", "save_pipeline_fields",
         "plugin_label", "manifest_label", "skill_display", "catalogue", "icon_paths",
@@ -70,6 +77,10 @@ def register(services):
         "is_component_enabled",
         "is_item_enabled",
         "item_filter",
+        "submit_switch",
+        "component_state",
+        "context_labels",
+        "missing_context_modules",
         "apply_component_toggle",
         "apply_item_toggle",
     )
@@ -78,6 +89,13 @@ def register(services):
         ".desktop_plugins",
         "is_initialized",
         "get_mcp_servers",
+        "source_owner",
+        "user_source",
+        "server_description",
+        "connection_mode",
+        "save_editor",
+        "apply_modes",
+        "remove_user_server",
         "add_mcp_server",
         "update_mcp_server",
         "remove_mcp_server",
@@ -89,6 +107,8 @@ def register(services):
         "on_plugin_component_toggled",
         "on_plugin_item_toggled",
         "retry_plugin",
+        "review_trial",
+        "reload_outcome",
         "reload_plugin_targeted",
         "watcher_pause",
         "stop",
@@ -104,6 +124,7 @@ def register(services):
         "capability_help",
         "declared_for",
         "forget_host",
+        "release_window_bindings",
         "host_alive",
         "note_host",
         "pool_for",
@@ -171,7 +192,8 @@ def register(services):
     )
     publish_module("desktop_runtime", ".desktop_runtime", "steps", "reload_idle_ms", "prepare_indexes")
     publish_module(
-        "ui_startup", ".ui_startup", "plan", "load", "hold", "preview", "finish_watcher_baseline", "replay_config_cards"
+        "ui_startup", ".ui_startup", "plan", "load", "hold", "preview", "finish_watcher_baseline", "replay_config_cards",
+        "mount_plan", "bind_ui_module", "compile_child", "compile_entry",
     )
     publish_module(
         "ui_sources",
@@ -180,6 +202,11 @@ def register(services):
         "animation_entry",
         "resolve_animation",
         "validate_trial",
+        "trial_files",
+        "copy_installed",
+        "check_installed",
+        "name_taken",
+        "snapshot",
         "bundled_exists",
         "studio_resource",
         "theme_paths",

@@ -10,6 +10,14 @@ from ...dependencies import base_settings, constants
 from ...inference.protocol_dispatch import RESPONSES_TRANSPORT_ID
 from ...registries.transport_registry import TransportRegistry
 from .model_catalog import recent_models
+from .provider_presentation import (
+    provider_template as provider_template,
+    quota_templates as quota_templates,
+    provider_icon as provider_icon,
+    provider_info as provider_info,
+    provider_login as provider_login,
+    restore_login as restore_login,
+)
 from .model_declarations import (
     apply_declarations,
     apply_protocol_entry,
@@ -400,3 +408,55 @@ def filter_fetched_models(models, capability_type="chat"):
     from .provider_models import filter_fetched_models as filter_models
 
     return filter_models(models, capability_type)
+
+
+def _sync_context_declaration(existing: dict, model_fields: dict) -> None:
+    """同步参数页的上下文长度和已有的高优先级声明，未声明的模型保持自动。"""
+    # 网页回传数字字符串，底部卡片回传整数及隐藏的旧「上下文长度」。
+    value = model_fields.get("最大Token", model_fields.get("上下文长度"))
+    try:
+        limit = int(value)
+    except TypeError, ValueError:
+        return
+    if limit <= 0:
+        return
+    existing["最大Token"] = existing["上下文长度"] = limit
+    if existing.get("声明_上下文长度") not in (None, ""):
+        existing["声明_上下文长度"] = limit
+
+
+def save_parameters(config_id, provider, model, fields):
+    """Parameter editors can never write provider settings or redirect a stale edit."""
+    if not config_id or not provider or not model or not isinstance(fields, dict):
+        return False
+    settings = base_settings()
+    if getattr(settings, "secrets_locked", False):
+        return False
+    saved = (settings.llm_saved_providers.value or {}).get(config_id)
+    if saved is not None and saved.get("provider_name", config_id) != provider:
+        return False
+    allowed = {k: deepcopy(v) for k, v in fields.items() if k in constants.MODEL_LEVEL_KEYS}
+    if not allowed:
+        return False
+    overrides = deepcopy(settings.llm_model_overrides.value or {})
+    key = f"{provider}||{model}"
+    current = overrides.setdefault(key, {})
+    current.update(allowed)
+    _sync_context_declaration(current, allowed)
+    settings.set(settings.llm_model_overrides, overrides, save=True)
+    return True
+
+
+def remember_selection(config_id, model, provider):
+    """Only a manual selection can change the new-session default. Preserve all unrelated entries."""
+    settings = base_settings()
+    saved = deepcopy(settings.llm_saved_providers.value or {})
+    if not config_id or not model or config_id not in saved or getattr(settings, "secrets_locked", False):
+        return False
+    entry = saved[config_id]
+    if provider and entry.get("provider_name", config_id) != provider:
+        return False
+    entry["模型名称"] = model
+    settings.set(settings.llm_saved_providers, saved, save=True)
+    settings.set(settings.llm_selected_model, config_id, save=True)
+    return True

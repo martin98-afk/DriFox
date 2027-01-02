@@ -109,7 +109,7 @@ class TestTempPageCleanup:
                 close_event = _get_method(node, "closeEvent")
                 body_src = ast.unparse(close_event)
                 assert "_is_temp_scope" in body_src
-                assert "tmp-sessions" in body_src
+                assert "temporary_pages.release" in body_src
                 return
         raise AssertionError("未找到 OpenAIChatToolWindow")
 
@@ -175,7 +175,7 @@ class TestTempPageCleanup:
 
     def test_cleanup_skips_live_temp_window_ids(self, tmp_path, monkeypatch):
         """本进程已登记的临时页窗口（_live_temp_window_ids）自动并入跳过"""
-        import plugins.qt_frontend.main_widget as mw
+        import plugins.foundation.utils.temporary_pages as mw
 
         base = tmp_path / "tmp-sessions"
         active = base / "win_live"
@@ -206,7 +206,7 @@ class TestTempOwnerPsutilOffUiThread:
 
     @pytest.fixture
     def owner_state(self, tmp_path, monkeypatch):
-        import plugins.qt_frontend.main_widget as mw
+        import plugins.foundation.utils.temporary_pages as mw
 
         monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
         monkeypatch.setattr(mw, "_self_create_time", None)
@@ -233,7 +233,7 @@ class TestTempOwnerPsutilOffUiThread:
         try:
             assert elapsed < 0.2, f"UI 线程等待了后台预热: {elapsed:.2f}s"
             data = json.loads(
-                (OpenAIChatToolWindow._temp_owner_dir() / "win_async.json").read_text(
+                (mw._temp_owner_dir() / "win_async.json").read_text(
                     encoding="utf-8"
                 )
             )
@@ -251,7 +251,7 @@ class TestTempOwnerPsutilOffUiThread:
         mw._self_create_time = 4321.5
         OpenAIChatToolWindow._write_temp_owner("win_cached")
         data = json.loads(
-            (OpenAIChatToolWindow._temp_owner_dir() / "win_cached.json").read_text(
+            (mw._temp_owner_dir() / "win_cached.json").read_text(
                 encoding="utf-8"
             )
         )
@@ -263,7 +263,7 @@ class TestTempOwnerPsutilOffUiThread:
         mw = owner_state
         mw._self_create_time = 123.0
         OpenAIChatToolWindow._write_temp_owner("win_atomic")
-        owner_dir = OpenAIChatToolWindow._temp_owner_dir()
+        owner_dir = mw._temp_owner_dir()
         data = json.loads((owner_dir / "win_atomic.json").read_text(encoding="utf-8"))
         assert int(data["pid"]) == os.getpid()
         assert float(data["create_time"]) == 123.0
@@ -273,7 +273,7 @@ class TestTempOwnerPsutilOffUiThread:
         """os.replace 失败：清理临时文件，旧 owner 文件保持完整不被半写"""
         mw = owner_state
         mw._self_create_time = 123.0
-        owner_dir = OpenAIChatToolWindow._temp_owner_dir()
+        owner_dir = mw._temp_owner_dir()
         owner_dir.mkdir(parents=True, exist_ok=True)
         target = owner_dir / "win_fail.json"
         target.write_text('{"pid": 1}', encoding="utf-8")
@@ -288,7 +288,7 @@ class TestTempOwnerPsutilOffUiThread:
 
     def test_ensure_temp_page_workdir_registers_live_id(self, tmp_path, monkeypatch):
         """建临时页目录时登记 live id（供并发清扫跳过）"""
-        import plugins.qt_frontend.main_widget as mw
+        import plugins.foundation.utils.temporary_pages as mw
 
         monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
         monkeypatch.setattr(mw, "_live_temp_window_ids", set())
@@ -302,7 +302,7 @@ class TestTempOwnerPsutilOffUiThread:
         import types
 
         mw = owner_state
-        owner_dir = OpenAIChatToolWindow._temp_owner_dir()
+        owner_dir = mw._temp_owner_dir()
         owner_dir.mkdir(parents=True, exist_ok=True)
         path = owner_dir / "win_fill.json"
         path.write_text(
@@ -369,7 +369,8 @@ class TestTempPageWorkdir:
         """同步临时页目录时写归属文件（pid + create_time），清扫据此判活"""
         win, _ = temp_window
         win._sync_working_directory()
-        owner = win._temp_owner_dir() / "win_77.json"
+        from plugins.foundation.utils import temporary_pages
+        owner = temporary_pages._temp_owner_dir() / "win_77.json"
         assert owner.is_file()
         data = json.loads(owner.read_text(encoding="utf-8"))
         assert int(data["pid"]) == os.getpid()
@@ -705,7 +706,7 @@ class TestTempScopeWorkdirShortCircuit:
 
     def test_temp_page_workdir_is_absolute(self, tmp_path, monkeypatch):
         """开发环境 get_app_data_dir() 返回相对 .drifox：workdir 必须是绝对路径"""
-        import plugins.qt_frontend.main_widget as mw
+        import plugins.foundation.utils.temporary_pages as mw
 
         monkeypatch.chdir(tmp_path)
         monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: Path(".drifox"))
@@ -777,3 +778,48 @@ class TestProjectSwitchExitsTempScope:
         win._on_new_project_created("新项目")
         assert calls[0] == ("temp_scope", False), "新建项目前必须先退出临时态"
         assert ("create", True) in calls
+
+
+def test_temporary_page_ownership_boundary(tmp_path, monkeypatch):
+    from plugins.foundation.utils import temporary_pages as pages
+
+    monkeypatch.setattr(pages.app_paths, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(pages, "_self_create_time", 1.0)
+    monkeypatch.setattr(pages, "_live_temp_window_ids", set())
+    for bad in ("../win_1", "win_x/..", "", ".owners", "win_1\\sub"):
+        for command in (pages.open_page, pages.release):
+            with pytest.raises(ValueError):
+                command(bad)
+    directory = Path(pages.open_page("win_42"))
+    marker = pages._temp_owner_dir() / "win_42.json"
+    original = marker.read_bytes()
+    marker.write_text(json.dumps({"pid": os.getpid() + 1}))
+    assert not pages.release("win_42")
+    with pytest.raises(ValueError):
+        pages.open_page("win_42")
+    marker.write_text("{")
+    pages.cleanup_orphans()
+    assert directory.is_dir()
+    marker.write_bytes(original)
+    pages.open_page("win_42")
+    assert pages.release("win_42")
+    assert not directory.exists() and not marker.exists()
+
+
+def test_temporary_page_rejects_link(tmp_path, monkeypatch):
+    from plugins.foundation.utils import temporary_pages as pages
+
+    monkeypatch.setattr(pages.app_paths, "get_app_data_dir", lambda: tmp_path)
+    root = tmp_path / "tmp-sessions"
+    root.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    try:
+        (root / "win_link").symlink_to(other, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink unavailable")
+    for command in (pages.open_page, pages.release):
+        with pytest.raises(ValueError):
+            command("win_link")
+    pages.cleanup_orphans()
+    assert other.is_dir() and (root / "win_link").is_symlink()

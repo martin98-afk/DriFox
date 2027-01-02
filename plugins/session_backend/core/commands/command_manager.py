@@ -676,3 +676,62 @@ class CommandManager:
             pos = match.end()
 
         return text[pos:], with_context, model_value
+
+
+@dataclass(frozen=True)
+class CommandDetail:
+    type: CommandType
+    description: str
+    argument_hint: str
+    parameters: list[CommandParameter]
+
+
+def detail(name, kind="", *, require_params=False):
+    """Project the selected variant without exposing registered prompts, sources or live parameters."""
+    from copy import deepcopy
+
+    entries = CommandManager.get_instance()._commands.get(name, {})
+    candidates = [entry for entry in entries.values() if entry.parameters or not require_params]
+    if not candidates:
+        return None
+    entry = next((c for c in candidates if _DISPLAY_TYPES.get(c.type) == kind), candidates[0])
+    return CommandDetail(entry.type, entry.description, entry.argument_hint, deepcopy(entry.parameters))
+
+
+def has_parameters(name):
+    entry = CommandManager.get_instance().get_command(name)
+    return bool(entry and entry.parameters)
+
+
+def fallback_prompt(name, remainder):
+    manager = CommandManager.get_instance()
+    selected = manager.select_prompt(name, remainder)
+    if selected:
+        return selected
+    entry = manager._commands.get(name, {}).get(CommandType.FUNCTION)
+    return entry.prompt_text if entry else ""
+
+
+def parse_input(text, preferred_display_type=None, *, select_section=False):
+    """Produce a dispatch plan only. The caller retains all confirmation and permission checks."""
+    manager = CommandManager.get_instance()
+    result = manager.execute(text, preferred_display_type=preferred_display_type)
+    if select_section and result and result.type in (CommandType.PROMPT, CommandType.AGENT):
+        result.replacement = manager.select_prompt(result.command_name, result.remainder) or result.replacement
+    return result
+
+
+def resolve_token(name):
+    from ...dependencies import base_resources
+
+    manager = CommandManager.get_instance()
+    raw, suffix = CommandManager.parse_suffixed_name(name)
+    for candidate in (name, raw if raw != name else None):
+        if candidate and (manager.has_command(candidate) or base_resources.get_skill_by_name(candidate)):
+            return candidate, suffix
+    return "", None
+
+
+parse_suffixed_name = CommandManager.parse_suffixed_name
+parse_command_name = CommandManager.parse_command_name
+parse_active_params = CommandManager.parse_active_params

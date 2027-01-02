@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import time
 from typing import Callable, Dict, List, Optional
 
@@ -201,9 +200,9 @@ class ModelSelectionMixin(ConversationHost):
         if cached and cached[0] is context and cached[1] == scope and card.is_card_visible:
             extras = cached[2]
         else:
-            memory = None if self._is_temp_scope else self.backend.memory_manager
-            extras = memory.additional_workspaces(project, workdir) if memory else []
-            self._mention_workspaces = (context, scope, extras) if memory else None
+            result = None if self._is_temp_scope else self.backend.workspace_extras(project, workdir)
+            extras = result or []
+            self._mention_workspaces = (context, scope, extras) if result is not None else None
         card.show_card(workdir, query, project=project, additional_roots=extras)
         self._card_manager.show_card("file_mention", self._window_id)
         # 把焦点还给输入框
@@ -294,15 +293,8 @@ class ModelSelectionMixin(ConversationHost):
         条目格式：{"value": name, "description": "..."}（无描述则空串）。
         供命令卡片枚举值模式显示当前 agent 描述。
         """
-        if not self.backend or not self.backend.agent_manager:
-            return []
-        all_agents = self.backend.agent_manager.list_agents(include_hidden=False)
-        items = [
-            {"value": a.name, "description": (a.description or "").strip()}
-            for a in all_agents
-            if a.mode in ("subagent", "all")
-        ]
-        return sorted(items, key=lambda x: x["value"])
+        items = self.backend.member_options() if self.backend else None
+        return sorted(items or [], key=lambda x: x["value"])
 
     def _get_team_template_names(self) -> list:
         """获取所有已保存的团队模板选项列表（带描述）
@@ -311,11 +303,7 @@ class ModelSelectionMixin(ConversationHost):
         供命令卡片枚举值模式显示当前模板描述。
         """
         try:
-            from ...dependencies import templates as _templates_service
-
-            templates = _templates_service().list_templates()
-            items = [{"value": t["name"], "description": (t.get("description") or "").strip()} for t in templates]
-            return sorted(items, key=lambda x: x["value"])
+            return self.backend.team_template_action("choices", None)
         except Exception:
             return []
 
@@ -328,12 +316,7 @@ class ModelSelectionMixin(ConversationHost):
         try:
             from ...dependencies import plugin_catalog
 
-            pm = plugin_catalog
-            if not pm.is_initialized():
-                return []
-            plugins = pm.list_plugins()
-            items = [{"value": p.name, "description": (p.description or "").strip()} for p in plugins if p.name]
-            return sorted(items, key=lambda x: x["value"])
+            return plugin_catalog.command_options()
         except Exception:
             return []
 
@@ -570,33 +553,12 @@ class ModelSelectionMixin(ConversationHost):
                         self._session_dirty = False
         except Exception:  # noqa: BLE001 - 记录失败不拦模型切换
             logger.exception("[Session] 保存会话模型选择失败")
-        # 手动选择更新新会话默认值；自动跟随历史模型只改窗口状态。
-        self.cfg.set(self.cfg.llm_selected_model, config_id, save=True)
+        from ...dependencies import editor_settings, provider_usage
 
-        # 更新 saved_providers 中的模型名称
-        # 注意：必须用 deepcopy！ConfigItem.value 返回内部 dict 引用，原地修改后 set 回同一对象不会触发 valueChanged 信号
-        saved_providers = copy.deepcopy(self.cfg.llm_saved_providers.value) or {}
-        # 优先用 _display_to_config_id 映射找 config_id；
-        # 找不到时回退到遍历查找（兼容旧代码路径）
-        if config_id not in saved_providers:
-            config_id = None
-            for cid, info in saved_providers.items():
-                if cid == provider_name or info.get("provider_name") == provider_name:
-                    config_id = cid
-                    break
-        if config_id and config_id in saved_providers:
-            saved_providers[config_id]["模型名称"] = model_name
-            self.cfg.set(self.cfg.llm_saved_providers, saved_providers, save=True)
-            # 更新 _valid_configs 确保 ChatEngine 能读到最新配置
-            self._valid_configs[config_id] = saved_providers.get(config_id, {}).copy()
-            self._valid_configs[config_id]["模型名称"] = model_name
-            # ★ 用量聚合（T6）：配置快照变更后失效用量/余额缓存（幂等）
-            try:
-                from ...dependencies import base_usage
-
-                base_usage().invalidate(config_id)
-            except Exception:
-                pass
+        if editor_settings.remember_selection(config_id, model_name, self._provider_def_name(config_id)):
+            if config_id in self._valid_configs:
+                self._valid_configs[config_id]["模型名称"] = model_name
+            provider_usage.invalidate(config_id)
 
         # 重新加载模型配置（_load_model_configs 已修复：保持窗口自身选择优先）
         self._load_model_configs()
@@ -826,9 +788,7 @@ class ModelSelectionMixin(ConversationHost):
 
     def _providers_for_model_name(self, model_name: str) -> list:
         """列出 _valid_configs 中模型归属成立的 config_id（「模型名称」或模型列表命中）。"""
-        if not model_name or not self._valid_configs:
-            return []
-        return [cid for cid in self._valid_configs if self._model_belongs_to_provider(model_name, cid)]
+        return model_selection.matching_providers(self._valid_configs, model_name)
 
     def _disambiguate_model_provider(
         self, model_name: str, candidates: list, *, allow_window_current: bool = True
@@ -840,36 +800,13 @@ class ModelSelectionMixin(ConversationHost):
         （切会话恢复时窗口还是上一个会话的选择，调用方传 allow_window_current=False）。
         返回 config_id 或空串。
         """
-        if not model_name or not candidates:
-            return ""
-        if len(candidates) == 1:
-            return candidates[0]
         session = self.session_manager.get_current_session() if self.session_manager else None
-        meta = getattr(session, "metadata", None) if session is not None else None
-        m = meta.get("model") if isinstance(meta, dict) else None
-        if isinstance(m, dict) and str(m.get("model_name") or "") == model_name:
-            cid = str(m.get("config_id") or "")
-            if cid in candidates:
-                return cid
-        if session is not None:
-            for msg in reversed(getattr(session, "messages", None) or []):
-                if not isinstance(msg, dict) or msg.get("role") != "assistant":
-                    continue
-                if str(msg.get("model_name") or "") != model_name:
-                    continue
-                cid = str(msg.get("config_id") or "")
-                if cid in candidates:
-                    return cid
-                hint = str(msg.get("provider_name") or "")
-                if hint:
-                    cid = self._resolve_service_provider(hint) or ""
-                    if cid in candidates:
-                        return cid
-        if allow_window_current and str(getattr(self, "_current_model_name", "") or "") == model_name:
-            cur_cid = str(getattr(self, "_current_provider_name", "") or "")
-            if cur_cid in candidates:
-                return cur_cid
-        return ""
+        meta = getattr(session, "metadata", None)
+        return model_selection.disambiguate(
+            self._valid_configs, getattr(self, "_display_to_config_id", {}), model_name, candidates,
+            meta.get("model") if isinstance(meta, dict) else None, getattr(session, "messages", None),
+            (self._current_provider_name, self._current_model_name) if allow_window_current else None,
+        )
 
     def _switch_to_message_model(self, model_name: str, config_id: str = "", provider_hint: str = "") -> bool:
         """点击消息卡片模型标签：精确切回该消息使用的服务商与模型。
@@ -1039,18 +976,6 @@ class ModelSelectionMixin(ConversationHost):
         self._session_dirty = True
         self._update_settings_effort_btn()
         logger.info(f"[EffortCycle] {self._current_model_name}: {current or '?'} -> {next_effort}")
-
-    def _save_model_override(self, key: str, value):
-        """写模型级参数覆盖（model_overrides[服务商名||模型名]），持久化保存。"""
-        provider_name = self._valid_configs.get(self._current_provider_name, {}).get(
-            "provider_name", self._current_provider_name
-        )
-        override_key = f"{provider_name}||{self._current_model_name}"
-        model_overrides = copy.deepcopy(self.cfg.llm_model_overrides.value) or {}
-        existing = model_overrides.get(override_key, {}).copy()
-        existing[key] = value
-        model_overrides[override_key] = existing
-        self.cfg.set(self.cfg.llm_model_overrides, model_overrides, save=True)
 
     @staticmethod
     def _context_usage_revision(session):
@@ -1227,9 +1152,10 @@ class ModelSelectionMixin(ConversationHost):
         balance_display.set_provider(provider_name, config_id)
 
         # 委托 UsageService：缓存命中直接广播，未命中单例后台抓取（全局 1 路）
-        from ...dependencies import base_usage
+        from ...dependencies import provider_usage
 
-        base_usage().request_balance(provider_name, config_id, config)
+        if not provider_usage.request_balance(provider_name, config_id):
+            balance_display.clear()
 
         # 同时刷新套餐用量显示
         self._refresh_coding_plan()
@@ -1260,9 +1186,11 @@ class ModelSelectionMixin(ConversationHost):
             self._coding_plan_hidden = True
             return
 
-        from ...dependencies import base_usage
+        from ...dependencies import provider_usage
 
-        base_usage().request_coding_plan(provider_name, config_id, config)
+        if not provider_usage.request_plan(provider_name, config_id):
+            ring.clear()
+            self._coding_plan_hidden = True
 
     def _on_coding_plan_result(self, provider_name: str, config_id: str, result):
         """主线程接收套餐用量查询结果（UsageService 广播，全窗口共享）。
@@ -1428,7 +1356,7 @@ class ModelSelectionMixin(ConversationHost):
 
     def _load_agent_list(self):
         """引擎就绪后同步当前角色。团队恢复早于引擎时仍应优先采用成员角色。"""
-        if getattr(self, "_is_destroyed", False) or not self.backend.agent_manager:
+        if getattr(self, "_is_destroyed", False) or not self.backend.agents_ready:
             return
         team_agent = getattr(self, "_team_agent_name", "") or ""
         self._current_agent = team_agent or getattr(self, "_current_agent", "build")

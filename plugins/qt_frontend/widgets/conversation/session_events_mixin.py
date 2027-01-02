@@ -11,7 +11,7 @@ from typing import Any, Dict, List
 from loguru import logger
 from PyQt5.QtCore import QTimer
 
-from ...dependencies import base_tokens, engine_messages, event_bus
+from ...dependencies import context_activity, engine_messages, event_bus
 from ...qt.info_bar import InfoBar, InfoBarPosition
 from ...session_client import SessionClient, display_state
 from ...utils import memory_governor
@@ -752,7 +752,7 @@ class SessionEventsMixin(ConversationHost):
 
     def _restore_pending_interaction_ui(self, session_id: str) -> None:
         """切回等待用户交互的会话：按统一服务快照重建审批/提问浮层。"""
-        from ...dependencies import run_events
+        from ...dependencies import view_events
 
         try:
             snap = self.backend.session_snapshot(session_id) or {}
@@ -760,8 +760,8 @@ class SessionEventsMixin(ConversationHost):
             logger.debug(f"[UnifiedSession] 切回读取快照失败: {exc}")
             return
         pending = snap.get("pending") or {}
-        ptype = str(pending.get("type") or "")
-        if ptype == run_events.PERMISSION_REQUESTED:
+        ptype = view_events.interaction(str(pending.get("type") or ""))
+        if ptype == "permission":
             call_id = str(pending.get("call_id") or "")
             if not call_id:
                 return
@@ -771,7 +771,7 @@ class SessionEventsMixin(ConversationHost):
                 )
             except Exception as exc:  # noqa: BLE001 - 重建失败不拦切回
                 logger.warning(f"[UnifiedSession] 重建审批卡失败: {exc}")
-        elif ptype == run_events.QUESTION_REQUESTED:
+        elif ptype == "question":
             questions = pending.get("questions") or []
             if not isinstance(questions, list):
                 questions = []
@@ -791,21 +791,15 @@ class SessionEventsMixin(ConversationHost):
         if not session_id or not isinstance(event, dict):
             return
         if event.get("dropped") or "followup_accepted" in event:
-            # 后台回执仅处理原会话的条目。拒绝时保留队列中最后编辑的正文和附件。
-            for entry in self._pending_entries_for(session_id):
-                if entry["id"] == event.get("request_id"):
-                    if event.get("followup_accepted"):
-                        self._pending_message_queue.remove(entry)
-                    else:
-                        entry["state"] = "failed"
-                    if session_id == self._current_session_id:
-                        self._refresh_queue_card()
-                    break
+            from ...dependencies import window_actions
+
+            if window_actions.receipt(session_id, event, self._pending_message_queue) and session_id == self._current_session_id:
+                self._refresh_queue_card()
             if event.get("dropped"):
                 return
         if session_id != getattr(self, "_current_session_id", ""):
             return
-        from ...dependencies import run_events
+        from ...dependencies import view_events
 
         etype = str(event.get("type") or "")
         if etype == "remote_history_changed":
@@ -948,16 +942,15 @@ class SessionEventsMixin(ConversationHost):
                     delivery_id = last.get("_delivery_id")
             if delivery_id:
                 self._start_internal_reply(delivery_id)
-        elif etype in (run_events.PERMISSION_REQUESTED, run_events.QUESTION_REQUESTED):
+        elif (route := view_events.routing(etype)) in ("permission_approval_requested", "question_asked"):
             # 当前绑定会话的引擎回调分发器（backend._make_session_callback）会同步
             # 调 UI 回调弹卡+通知；本信号是同一事件的服务侧投影，再 restore 会把
             # 卡重建一次、_notify_if_inactive 再发一遍（多会话下表现为重复通知）。
-            cb_name = "permission_approval_requested" if etype == run_events.PERMISSION_REQUESTED else "question_asked"
             backend = getattr(self, "backend", None)
             ui_handled = (
                 backend is not None
                 and str(getattr(backend, "selected_session_id", "") or "") == str(session_id or "")
-                and cb_name in (getattr(backend, "turn_callbacks", None) or {})
+                and route in (getattr(backend, "turn_callbacks", None) or {})
             )
             if ui_handled:
                 return
@@ -965,18 +958,12 @@ class SessionEventsMixin(ConversationHost):
                 self._restore_pending_interaction_ui(session_id)
             except Exception as exc:  # noqa: BLE001 - 重建失败不拦事件循环
                 logger.debug(f"[UnifiedSession] UI 事件重建浮层失败: {exc}")
-        elif etype in (run_events.PERMISSION_DECIDED, run_events.QUESTION_ANSWERED):
-            current = (
-                self._question_tool_call_id if etype == run_events.QUESTION_ANSWERED else self._pending_permission_id
-            )
-            if not current or (event.get("call_id") and event["call_id"] != current):
-                return
+        elif route in ("dismiss_permission", "dismiss_question"):
+            current = self._question_tool_call_id if route == "dismiss_question" else self._pending_permission_id
             try:
-                # 旧回执可能比下一张卡的引擎回调更晚到达，编号也可能复用。
-                if event.get("seq"):
-                    pending = (self.backend.session_snapshot(session_id) or {}).get("pending") or {}
-                    if pending.get("seq", 0) > event["seq"]:
-                        return
+                snapshot = self.backend.session_snapshot(session_id) if current and event.get("seq") else {}
+                if not view_events.accepts_receipt(event, current, (snapshot or {}).get("pending") or {}):
+                    return
                 self._dismiss_pending_overlay_cards()
                 # 其他客户端也能回答或审批，此时本地不会再收到按钮的关闭回调。
                 if self.__dict__.get("_ai_state") == "question":
@@ -984,7 +971,7 @@ class SessionEventsMixin(ConversationHost):
                     self._restore_after_question_close()
             except Exception as exc:  # noqa: BLE001 - 收卡失败不拦事件循环
                 logger.debug(f"[UnifiedSession] UI 事件收起浮层失败: {exc}")
-        elif etype in (run_events.ERROR, run_events.RUN_FINISHED, run_events.RUN_STOPPED):
+        elif route == "terminal":
             # 服务终态可排在 UI 回调之前。延期一轮让已排队的正常 UI 回调
             # 先完成，随后只兜底收掉切回窗口仍残留的流式状态。
             # 新轮已提交但尚无 request_id 时，服务快照可能仍属于上一轮。
@@ -1052,26 +1039,21 @@ class SessionEventsMixin(ConversationHost):
         # 旧终态不能结束这次待发送的回复，否则定时提醒和后续输入都会被卡住。
         if not self._is_streaming or _waiting_for_submit(self):
             return
-        request_id = str((event or {}).get("request_id") or "")
+        from ...dependencies import view_events
+
         try:
             snapshot = self.backend.session_snapshot(session_id) or {}
         except Exception:
             snapshot = {}
-        current_request_id = str(snapshot.get("request_id") or "")
-        if request_id and current_request_id and request_id != current_request_id:
+        decision = view_events.terminal(
+            event_type, event, snapshot, lambda: bool(getattr(self.backend.session_runner(session_id), "busy", False))
+        )
+        if not decision:
             return
-        runner = self.backend.session_runner(session_id)
-        snapshot_available = isinstance(snapshot, dict) and "running" in snapshot
-        if snapshot_available:
-            if snapshot.get("running") or snapshot.get("queued"):
-                return
-        elif bool(getattr(runner, "busy", False)):
+        if "error" in decision:
+            self._on_engine_error(decision["error"])
             return
-        if event_type == "error" or (event_type == "run_finished" and event.get("ok") is False):
-            error = str(event.get("message") or event.get("error") or "会话运行失败")
-            self._on_engine_error(error)
-            return
-        if event_type == "run_finished" and not event.get("background_view"):
+        if decision.get("finish"):
             self._on_stream_finished("")
             return
 
@@ -1101,9 +1083,9 @@ class SessionEventsMixin(ConversationHost):
         可靠内部投递和未消费插话必须保留。带 ``_partial`` 的旧流式占位仅在
         worker 没有更新到更晚 assistant 结果时保留。
         """
-        from ...dependencies import message_merge
+        from ...dependencies import session_projection
 
-        return message_merge.merge_worker_messages(worker_messages, current_messages)
+        return session_projection.merge(worker_messages, current_messages)
 
     def _reconcile_injected_interject_cards(self, messages: List[Dict[str, Any]]) -> bool:
         """把已落入会话的插话临时卡绑定到正式消息批次，避免滚动时重复建卡。"""
@@ -1177,94 +1159,19 @@ class SessionEventsMixin(ConversationHost):
         if not session:
             return
 
-        # 🛡️ 截断保护：old worker 过期消息识别与丢弃
-        #
-        # 截断哨兵（_truncation_sentinel）：由 _persist_session_after_mutation 在截断时设置，
-        # 拦截 old worker 延迟到达的 finished_with_messages 回调。哨兵由 _on_finalize_complete
-        # 负责清除（单次使用），此处只读取不修改。
-        #
-        # pending_send 标志（_pending_send_after_truncation）：截断后用户在 old worker 结束前
-        # 发送了新消息时置 True。此时 new worker（W2）的消息也会被哨兵拦截，通过以下两层区分：
-        #   第1层：用户消息数比对 — old worker 含截断前消息，数量通常多于当前会话
-        #   第2层：文本指纹比对 — 数量相等时（截断1条+新发1条），检查消息列表是否含新发文本
-        sentinel = self._truncation_sentinel
+        from ...dependencies import session_projection
 
-        if sentinel and sentinel.get("session_id") == session.session_id:
-            if self._pending_send_after_truncation:
-                # === 哨兵拦截 + pending_send：检查是 old worker 还是 new worker ===
-                incoming_users = self._count_user_messages(messages)
-                current_users = self._count_user_messages(session.messages)
-
-                # 第1层：用户数更多 → 含截断前消息 → old worker
-                if incoming_users > current_users:
-                    from loguru import logger
-
-                    logger.warning(
-                        "[MessagesUpdated] 哨兵拦截 + pending_send：旧 worker（用户数更多），丢弃："
-                        f"incoming_users={incoming_users}, current_users={current_users}"
-                    )
-                    return
-
-                # 第2层：用户数相等 → 可能截断1条后新发1条，新旧用户数相同
-                # 通过文本指纹判断消息列表是否包含新发的用户文本
-                if incoming_users == current_users and self._pending_send_user_text is not None:
-                    if not self._contains_user_text(messages, self._pending_send_user_text):
-                        from loguru import logger
-
-                        logger.warning(
-                            "[MessagesUpdated] 哨兵拦截 + pending_send：旧 worker（等用户数+缺新文本），丢弃："
-                            f"incoming_users={incoming_users}"
-                        )
-                        return
-
-                # 新 worker：清除哨兵 + 标志，继续处理
-                from loguru import logger
-
-                logger.info(
-                    "[MessagesUpdated] 哨兵拦截 + pending_send：新 worker 消息到达，放行并清除哨兵："
-                    f"incoming_users={incoming_users}, current_users={current_users}"
-                )
+        guard = self._truncation_sentinel
+        guarded = bool(guard and guard.get("session_id") == session.session_id)
+        resubmitted = self._pending_send_after_truncation
+        if guarded or resubmitted:
+            if not session_projection.accepts_snapshot(
+                messages, session.messages, guarded=guarded, resubmitted=resubmitted,
+                text=getattr(self, "_pending_send_user_text", None),
+            ):
+                return
+            if guarded:
                 self._truncation_sentinel = None
-                self._pending_send_after_truncation = False
-                self._pending_send_user_text = None
-            else:
-                from loguru import logger
-
-                logger.warning(
-                    "[MessagesUpdated] 检测到截断哨兵，丢弃 worker 返回的过期消息："
-                    f"worker_len={len(messages)}, current_len={len(session.messages)}, "
-                    f"session_id={session.session_id[:8]}"
-                )
-                return
-
-        elif self._pending_send_after_truncation:
-            # === 哨兵已被 old worker 的 _on_finalize_complete 消耗（罕见路径）===
-            # old worker 的 finished_with_messages 在长阻塞后延迟到达。
-            incoming_users = self._count_user_messages(messages)
-            current_users = self._count_user_messages(session.messages)
-
-            # 第1层：用户数更多 → old worker
-            if incoming_users > current_users:
-                from loguru import logger
-
-                logger.warning(
-                    "[MessagesUpdated] 哨兵已消耗 + pending_send：旧 worker（用户数更多），丢弃："
-                    f"incoming_users={incoming_users}, current_users={current_users}"
-                )
-                return
-
-            # 第2层：用户数相等 + 缺新文本 → old worker
-            if incoming_users == current_users and self._pending_send_user_text is not None:
-                if not self._contains_user_text(messages, self._pending_send_user_text):
-                    from loguru import logger
-
-                    logger.warning(
-                        "[MessagesUpdated] 哨兵已消耗 + pending_send：旧 worker（等用户数+缺新文本），丢弃："
-                        f"incoming_users={incoming_users}"
-                    )
-                    return
-
-            # 新 worker：清除标志，继续处理
             self._pending_send_after_truncation = False
             self._pending_send_user_text = None
 
@@ -1493,7 +1400,6 @@ class SessionEventsMixin(ConversationHost):
             # 本地估算统一使用会话快照，避免先绘制未校准的输入量再跳回校准后的值。
             QTimer.singleShot(0, self._refresh_context_usage_indicator)
             return
-        percent = min(100, int((token_count / limit) * 100))
 
         # API 事件可能先于会话镜像更新，已在计算中的旧快照不能再覆盖它。
         if self.__dict__.get("_ctx_usage_inflight"):
@@ -1501,14 +1407,10 @@ class SessionEventsMixin(ConversationHost):
             self._ctx_usage_pending = True
         self._ctx_usage_session_id = session.session_id
         compaction_state = dict(getattr(session, "compaction_state", {}) or {})
-        normal_tokens = token_count
-        compacted_tokens = 0
-        if compaction_state.get("active"):
-            compaction_cache = dict(getattr(session, "compaction_cache", {}) or {})
-            summary_msg = compaction_cache.get("summary_message")
-            if isinstance(summary_msg, dict):
-                compacted_tokens = min(token_count, base_tokens.per_message_tokens(summary_msg))
-                normal_tokens = max(0, token_count - compacted_tokens)
+        summary = (getattr(session, "compaction_cache", {}) or {}).get("summary_message")
+        percent, normal_tokens, compacted_tokens = context_activity.token_breakdown(
+            token_count, limit, compaction_state.get("active"), summary
+        )
 
         ring.set_usage(
             percent,
@@ -2235,7 +2137,7 @@ class SessionEventsMixin(ConversationHost):
         临时会话（is_temp）不例外：标题只刷 UI 不落库，由
         ``session.title.commit`` 的 is_temp 分支处理。
         """
-        from ...dependencies import chat_session, event_bus
+        from ...dependencies import session_projection, event_bus
 
         # 定向会话优先（异步提交回执期间用户可能已切会话/新建草稿页）
         if session is None:
@@ -2248,7 +2150,7 @@ class SessionEventsMixin(ConversationHost):
         # ⚠️ 不能用「topic_summary 非空」判已有标题：新建会话的 topic_summary
         # 初始化为 name 占位（"对话 MM-DD HH:MM"），非空判据会把每个新会话都
         # 当成已有标题直接 return，标题生成永不触发。
-        if not chat_session.is_default_title(getattr(session, "topic_summary", "")):
+        if not session_projection.default_title(getattr(session, "topic_summary", "")):
             return
         user_messages = [
             m

@@ -15,6 +15,7 @@ _lifespan_stdio 在门禁之前先 _resolve_stdio_command 回落（python3→pyt
 - 用卡片 key 确认后门禁放行（确认闭环）。
 """
 
+from tests.mcp_settings_harness import bind_connections
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -63,7 +64,6 @@ def _make_card(enabled=True, servers=None):
     card = _McpListBridge.__new__(_McpListBridge)
     card.cfg = _FakeCfg(enabled)
     card._get_servers = lambda: list(servers or [])
-    card._get_mcp_manager = lambda: _FakeMgr([])
     card._confirm_bars = {}
     return card
 
@@ -104,7 +104,7 @@ def test_fallback_scenario_guard_hits(tmp_path):
     card = _make_card(servers=[srv])
     # 修复点：卡片 key 必须与门禁置位 key 同指纹（回落对齐）
     mgr = _FakeMgr([])
-    card._get_mcp_manager = lambda: mgr
+    bind_connections(card, mgr)
     card.refresh_connections()
     assert not mgr._connect_calls
     assert is_pending_confirm_by_key(mcp_lsp_safety.derive_gate_key("mcp", "browser", srv)) is True
@@ -125,7 +125,7 @@ def test_no_fallback_guard_hits(tmp_path):
     assert verdict == "need_confirm"
     card = _make_card(servers=[srv])
     mgr = _FakeMgr([])
-    card._get_mcp_manager = lambda: mgr
+    bind_connections(card, mgr)
     card.refresh_connections()
     assert not mgr._connect_calls
     assert is_pending_confirm_by_key(mcp_lsp_safety.derive_gate_key("mcp", "browser", srv)) is True
@@ -175,7 +175,7 @@ def test_deny_via_domain_key_suppresses_refresh_but_allows_retry(tmp_path):
         card = _make_card(servers=[srv])
         confirm_by_key(mcp_lsp_safety.derive_gate_key("mcp", "browser", srv), allow=False)
         mgr = _FakeMgr([])
-        card._get_mcp_manager = lambda: mgr
+        bind_connections(card, mgr)
         card.refresh_connections()
         assert not mgr._connect_calls
         verdict2, _ = _gate_launch_like_lifespan(src, "python3", ["mcp/server.py"])

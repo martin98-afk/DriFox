@@ -19,7 +19,7 @@ from PyQt5.QtWidgets import QApplication
 
 from ...dependencies import base_paths, command_parser, engine_messages, event_bus, model_metadata
 from ...qt.info_bar import InfoBar
-from ...session_client import display_state, session_ids
+from ...session_client import display_state
 from ...utils import memory_governor
 from ..message_card import MessageCard
 from ..tab_manager_window import TabManagerWindow, _waiting_for_submit
@@ -269,9 +269,9 @@ class ReplyMixin(ConversationHost):
                     empty = is_session_empty(session)
                 if empty:
                     # 团队成员创建时已有独立会话。首封来信不能把输入框从项目草稿切到另一份空草稿。
-                    from ...dependencies import tools_team_members
+                    from ...dependencies import history_edits
 
-                    if sid and tools_team_members.session_team_meta(session):
+                    if sid and history_edits("team_identity_view", session)["team"]:
                         return sid
                     project = str(self.__dict__.get("_current_project", "") or "")
                     return f"__draft__:{project}"
@@ -574,11 +574,10 @@ class ReplyMixin(ConversationHost):
                 pending_meta.pop("_pending_skill", None)
 
         # ---- 内置命令拦截（优先检查，不打断对话）----
-        cmd_mgr = command_parser.CommandManager.get_instance()
         # 从卡片选中项获取偏好类型（选提示词就按提示词执行，选智能体就按智能体执行）
-        cmd_name = command_parser.CommandManager.parse_command_name(user_text) or ""
+        cmd_name = command_parser.parse_command_name(user_text) or ""
         preferred_display_type = self.input_area.pop_card_selected_type(cmd_name)
-        cmd_result = cmd_mgr.execute(user_text, preferred_display_type=preferred_display_type)
+        cmd_result = command_parser.parse_input(user_text, preferred_display_type, select_section=True)
         if cmd_result is not None:
             match cmd_result.type:
                 case command_parser.CommandType.FUNCTION:
@@ -624,10 +623,7 @@ class ReplyMixin(ConversationHost):
                     # 智能体命令(非子智能体)：自动注入其设定的工具权限
                     # PROMPT 和 AGENT 类型均可触发（用户可能在卡片选了"提示词"而非"智能体"）
                     self._apply_agent_command_permissions(cmd_result.command_name)
-                    # 提示词替换命令：prompt_sections 按参数过滤 body 段落
-                    selected_text = cmd_mgr.select_prompt(cmd_result.command_name, cmd_result.remainder)
-                    if not selected_text:
-                        selected_text = cmd_result.replacement  # 无匹配/无 sections → 完整 body
+                    selected_text = cmd_result.replacement
                     # 🆕 改为 PreUserMessage hook 注入模式：
                     # 不再直接替换 user_text，而是将命令信息存入 session.metadata，
                     # 供 engine.py → PreUserMessage hook 读取并注入提示词。
@@ -652,7 +648,7 @@ class ReplyMixin(ConversationHost):
                 # 确定实际技能名：优先用完整名 parts[0] 查找，失败才回退到 raw_name
                 # 修复：parse_suffixed_name 会把技能真名"my-skill"错误截断为"my"，
                 # 导致 get_skill_by_name("my") 查不到（技能实际叫"my-skill"）
-                raw_name, _ = command_parser.CommandManager.parse_suffixed_name(parts[0])
+                raw_name, _ = command_parser.parse_suffixed_name(parts[0])
                 _proj_wd = self._get_current_workdir() or None
                 skill = base_resources.get_skill_by_name(parts[0], project_dir=_proj_wd)
                 if skill:
@@ -993,12 +989,12 @@ class ReplyMixin(ConversationHost):
         ticket = None
         if hook_event == "SessionIdle":
             from ... import session_events
-            from ...dependencies import engine_session_events
+            from ...dependencies import session_intents
 
             ticket = getattr(assistant_card, "_session_ticket", None)
             if (
                 not ticket
-                or not engine_session_events.valid(ticket, session_events.sid_of(self))
+                or not session_intents.valid(ticket, session_events.sid_of(self))
                 or self._pending_entries_for(getattr(self, "_current_session_id", ""))
             ):
                 self._is_streaming = False
@@ -1359,17 +1355,17 @@ class ReplyMixin(ConversationHost):
         # engine.is_streaming=False 只说明前一条还没轮到执行，不是「worker 已退出」。
         # 并行槽满时首条已由服务受理，此时引擎尚未启动，后续消息仍属于该轮的队列。
         sid = _mw_attr(self, "_current_session_id")
-        bound_queue = expected_request_id and (behavior == "queue" or hook_event == "TeamMail")
-        if (
-            bound_queue
-            or self._worker_actually_busy()
-            or _waiting_for_submit(self)
-            or (sid and self._session_is_running(sid))
-        ):
+        from ...dependencies import window_actions
+
+        route = window_actions.busy_route(
+            behavior, hook_event, expected_request_id, worker_busy=self._worker_actually_busy,
+            submitting=lambda: _waiting_for_submit(self), running=lambda: sid and self._session_is_running(sid),
+        )
+        if route != "new":
             extra = {"input_meta": input_meta} if input_meta else {}
             if turn_prompt:
                 extra["turn_prompt"] = turn_prompt
-            if behavior == "queue" or hook_event == "TeamMail":
+            if route == "queue":
                 # 团队任务已经独立领信。撞上正在结束的流时须保留轮次、身份和草稿。
                 if expected_request_id:
                     extra["parent_request_id"] = expected_request_id
@@ -1899,7 +1895,9 @@ class ReplyMixin(ConversationHost):
             return
         snapshot = display["run"] if "run" in display else self.backend.session_snapshot(sid)
         # 出队只表示占到执行槽。条目由本轮启动或终态事件确认，上一轮的成功通知不能删它。
-        if snapshot.get("seq") != seq or snapshot.get("running") or snapshot.get("queued"):
+        from ...dependencies import window_actions
+
+        if not window_actions.finished(seq, snapshot):
             return
         # 后台会话不进 _on_stream_finished。前后台在这里按成功轮次统一通知，
         # 避免延迟清理时读到用户刚切换过去的另一个会话。
@@ -1908,19 +1906,17 @@ class ReplyMixin(ConversationHost):
         except Exception as exc:
             logger.warning(f"[Notify] 会话完成通知失败: {exc}")
         self._drain_action_queue()
-        # 仅在成功回合的 UI 已落定且无需续发时通知，消息内容另走 session.read。
-        if not self._pending_entries_for(sid):
-            if sid == self._current_session_id and not self._is_streaming:
-                from ...dependencies import event_bus
+        route = window_actions.followup(
+            sid, self._current_session_id, self._pending_message_queue,
+            streaming=self._is_streaming, running=self._session_is_running,
+        )
+        if route == "notify":
+            from ...dependencies import event_bus
 
-                event_bus().publish("session.reply_ready", window_id=self._window_id, session_id=sid, seq=seq)
-            return
-        # 服务已接管的消息不能由窗口重复派发。仅重试尚未提交过的本地草稿。
-        if self._session_is_running(sid) or any(e.get("state") for e in self._pending_entries_for(sid)):
-            return
-        if sid == self._current_session_id:
+            event_bus().publish("session.reply_ready", window_id=self._window_id, session_id=sid, seq=seq)
+        elif route == "visible":
             self._continue_from_queue()
-        else:
+        elif route == "background":
             self._continue_pending_for_session(sid)
 
     def _continue_pending_for_session(self, session_id: str) -> bool:
@@ -2788,24 +2784,9 @@ class ReplyMixin(ConversationHost):
         window_id 只做精确匹配，拿不到就不执行（防多窗口串窗）。
         """
         try:
-            from ...dependencies import action_queue
+            from ...dependencies import window_actions
 
             wid = str(getattr(self, "_window_id", "") or "")
-            queue = action_queue.get_action_queue()
-            items = queue.peek(wid)
-            pending = [item["action"] for item in items]
-            blocked = {
-                sid
-                for item in items
-                if item["action"] == "handoff"
-                and (sid := item["payload"].get("expected_session_id"))
-                and self._session_is_running(sid)
-            }
-            if not pending:
-                return
-            if self._worker_actually_busy():
-                blocked.update(("", str(self._current_session_id or "")))
-            logger.info(f"[ActionQueue] drain 开始 wid={wid} actions={pending}")
             handlers = {
                 "handoff": self._handle_action_handoff,
                 "interrupt": self._handle_action_interrupt,
@@ -2815,27 +2796,21 @@ class ReplyMixin(ConversationHost):
                 "team_spawn": lambda p: self._drain_team_spawn(p),
                 "team_leader_watch": lambda p: self._drain_team_leader_watch(p),
             }
-            done = queue.drain(wid, handlers, blocked=blocked)
-            logger.info(f"[ActionQueue] drain 结束 已执行 {done}/{len(pending)} 个")
+            window_actions.dispatch(
+                wid, self._current_session_id, handlers,
+                busy=self._worker_actually_busy, running=self._session_is_running,
+            )
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[ActionQueue] 动作队列执行失败: {e}")
 
     def _handle_action_interrupt(self, payload: dict):
         """动作队列的 interrupt：入队带了发起会话且已不是当前会话 → 定向停该会话。"""
         expected = str((payload or {}).get("expected_session_id") or "")
-        if expected and not self._action_session_matches(payload or {}):
-            # [并发] 动作发起会话已不在前台：按会话定向停它自己的 run，不得误停当前会话
-            try:
-                from ...dependencies import session_activity
+        from ...dependencies import window_actions
 
-                svc = session_activity
-                snap = svc.snapshot(expected) or {}
-                if snap.get("running") or snap.get("queued"):
-                    svc.stop(expected)
-            except Exception:  # noqa: BLE001 - 定向停流失败不拦后续动作
-                logger.exception(f"[ActionQueue] 后台会话定向 interrupt 失败 {expected[:8]}")
-            return
-        self._stop_stream_for_actions()
+        session = self.session_manager.get_current_session()
+        if window_actions.interrupt(expected, getattr(session, "session_id", ""), self.backend.owns_session):
+            self._stop_stream_for_actions()
 
     def _drain_team_spawn(self, payload: dict):
         """动作队列的团队开窗：角色 TOCTOU 二次过滤后批量拉起（#10）
@@ -2849,22 +2824,9 @@ class ReplyMixin(ConversationHost):
         窗口担任（开窗后回写 leader_window_id），且整个搭建过程不抢当前
         焦点 tab（调用窗口保持非团队成员）。
         """
-        agents = []
-        for entry in payload.get("agents") or []:
-            if isinstance(entry, dict):
-                if str(entry.get("agent_name") or "").strip():
-                    agents.append(dict(entry))
-            elif str(entry or "").strip():
-                agents.append(str(entry).strip())
-        if not agents:
+        if not self.backend:
             return
-        am = self.backend.agent_manager if self.backend else None
-        valid = [
-            a
-            for a in agents
-            if am is not None and am.get_agent(a.get("agent_name") if isinstance(a, dict) else a) is not None
-        ]
-        dropped = [a.get("agent_name") if isinstance(a, dict) else a for a in agents if a not in valid]
+        valid, dropped = self.backend.spawn_roles(payload.get("agents") or [])
         if dropped:
             logger.warning(f"[team_spawn] 角色已失效，跳过开窗: {dropped}")
             try:
@@ -2889,7 +2851,7 @@ class ReplyMixin(ConversationHost):
 
     def _drain_team_leader_watch(self, payload: dict):
         """兼容旧插件的 leader 登记，只更新发起会话。"""
-        from ...dependencies import tools_team_members
+        from ...dependencies import history_edits
         from ..tab_manager_window import TabManagerWindow
 
         sid = str(payload.get("expected_session_id") or "")
@@ -2900,11 +2862,10 @@ class ReplyMixin(ConversationHost):
         if session is None or getattr(session, "is_temp", False):
             return
         team_label = str(payload.get("team_label") or "")
-        identity = tools_team_members.session_team_meta(session)
+        identity = history_edits("team_identity_view", session)["team"]
         if identity and identity["run_id"] != run_id:
             return
         agent = identity.get("agent") or "leader"
-        tools_team_members.set_session_team_meta(session, run_id=run_id, name=team_label, agent=agent)
         self._persist_session_team_meta(session, run_id=run_id, team_name=team_label, agent_name=agent)
         if self._current_session_id == sid:
             self._team_run_id = run_id
@@ -2991,35 +2952,17 @@ class ReplyMixin(ConversationHost):
         sid = str(session_id or "")
         if not sid:
             return False
-        try:
-            for session_id in session_ids(self.session_manager):
-                if str(session_id or "") == sid:
-                    return True
-        except Exception:  # noqa: BLE001 - 会话表不可用继续看其余判据
-            pass
         backend = getattr(self, "backend", None)
-        if backend is not None:
-            lookup = getattr(backend, "session_by_id", None)
-            if callable(lookup):
-                try:
-                    if lookup(sid) is not None:
-                        return True
-                except Exception:  # noqa: BLE001
-                    pass
-            runner_of = getattr(backend, "session_runner", None)
-            if callable(runner_of):
-                try:
-                    if runner_of(sid) is not None:
-                        return True
-                except Exception:  # noqa: BLE001
-                    pass
-        owns = getattr(backend, "owns_session", None) if backend is not None else None
-        if callable(owns):
-            try:
+        owns = getattr(backend, "owns_session", None)
+        try:
+            if callable(owns):
+                # 归属已转移时不得依靠旧列表、缓存或 runner 副本继续投递。
                 return bool(owns(sid))
-            except Exception:  # noqa: BLE001 - 归属查询失败按不属于处理
-                pass
-        return False
+            # 较早的离线宿主只提供按会话查找。
+            lookup = getattr(backend, "session_by_id", None)
+            return callable(lookup) and lookup(sid) is not None
+        except Exception:
+            return False
 
     def _action_session_matches(self, payload):
         expected = payload.get("expected_session_id")
@@ -3345,11 +3288,9 @@ class ReplyMixin(ConversationHost):
                 if entry.get("session_id") == expected:
                     entry["session_id"] = new_sid
             self._refresh_queue_card()
-            if not payload.get("content"):
-                # 旧插件的 new + send 仅重定向已经入队的第一条继续指令。
-                from ...dependencies import action_queue
+            from ...dependencies import window_actions
 
-                action_queue.get_action_queue().rebase_expected_session(self._window_id, expected, new_sid)
+            window_actions.continued(self._window_id, expected, new_sid, handoff=bool(payload.get("content")))
         self._apply_new_session_title(str((payload or {}).get("title") or ""))
         if _handoff_team_ctx and new_sid and new_sid != _handoff_team_ctx.get("source_sid", ""):
             try:
@@ -3361,127 +3302,13 @@ class ReplyMixin(ConversationHost):
 
     def _handoff_team_context_for_session(self, session_id: str) -> Dict[str, Any]:
         """捕获源会话的团队身份（交接新建前调用）；非团队成员返回 {}。"""
-        sid = str(session_id or "")
-        if not sid:
-            return {}
-        run_id = team_agent = team_label = model_profile = ""
-        model_selection = None
-        try:
-            from ...dependencies import tools_team_members
-
-            session = None
-            backend = getattr(self, "backend", None)
-            if backend is not None:
-                lookup = getattr(backend, "session_by_id", None)
-                if callable(lookup):
-                    try:
-                        session = lookup(sid)
-                    except Exception:
-                        session = None
-            if session is None and self.session_manager is not None:
-                cur = self.session_manager.get_current_session()
-                if cur is not None and str(getattr(cur, "session_id", "") or "") == sid:
-                    session = cur
-            if session is not None:
-                meta = tools_team_members.session_team_meta(session)
-                if meta:
-                    run_id = str(meta.get("run_id") or "")
-                    team_agent = str(meta.get("agent") or "")
-                    team_label = str(meta.get("name") or "")
-                md = getattr(session, "metadata", None)
-                if isinstance(md, dict):
-                    model_profile = str(md.get("team_model_profile") or "")
-                    sel = md.get("model")
-                    if isinstance(sel, dict) and sel.get("model_name"):
-                        model_selection = dict(sel)
-        except Exception:  # noqa: BLE001 - 读取失败退回窗口投影
-            pass
-        if not (run_id and team_agent) and str(getattr(self, "_current_session_id", "") or "") == sid:
-            run_id = str(getattr(self, "_team_run_id", "") or "")
-            team_agent = str(getattr(self, "_team_agent_name", "") or "")
-            team_label = str(getattr(self, "_team_name", "") or "")
-        if not (run_id and team_agent):
-            return {}
-        was_leader = False
-        try:
-            tm = self._get_team_manager()
-            if not team_label:
-                team_label = str(tm.get_team_label_by_run(run_id) or "")
-            was_leader = bool(tm.get_leader_window_id(run_id=run_id) == sid)
-            if not model_profile:
-                for m in tm.get_members(run_id=run_id) or []:
-                    if str(m.get("window_id") or "") == sid:
-                        model_profile = str(m.get("model_profile") or "")
-                        break
-        except Exception:  # noqa: BLE001 - 成员表不可用时仍可续接基本身份
-            was_leader = False
-        return {
-            "source_sid": sid,
-            "run_id": run_id,
-            "agent_name": team_agent,
-            "team_label": team_label,
-            "model_profile": model_profile,
-            "model_selection": model_selection,
-            "was_leader": was_leader,
-        }
+        return self.backend.team_handoff_source(session_id)
 
     def _attach_handoff_team_identity(
         self, session, ctx: Dict[str, Any], *, sid: str = "", persist: bool = True
     ) -> bool:
-        """把交接目标会话接入源会话的团队（同 run/同角色，旧会话离队）。不触碰窗口 UI。"""
-        old_sid = str((ctx or {}).get("source_sid") or "")
-        run_id = str((ctx or {}).get("run_id") or "")
-        agent_name = str((ctx or {}).get("agent_name") or "")
-        team_label = str((ctx or {}).get("team_label") or "")
-        model_profile = str((ctx or {}).get("model_profile") or "")
-        target_sid = str(sid or getattr(session, "session_id", "") or "")
-        if not (target_sid and run_id and agent_name) or target_sid == old_sid:
-            return False
-        from ...dependencies import tools_team_members
-
-        if session is not None:
-            try:
-                tools_team_members.set_session_team_meta(session, run_id=run_id, name=team_label, agent=agent_name)
-                md = getattr(session, "metadata", None)
-                if not isinstance(md, dict):
-                    md = {}
-                    session.metadata = md
-                sel = (ctx or {}).get("model_selection")
-                if isinstance(sel, dict) and sel.get("model_name"):
-                    md["model"] = dict(sel)
-                if model_profile:
-                    md["team_model_profile"] = model_profile
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"[TeamHandoff] 写入新成员会话团队 metadata 失败: {exc}")
-        tm = self._get_team_manager()
-        try:
-            tm.join_team(
-                window_id=target_sid,
-                agent_name=agent_name,
-                run_id=run_id,
-                team_label=team_label,
-                model_profile=model_profile,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[TeamHandoff] 新成员会话入队失败: {exc}")
-            return False
-        try:
-            if old_sid and tm.is_team_member(old_sid):
-                # 旧会话只离队（保留 DB/历史里的 team_run_id，仍可在历史团队组回看）
-                tm.leave_team(old_sid)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[TeamHandoff] 旧成员会话离队失败: {exc}")
-        if (ctx or {}).get("was_leader"):
-            try:
-                tm.set_leader_window_id(target_sid)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"[TeamHandoff] 新成员接管 leader 失败: {exc}")
-        if persist and session is not None:
-            try:
-                self._persist_session_team_meta(session, run_id=run_id, team_name=team_label, agent_name=agent_name)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"[TeamHandoff] 新成员会话团队字段落库失败: {exc}")
-        return True
+        target = sid or getattr(session, "session_id", "")
+        return bool(target and self.backend.transfer_team_member(target, ctx, persist=persist))
 
     def _reattach_handoff_team_member(self, ctx: Dict[str, Any]) -> bool:
         """把交接新建出的当前会话接入源会话的团队（同 run/同角色，旧会话离队）。"""
@@ -3583,27 +3410,15 @@ class ReplyMixin(ConversationHost):
 
     def _refresh_balance(self):
         """刷新余额显示（对话完成后调用）— 用量聚合 T6：委托 UsageService 单例"""
-        logger.debug(f"[Balance] _refresh_balance called, config_id={getattr(self, '_current_provider_name', 'None')}")
-        balance_display = getattr(self, "balance_display", None)
-        if balance_display:
-            # _current_provider_name 是 config_id；要先取出真实的 provider_name
-            # 才能匹配余额查询白名单。
-            config_id = getattr(self, "_current_provider_name", "")
-            config = self._valid_configs.get(config_id, {})
-            provider_name = config.get("provider_name", "")
-            logger.debug(f"[Balance] provider_name={provider_name}")
-            if provider_name in ("DeepSeek", "SiliconFlow (硅基流动)"):
-                api_key = config.get("API_KEY", "")
-                logger.debug(f"[Balance] api_key exists: {bool(api_key)}")
-                if api_key:
-                    balance_display.set_provider(provider_name, config_id)
-                    # 委托全局单例：缓存命中直接广播，未命中单例后台抓取
-                    from ...dependencies import base_usage
+        from ...dependencies import provider_usage
 
-                    base_usage().request_balance(provider_name, config_id, config)
-                    return
-            # 如果不支持余额查询，隐藏
-            balance_display.setVisible(False)
+        display = getattr(self, "balance_display", None)
+        if display:
+            cid = getattr(self, "_current_provider_name", "")
+            provider = self._valid_configs.get(cid, {}).get("provider_name", "")
+            display.set_provider(provider, cid)
+            if not provider_usage.request_balance(provider, cid, after_reply=True):
+                display.clear()
 
     def _toggle_send_stop(self, is_sending: bool):
         if is_sending:
@@ -3634,17 +3449,9 @@ class ReplyMixin(ConversationHost):
         # 下次 drain 会让「已停止」的会话又自己跑起来，与用户意图相反。
         # [统一会话] 只清当前会话的动作：后台会话已登记的动作归它自己，不得误清
         try:
-            from ...dependencies import action_queue
+            from ...dependencies import window_actions
 
-            queue = action_queue.get_action_queue()
-            clearer = getattr(queue, "clear_for_session", None)
-            if callable(clearer):
-                clearer(
-                    str(getattr(self, "_window_id", "") or ""),
-                    str(getattr(self, "_current_session_id", "") or ""),
-                )
-            else:
-                queue.clear(str(getattr(self, "_window_id", "") or ""))
+            window_actions.discard(self._window_id, self._current_session_id, self._current_session_id)
         except Exception:
             pass
 

@@ -85,7 +85,7 @@ class EdgeOneDeployer:
             cos_key = self._upload_to_cos(cred, zip_bytes)
             project_id, deployment_id = self._create_deployment(cred, cos_key)
             site_url = self._poll_deployment(cred, project_id, deployment_id)
-            logger.info(f"[EdgeOneDeployer] 部署成功: {site_url}")
+            logger.info("[EdgeOneDeployer] 部署成功")
             return site_url, None
         except EdgeOneDeployError as e:
             logger.warning(f"[EdgeOneDeployer] 部署失败: {e}")
@@ -339,3 +339,21 @@ def deploy_html_to_edgeone(html_text: str, title: str = "") -> Tuple[Optional[st
         (site_url, error)
     """
     return EdgeOneDeployer.get_instance().deploy_html(html_text, title)
+
+
+def link_duration_seconds():
+    return 30 * 60
+
+
+def publish_page(html: str, title: str):
+    """仅发布已由用户选择的 HTML，不接受文件路径或外部目标。"""
+    url, error = deploy_html_to_edgeone(html, title)
+    if not url or error:
+        return None, error or "没有返回链接"
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme == "https" and parsed.hostname and parsed.username is None:
+            return url, ""
+    except ValueError:
+        pass
+    return None, "发布服务返回的链接无效"

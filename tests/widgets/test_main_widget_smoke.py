@@ -288,7 +288,6 @@ class TestTeamCommands:
         monkeypatch.setattr(TabManagerWindow, "get_instance", lambda: None)
         for level in ("info", "warning", "error", "success"):
             monkeypatch.setattr(InfoBar, level, getattr(window.notice, level))
-        monkeypatch.setattr(dependencies, "templates", window.templates)
         from plugins.session_backend.services import team_templates
         manager = window._get_team_manager.return_value
         manager.is_team_member.return_value = True
@@ -304,14 +303,23 @@ class TestTeamCommands:
                 settled(None, error)
             else:
                 settled(result, None)
-        window.backend.team_template_action.side_effect = template_command
+        from tests.core._team_window import bind_template_commands
+        window._current_project = "demo"
+        manager.resolve_run_id_for_project.return_value = "run"
+        manager.get_project_for_run_id.return_value = "demo"
+        bind_template_commands(monkeypatch, window, manager)
+        load = window.backend.team_template_action
+        window.backend.team_template_action = lambda action, settled, **kw: (
+            load(action, settled, **kw) if settled is None else template_command(action, settled, **kw)
+        )
         return window
 
     def test_handle_team_join_uses_info_bar_for_errors(self, host):
         host.backend.agent_manager = None
+        host._do_join_team = OpenAIChatToolWindow._do_join_team.__get__(host)
         OpenAIChatToolWindow._handle_team_join(host, "worker")
         host.notice.error.assert_called_once()
-        host._do_join_team.assert_not_called()
+        host._on_agent_changed.assert_not_called()
 
     @pytest.mark.parametrize("join", [OpenAIChatToolWindow._handle_team_join, OpenAIChatToolWindow._do_join_team])
     def test_unknown_agent_warns_before_switching(self, host, join):
@@ -427,8 +435,9 @@ class TestTeamCommands:
 
         OpenAIChatToolWindow._handle_team_load(host, "group")
 
-        host.templates.return_value.load.assert_called_once_with("group")
-        template.validate_agent_names.assert_called_once_with(["worker"])
+        checks = 2 if confirmed else 1
+        assert host.templates.return_value.load.call_args_list == [call("group")] * checks
+        assert template.validate_agent_names.call_args_list == [call(["worker"])] * checks
         dialog.assert_called_once()
         prompt.confirmed.connect.assert_called_once()
         prompt.exec_.assert_called_once_with()
@@ -438,9 +447,10 @@ class TestTeamCommands:
             host._spawn_team_members.assert_not_called()
             return
         manager.start_team_run.assert_called_once_with(force=True)
-        host._spawn_team_members.assert_called_once_with(
-            ["worker"], run_id="new-run", team_label="group", keep_current_active=False, origin_session="member"
-        )
+        host.backend.create_team_member.assert_called_once()
+        attempt = host.backend.create_team_member.call_args
+        assert attempt.args == ("worker",)
+        assert attempt.kwargs["run_id"] == "new-run" and attempt.kwargs["team_label"] == "group"
 
     def test_preconfirmed_team_cannot_load_changed_roles(self, host):
         template = host.templates.return_value.load.return_value

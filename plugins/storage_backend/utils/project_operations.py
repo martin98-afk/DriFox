@@ -44,6 +44,78 @@ class ProjectOperations:
                 unique.setdefault(os.path.normcase(os.path.normpath(path)), path)
         return tuple(unique.values())
 
+    def export_bound_project(self, project, output_path):
+        root = self.project_root_dirs([project]).get(project, "")
+        return self.export_project_archive(project, root, output_path, with_summary=True)
+
+    def import_project_bundle(self, archive):
+        """Only restore the staging directory produced by this import; never accept one from a client."""
+        from .project_transfer import restore_files
+
+        result = self.import_project_archive(archive) or {}
+        project = result.get("project_name") or "导入项目"
+        count = result.get("session_count", 0)
+        total = result.get("total", count)
+        issues = {}
+        for key in ("pending", "failed", "file_errors"):
+            items = result.get(key) or []
+            if items:
+                issues[key] = {"count": len(items), "names": [Path(item).name for item in items[:3]]}
+        for key in ("missing", "missing_files", "skipped_files"):
+            if result.get(key):
+                issues[key] = result[key]
+        restored = None
+        if count and result.get("extract_dir"):
+            try:
+                override = str(base_settings().default_workspaces_dir.value or "")
+                workspace = base_paths.get_default_workspaces_dir(override)
+                known_root = self.project_root_dirs([project]).get(project, "")
+                restored = restore_files(result, workspace, known_root)
+            except Exception:
+                # Sessions already committed. Do not retry the import or delete the staged files.
+                issues["staged"] = str(result["extract_dir"])
+        return {
+            "project": project,
+            "imported": count,
+            "total": total,
+            "copies": result.get("copies", 0),
+            "issues": issues,
+            "restored": restored,
+            "status": "empty" if not total else "partial" if issues or count < total else "complete",
+        }
+
+    def recover_project_workspace(self, project, expected):
+        """Recover only the bound root or an independent worktree of the bound root."""
+        from loguru import logger
+
+        roots = self.project_workspaces(project)
+        if not roots or not expected:
+            return expected
+        bound, path = Path(roots[0]), Path(expected)
+        if not path.is_absolute() or ".." in path.parts:
+            return expected
+        main = path.parent.parent if path.parent.name == ".worktrees" else None
+        if bound != path and bound != main:
+            return expected
+        if path.is_dir() or path.is_symlink():
+            return expected
+        if main is not None and main.is_dir() and not path.parent.is_symlink():
+            if bound == path:
+                try:
+                    self.edit_project_settings(project, project, roots, [str(main), *roots[1:]], workspaces_only=True)
+                except Exception as exc:
+                    logger.warning(f"[Project] 回落主树写回失败: {exc}")
+            return str(main)
+        if bound != path:
+            return expected
+        override = str(base_settings().default_workspaces_dir.value or "")
+        for choice in (override, ""):
+            base = Path(base_paths.get_default_workspaces_dir(choice)).resolve()
+            if path.resolve().is_relative_to(base) and path.resolve() != base:
+                path.mkdir(parents=True, exist_ok=True)
+                break
+        return expected
+
     def project_metadata(self, names=None):
         return {
             name: {"sessions": row["sessions"], "worktrees": row["worktrees"]}

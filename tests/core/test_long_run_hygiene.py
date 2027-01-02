@@ -56,7 +56,7 @@ def test_remove_provider_invalidates_usage_service():
             break
     assert method is not None, "_remove_provider 未找到"
     text = ast.unparse(method)
-    assert "base_usage().invalidate" in text, (
+    assert "provider_usage.invalidate" in text, (
         "删除配置后必须失效 UsageService 活跃轮询 key（残留轮询）"
     )
 

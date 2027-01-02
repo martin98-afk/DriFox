@@ -5,42 +5,18 @@ from __future__ import annotations
 
 from loguru import logger
 
-_MIME_MAP = {
-    ".png": "image/png",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".gif": "image/gif",
-    ".webp": "image/webp",
-    ".bmp": "image/bmp",
-}
-_DIRECT_LIMIT = 8 * 1024 * 1024
-
-
 def persist_original_attachment(img_path: str, session_id: str) -> dict | None:
-    """低于压缩阈值的图片直接分块落盘，失败时仍可用旧的 URI 发送路径。"""
+    """只将已选中的文件流交给存储端，失败时仍可用 URI 发送。"""
     import os
     import stat
 
-    from ...dependencies import base_paths, session_files
+    from ...dependencies import attachments
 
     try:
-        info = os.stat(img_path)
-        if not stat.S_ISREG(info.st_mode) or info.st_size >= _DIRECT_LIMIT:
+        if not stat.S_ISREG(os.stat(img_path).st_mode):
             return None
-
-        def chunks(stream):
-            size = 0
-            while chunk := stream.read(128 * 1024):
-                size += len(chunk)
-                if size > info.st_size:
-                    raise OSError("附件读取期间长度增加")
-                yield chunk
-            if size != info.st_size:
-                raise OSError("附件读取期间长度减少")
-
-        mime = _MIME_MAP.get(os.path.splitext(img_path)[1].lower(), "image/png")
         with open(img_path, "rb") as stream:
-            return session_files.persist_image_chunks(chunks(stream), mime, session_id, base_paths.get_app_data_dir())
+            return attachments.original(stream, os.path.splitext(img_path)[1], session_id)
     except Exception as exc:
         logger.debug(f"[ImageAttach] 附件直接落盘失败，尝试原编码路径: {exc}")
         return None
@@ -89,16 +65,9 @@ def image_path_to_data_uri(img_path: str) -> "str | None":
     try:
         img = _read_attachment(img_path)
         if isinstance(img, bytes):
-            ext = _os.path.splitext(img_path)[1].lower()
-            mime = _MIME_MAP.get(ext, "image/png")
-            if len(img) >= _DIRECT_LIMIT:
-                from ...dependencies import image_utils
+            from ...dependencies import attachments
 
-                compressed = image_utils.compress_image_bytes(img)
-                if compressed is not None:
-                    logger.info(f"[ImageAttach] 8-20MB 强制压缩: {img_path}")
-                    return compressed
-            return f"data:{mime};base64," + _base64.b64encode(img).decode("ascii")
+            return attachments.encode(img, _os.path.splitext(img_path)[1])
 
         # 第三档：>20MB QImage 降采样到 2048px JPEG q85
         if img.isNull():

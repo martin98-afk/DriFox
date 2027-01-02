@@ -19,8 +19,7 @@ def _model_for(source, model):
 
 
 def start(backend, sid, name, roles, model, *, link_origin=False):
-    from ..dependencies import agent_runtimes, teams, templates
-    from ..core.conversation.team_member import create_team_member
+    from ..dependencies import teams, templates
 
     source = _current(backend, sid)
     manager = teams()
@@ -34,6 +33,16 @@ def start(backend, sid, name, roles, model, *, link_origin=False):
     if template.validate_agent_names(available):
         raise ValueError("有成员暂不可用，请重新选择团队。")
 
+    return create_run(backend, source, manager, template, model, name=name, link_origin=link_origin)
+
+
+def create_run(backend, source, manager, template, model, *, name, link_origin=False):
+    """只接收后端已验证的模板。命令入口允许历史无队长模板，面板仍要求队长。"""
+    from ..dependencies import agent_runtimes
+    from ..core.conversation.team_member import create_team_member
+
+    sid = source.session_id
+    expected = [item.agent_name for item in template.agents]
     run = manager.start_team_run(force=True)
     label = template.template_name or manager.get_team_label()
     created = []
@@ -62,11 +71,11 @@ def start(backend, sid, name, roles, model, *, link_origin=False):
             created.append(member)
             if is_leader:
                 leader = member.session_id
-        if not leader or manager.get_leader_window_id(run_id=run) != leader:
+        if "leader" in expected and (not leader or manager.get_leader_window_id(run_id=run) != leader):
             raise RuntimeError("团队队长未就绪")
         if link_origin and not source.is_temp and source.messages:
             manager.link_origin(run, sid, name)
-        return {"run_id": run, "leader": leader, "count": len(created)}
+        return {"run_id": run, "leader": leader, "count": len(created), "first": created[0].session_id}
     except Exception:
         # Only members from this newly allocated run can be rolled back. Historical
         # conversations are retained, just as for the existing close-team path.

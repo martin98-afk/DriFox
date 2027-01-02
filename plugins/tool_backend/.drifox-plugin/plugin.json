@@ -66,6 +66,7 @@
       "tool.settings_action": "settings_action",
       "tool.catalog": "catalog",
       "tool.desktop_catalog": "desktop_catalog",
+      "tool.mcp_settings": "mcp_settings",
       "tool.mcp_clients": "mcp_clients",
       "tool.registry": "registry",
       "tool.sandbox_config": "sandbox_config",

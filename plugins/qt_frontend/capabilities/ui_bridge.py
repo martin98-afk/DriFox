@@ -231,9 +231,9 @@ def _action_switch_tab(page_id: str) -> bool:
 
 def _action_run_command(text: str) -> Optional[Dict[str, Any]]:
     """触发已注册命令。PROMPT/AGENT 类返回 replacement 摘要，不替插件发送。"""
-    from ..dependencies import engine_commands
+    from ..dependencies import command_parser
 
-    result = engine_commands().execute(str(text))
+    result = command_parser.parse_input(str(text))
     if result is None:
         return None
     return {

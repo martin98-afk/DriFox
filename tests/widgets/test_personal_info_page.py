@@ -79,25 +79,26 @@ def test_login_and_avatar(qtbot, monkeypatch):
 
     monkeypatch.setattr(ConfigSyncService, "_instance", None)
     monkeypatch.setattr("plugins.integrations.sync.repository.login_available", lambda _: True)
+    service = ConfigSyncService.get_instance()
     page = PersonalInfoPage()
     qtbot.addWidget(page)
     monkeypatch.setattr("plugins.foundation.utils.secret_store.SecretStore", lambda: SimpleNamespace(available=True))
     monkeypatch.setattr(repo, "authorize", lambda provider, *_: repo.Account(provider, "user", "fake"))
     events = []
-    monkeypatch.setattr(page.service, "connect_account", lambda account: events.append(account.provider) or True)
+    monkeypatch.setattr(service, "connect_account", lambda account: events.append(account.provider) or True)
     page.run_action("github")
     qtbot.waitUntil(lambda: events == ["GitHub"])
     page.run_action("gitee")
     qtbot.waitUntil(lambda: events == ["GitHub", "Gitee"])
     monkeypatch.setattr(page.cfg.personal_cloud_connected, "value", True)
-    page.service._drive = SimpleNamespace(account=repo.Account("GitHub", "user", "fake"))
-    page.service.avatar = QPixmap(48, 48)
-    page.service.avatar.fill()
-    page.service.profileChanged.emit()
+    service._drive = SimpleNamespace(account=repo.Account("GitHub", "user", "fake"))
+    service.avatar = QPixmap(48, 48)
+    service.avatar.fill()
+    service.profileChanged.emit()
     data = page.snapshot()["values"]["profile"]
     assert data["avatar"].startswith("data:image/png;base64,") and data["connected"]
     assert data["provider"] == "GitHub" and "fake" not in str(data)
-    monkeypatch.setattr(page.service, "request_sync", lambda: events.append("sync"))
+    monkeypatch.setattr(service, "request_sync", lambda: events.append("sync"))
     page.run_action("sync")
     assert events[-1] == "sync"
     monkeypatch.setattr(page.cfg, "save", lambda: None)

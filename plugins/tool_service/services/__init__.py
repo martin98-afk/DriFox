@@ -37,7 +37,7 @@ def register_system(services):
         provide("child_session", "command_runtime", "command_safety", "delivery_evidence")
         provide("resources", "facets", "invocations")
         provide("local_mcp_gateway", "lsp_manager", "lsp_settings")
-        provide("mcp", "mcp_clients", "mcp_lsp_safety", "mcp_recovery", "mcp_sdk_bootstrap")
+        provide("mcp", "mcp_settings", "mcp_clients", "mcp_lsp_safety", "mcp_recovery", "mcp_sdk_bootstrap")
         provide("plugin_tool_loader", "process_job", "process_registry", "registry", "results")
         provide("sandbox", "sandbox_config", "schemas", "sdk_tool_registry", "security_settings")
         provide("subscribe_reloads", "team_members", "team_delivery", "team_mail_inject")

@@ -4,7 +4,33 @@ from copy import deepcopy
 
 from ..registries.context_policy_registry import ContextPolicyRegistry, ordered_tiers
 
-__all__ = ["apply_layout", "describe", "get_layout", "ordered_tiers", "preview", "review_input", "tiers"]
+from .context_preview import draft_changes, percent_value, project_sample, thresholds
+
+__all__ = [
+    "skill_budget", "draft_changes", "percent_value", "project_sample", "thresholds", "apply_layout",
+    "describe", "get_layout", "ordered_tiers", "preview", "review_input", "tiers",
+]
+
+
+def skill_budget(enabled, all_skills):
+    from ..dependencies import base_tokens
+
+    enabled = enabled or []
+    if not enabled:
+        return 0
+    enabled_names = set(enabled)
+    parts = [
+        "\n\n## 偏好技能\n"
+        "下面的描述供选择技能。已有技能正文（含 /技能名 自动注入）时直接执行。"
+        "用户点名或项目要求的技能，仅在上下文缺少正文时调用 skill 加载；"
+        "其余按当前任务需要选用，常规问答和预期明确的修复可直接完成。\n"
+    ]
+    for skill in all_skills:
+        if skill["name"] in enabled_names:
+            display_name = skill.get("qualified_name", skill["name"])
+            parts.append(f"\n### {display_name}\n{skill.get('description', '')}\n")
+    content = "\n".join(parts) if len(parts) > 1 else ""
+    return base_tokens.estimate_tokens(content)
 
 
 def get_layout():

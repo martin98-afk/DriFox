@@ -294,10 +294,10 @@ def main(*, runtime, instance="Drifox"):
 
     # 比插件、窗口和各个 QProcess 的退出槽更早接入。系统退出和托盘退出共用。
     exit_started = None
-    exiting_mcp = None
+    finish_mcp = None
 
     def _begin_shutdown():
-        nonlocal exit_started, exiting_mcp
+        nonlocal exit_started, finish_mcp
         if exit_started is not None:
             return
         exit_started = time.perf_counter()
@@ -309,10 +309,9 @@ def main(*, runtime, instance="Drifox"):
         except Exception:
             logger.exception("[Exit] 隐藏窗口失败")
         try:
-            from .dependencies import mcp_clients
+            from .dependencies import mcp_settings
 
-            exiting_mcp = mcp_clients()
-            exiting_mcp.begin_shutdown()
+            finish_mcp = mcp_settings.begin_shutdown()
         except Exception:
             logger.exception("[Exit] 无法启动 MCP 回收")
 
@@ -452,18 +451,13 @@ def main(*, runtime, instance="Drifox"):
             logger.exception("[DeferredStartup] sync_auto_start_from_config 失败")
 
         # 电源请求属于整个进程。重启恢复偏好，关单个会话窗口不解除其他会话的请求。
-        if sys.platform in ("win32", "darwin", "linux"):
-            try:
-                from .dependencies import lock_screen_remote
-                from .dependencies import base_settings
+        try:
+            from .dependencies import desktop_power
 
-                remote = lock_screen_remote.get_lock_screen_remote_manager()
-                app.aboutToQuit.connect(remote.disable)
-                cfg = base_settings()
-                if cfg.lock_screen_remote_enabled.value and not remote.enable(lock_now=False)["enabled"]:
-                    cfg.set(cfg.lock_screen_remote_enabled, False, save=True)
-            except Exception:
-                logger.exception("[DeferredStartup] 恢复锁屏远程失败")
+            app.aboutToQuit.connect(desktop_power.release)
+            desktop_power.restore()
+        except Exception:
+            logger.exception("[DeferredStartup] 恢复锁屏远程失败")
 
         # 备份容量清理（EU-G6）：分治配额，两类备份互不挤占
         # - FileRecorder 备份（高频产物）：独立配额 = backup_limit_mb，排除 deleted/
@@ -476,12 +470,11 @@ def main(*, runtime, instance="Drifox"):
         #   主线程同步执行会冻结 UI 十秒级。清理本身无 UI 交互，后台安全。
         def _cleanup_backups() -> None:
             try:
-                from .dependencies import sandbox_config
-                from .dependencies import file_operation_recorder
-                from .dependencies import base_paths
+                from .dependencies import security_settings
+                from .dependencies import edit_review
 
-                limit = int(sandbox_config().get("backup_limit_mb") or 0)
-                file_operation_recorder.cleanup_backups_partitioned(base_paths.get_app_data_dir() / "backups", limit)
+                limit = security_settings.backup_limit_mb()
+                edit_review.cleanup(limit)
             except Exception:
                 logger.exception("[DeferredStartup] 备份容量清理失败")
 
@@ -1063,9 +1056,9 @@ def main(*, runtime, instance="Drifox"):
     # 首帧后恢复已连接的个人账户，和主窗口恢复路径共用幂等守卫。
     def _auto_start_config_sync():
         try:
-            from .dependencies import cloud_settings
+            from .dependencies import personal_sync
 
-            cloud_settings.auto_enable_if_bound()
+            personal_sync.resume()
         except Exception as e:
             logger.warning(f"[DeferredStartup] 自动启用配置同步失败（非致命）: {e}")
 
@@ -1105,8 +1098,8 @@ def main(*, runtime, instance="Drifox"):
             logger.exception("[Exit] 最后一次会话提交失败")
             code = code or 1
         saved = time.perf_counter()
-        if exiting_mcp is not None:
-            exiting_mcp.shutdown()
+        if finish_mcp is not None:
+            finish_mcp()
         mcp_done = time.perf_counter()
     finally:
         # 保留桌面单实例锁，直到执行进程完成最后提交和退出。

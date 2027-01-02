@@ -12,7 +12,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from ....dependencies import editor_settings, provider_catalog
+from ....dependencies import editor_settings
 from ....qt.cards import ExpandSettingCard
 from ....qt.config import ConfigItem, qconfig
 from ....qt.controls import PushButton, SearchLineEdit, ToolButton
@@ -169,13 +169,9 @@ class ProviderItem(QWidget):
 
     def _has_refresh_capability(self) -> bool:
         """是否具备刷新能力（有 models_hook 或有 API_URL）；无能力不画状态点。"""
-        try:
-            p = provider_catalog.get(self.provider_name)
-            if p is not None and callable(p.capabilities.get("models_hook")):
-                return True
-        except Exception:
-            pass
-        return bool(str(self.provider_info.get("API_URL", "") or "").strip())
+        return editor_settings.provider_info(
+            self.provider_name, has_url=bool(str(self.provider_info.get("API_URL", "") or "").strip())
+        )["can_refresh"]
 
     _STATUS_COLORS = {
         "ok": "#2ecc71",
@@ -192,19 +188,8 @@ class ProviderItem(QWidget):
 
     def _probe_mode(self) -> str:
         """探测方式派生（不落盘）：health_probe/models_hook 插件类与 bce 签名类只能列表探测。"""
-        try:
-            p = provider_catalog.get(self.provider_name)
-            if p is not None:
-                caps = p.capabilities or {}
-                if callable(caps.get("health_probe")):
-                    return "聊天探测"
-                if callable(caps.get("models_hook")):
-                    return "列表探测"
-        except Exception:
-            pass
-        if str(self.provider_info.get("认证方式", "") or "").lower() in ("bearer", "none", "anthropic"):
-            return "聊天探测"
-        return "列表探测"
+        info = editor_settings.provider_info(self.provider_name, self.provider_info.get("认证方式"))
+        return "聊天探测" if info["probe"] == "chat" else "列表探测"
 
     def _status_dot_color(self) -> str:
         """状态点颜色；无「模型刷新状态」或无刷新能力 → 空串（不画点）。"""
@@ -524,9 +509,9 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             # _active_plan_keys/_active_balance_keys 只在 invalidate 时清理，
             # 保存/删除路径漏调会让已删配置每 60s 继续抓用量/余额（残留轮询）
             try:
-                from ....dependencies import base_usage
+                from ....dependencies import provider_usage
 
-                base_usage().invalidate(item.config_id)
+                provider_usage.invalidate(item.config_id)
             except Exception as e:
                 logger.warning(f"[ProviderList] UsageService 失效失败 config_id={item.config_id}: {e}")
             self.providerChanged.emit(self.providers)
@@ -554,9 +539,9 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         if not config_id:
             return
         try:
-            from ....dependencies import secret_store
+            from ....dependencies import secret_preferences
 
-            secret_store.SecretStore().delete(secret_store.provider_account(config_id))
+            secret_preferences.purge_removed_provider(config_id)
         except Exception as e:
             logger.warning(f"[ProviderList] 清理凭证库失败 config_id={config_id}: {e}")
 

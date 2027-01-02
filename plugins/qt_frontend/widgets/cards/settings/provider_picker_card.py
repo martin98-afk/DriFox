@@ -364,11 +364,11 @@ def preset_provider_summary(provider_name: str) -> Optional[Dict[str, str]]:
 
     取值全部走 `provider_ui_meta` 基座（插件声明优先），与编辑卡其余部分同源。
     """
-    from ....dependencies import provider_catalog
+    from ....dependencies import editor_settings
     from ....utils.provider_ui_meta import get_auth_type, get_preset_urls
 
     try:
-        p = provider_catalog.get(provider_name)
+        p = editor_settings.provider_template(provider_name)
     except Exception:
         p = None
     if p is None:

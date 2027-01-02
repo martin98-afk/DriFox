@@ -28,3 +28,19 @@ end run"""
         if terminal:
             return subprocess.Popen([terminal, "--" if name == "gnome-terminal" else "-e", "/bin/sh", "-c", command])
     raise FileNotFoundError("未找到可用的终端程序")
+
+
+def confirm_install(hint: str, confirm) -> bool:
+    """只执行用户刚确认的同一条单行命令，不向显示层返回进程。"""
+    if not hint.strip() or any(ch in hint for ch in "\0\r\n"):
+        raise ValueError("终端需要非空的单行命令")
+    command = hint
+    if hint.startswith("pip "):
+        if shutil.which("uv"):
+            command = f"uv {hint}"
+        elif not shutil.which("pip"):
+            command = f'"{sys.executable}" -m {hint}'
+    if confirm(command) is not True:
+        return False
+    launch_in_terminal(command)
+    return True

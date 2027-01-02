@@ -34,17 +34,17 @@ def _provider_icon_path(provider_name: str) -> str:
            → 深色 icons/{icon}.svg → icons/{icon}.png → 空
     """
     try:
-        from ..dependencies import provider_catalog
+        from ..dependencies import editor_settings
 
-        p = provider_catalog.get(provider_name)
-        if p is None or not p.icon:
+        p = editor_settings.provider_icon(provider_name)
+        if p is None or not p[0]:
             return ""
-        base_dirs = [p.icon_dir_light, p.icon_dir] if _is_light_theme() else [p.icon_dir, p.icon_dir_light]
+        base_dirs = [p[2], p[1]] if _is_light_theme() else [p[1], p[2]]
         for d in base_dirs:
             if not d:
                 continue
             for ext in (".svg", ".png"):
-                candidate = Path(d) / f"{p.icon}{ext}"
+                candidate = Path(d) / f"{p[0]}{ext}"
                 if candidate.exists():
                     return str(candidate)
     except Exception:
@@ -61,12 +61,12 @@ def get_provider_icon(provider_name: str) -> QIcon:
     （QIcon 原生支持 svg/png），无 QIconEngine 缓存复用问题。
     """
     try:
-        from ..dependencies import provider_catalog
+        from ..dependencies import editor_settings
 
-        p = provider_catalog.get(provider_name)
+        p = editor_settings.provider_icon(provider_name)
         if p is None:
             return QIcon()
-        cache_key = f"{provider_name}:{p.icon}:{p.icon_dir}:{p.icon_dir_light}:{_is_light_theme()}"
+        cache_key = f"{provider_name}:{p[0]}:{p[1]}:{p[2]}:{_is_light_theme()}"
         if cache_key in _ICON_CACHE:
             _ICON_CACHE.move_to_end(cache_key)
             return _ICON_CACHE[cache_key]
@@ -83,7 +83,7 @@ def get_provider_icon(provider_name: str) -> QIcon:
         # 回退：主程序 qrc（按 icon key 取，主题感知由 _ThemeIconEngine 处理）
         from .appearance import get_icon
 
-        icon = get_icon(p.icon)
+        icon = get_icon(p[0])
         _ICON_CACHE[cache_key] = icon
         if len(_ICON_CACHE) > _ICON_CACHE_MAX:
             _ICON_CACHE.popitem(last=False)

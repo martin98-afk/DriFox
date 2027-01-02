@@ -490,44 +490,10 @@ class TrayManager(QObject):
         1. CommandManager 中已注册的 shortcut（支持用户插件覆盖）
         2. 系统插件 toggle-window.md 文件的 shortcut 字段（兜底）
         """
+        from .dependencies import builtin_commands
+
         try:
-            # 优先从 CommandManager 读取（支持用户插件覆盖系统命令）
-            from .dependencies import engine_commands
-
-            cmd_mgr = engine_commands()
-            toggle_cmd = cmd_mgr.get_command("toggle-window")
-            if toggle_cmd is not None:
-                return (toggle_cmd.shortcut or "").strip()
-            from .dependencies import builtin_commands
-
-            if builtin_commands.commands_registered():
-                return ""
-        except Exception:
-            pass
-
-        # 兜底：直接从系统文件读取
-        try:
-            cmd_path = Path(__file__).resolve().parents[1] / "system-commands" / "commands" / "toggle-window.md"
-            if not cmd_path.exists():
-                return ""
-            content = cmd_path.read_text(encoding="utf-8")
-            if not content.startswith("---"):
-                return ""
-            lines = content.splitlines()
-            close_idx = None
-            for i in range(1, len(lines)):
-                if lines[i].strip() == "---":
-                    close_idx = i
-                    break
-            if close_idx is None:
-                return ""
-            frontmatter = "\n".join(lines[1:close_idx])
-            import yaml
-
-            meta = yaml.safe_load(frontmatter)
-            if not meta:
-                return ""
-            return (meta.get("shortcut", "") or "").strip()
+            return builtin_commands.global_hotkey()
         except Exception:
             return ""
 

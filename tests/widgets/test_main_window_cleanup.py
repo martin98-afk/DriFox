@@ -43,6 +43,9 @@ def _offline_window(sid):
         topic_summary="edited",
         user_edited_title=True,
         pin_on_first_save=True,
+        originating_project="original",
+        api_usage_dict=lambda: {"last_api_prompt_tokens": 19},
+        metadata={"k": 1, "_transient": "skip"},
         system_prompt="test prompt",
         compaction_state={"k": 3},
         compaction_cache={"c": 2},
@@ -57,9 +60,6 @@ def _offline_window(sid):
         _current_session_id="previous",
         _get_current_worktree_path=Mock(return_value="live"),
         _team_kwargs_for_session=Mock(return_value={"team_run_id": "team"}),
-        _api_usage_kwargs=Mock(return_value={"last_api_prompt_tokens": 19}),
-        _persistable_session_metadata=lambda current: {"k": 1},
-        _resolve_session_project_fallback=Mock(return_value="original"),
         _session_dirty=True,
         _update_node_preview=Mock(),
         _notify_history_data_changed=Mock(),
@@ -152,3 +152,19 @@ def test_unsaved_local_history_reports_failure_until_the_write_succeeds():
     OpenAIChatToolWindow._save_current_session_to_history(window)
     assert not window._history_write_warning and not window._session_dirty
     assert not session.pin_on_first_save
+
+
+def test_history_protocol_excludes_temporary_rows_from_persistence():
+    from plugins.qt_frontend.dependencies import history_edits
+
+    window, session = _offline_window("draft")
+    session.is_temp = True
+    assert history_edits("save_decision", session) == "skip"
+    assert not history_edits(
+        "save_local", window.history_manager, session, current_project="p", worktree="", team={}, closing=False
+    )
+    assert not window.history_manager.mock_calls
+    other = SimpleNamespace(session_id="normal", messages=session.messages, is_temp=False)
+    rows = history_edits("temporary_rows", [session, session, other])
+    assert [row["session_id"] for row in rows] == ["draft"]
+    assert "messages" not in rows[0]

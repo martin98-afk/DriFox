@@ -57,7 +57,7 @@ def test_mention_reuses_workspace_read_only_during_same_open_query():
     host._is_temp_scope = False
     host._last_project_ctx = ("demo", "/src")
     load = Mock(side_effect=[["/docs"], ["/new"], ["/other"], ["/next"]])
-    host.backend = SimpleNamespace(memory_manager=SimpleNamespace(additional_workspaces=load))
+    host.backend = SimpleNamespace(workspace_extras=load)
     host._card_manager = Mock()
     host.input_area = Mock()
     card = host._file_mention_card = SimpleNamespace(is_card_visible=True, show_card=Mock())
@@ -92,7 +92,7 @@ def test_sdk_preload_once_on_first_active_edit(qtbot, monkeypatch):
 
     calls = []
     monkeypatch.setattr(ui, "_sdk_preload_started", False)
-    monkeypatch.setattr(dependencies, "http_client", SimpleNamespace(
+    monkeypatch.setattr(dependencies, "sdk_preload", SimpleNamespace(
         preload_openai_resources=lambda: calls.append(threading.get_ident())
     ))
     editor = SendableTextEdit()

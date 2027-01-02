@@ -81,7 +81,7 @@ def test_failed_switch_write_and_env_override_restore_actual_value(qtbot, schema
     form.valueChanged.connect(changed)
     switch = form._rows["enabled"]
     with monkeypatch.context() as failed:
-        failed.setattr(PluginConfigStore, "set_values", lambda *_: False)
+        failed.setattr(PluginConfigStore, "set_values", lambda *_, **kwargs: False)
         switch.setChecked(True)
         assert not switch.isChecked()
         changed.assert_not_called()

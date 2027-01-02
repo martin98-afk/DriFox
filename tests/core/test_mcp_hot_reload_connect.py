@@ -15,6 +15,7 @@ _on_plugin_hot_reload）只刷新服务器列表 + 断开孤儿连接（disconne
 - 服务器自身禁用 → 跳过
 """
 
+from tests.mcp_settings_harness import bind_connections
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -46,7 +47,7 @@ def _make_card(enabled=True, servers=None, status_list=None):
     card.cfg = _FakeCfg(enabled)
     card._get_servers = lambda: list(servers or [])
     mgr = _FakeMgr(status_list or [])
-    card._get_mcp_manager = lambda: mgr
+    bind_connections(card, mgr)
     return card, mgr
 
 
@@ -125,7 +126,7 @@ class TestRefreshConnections:
 def test_settings_usage_is_counts_only_and_global_off_never_reads_schemas(monkeypatch):
     from plugins.tool_backend import dependencies as tool_dependencies
     from plugins.tool_backend.toolkit import mcp_tools
-    from plugins.qt_frontend.dependencies import mcp
+    from plugins.qt_frontend.dependencies import mcp_settings as mcp
     from unittest.mock import Mock
 
     schema_query = Mock(return_value={"one": [{"function": {"name": "probe", "description": "fixture"}}], "empty": []})

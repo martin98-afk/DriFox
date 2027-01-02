@@ -1065,33 +1065,15 @@ class GlobalCardController:
             form._show_error(field, "MCP 列表已关闭，请重新打开后保存")
             return
 
-        original_name, name = form._original_name, server_data.get("name")
-        if not isinstance(name, str) or not name.strip():
-            form._show_error(field, "请输入服务器名称")
-            return
         try:
-            sources = {server.get("name"): server.get("_source") for server in mcp_card._get_servers()}
-            if name != original_name and name in sources:
-                form._show_error(field, "已存在同名服务器，请换一个名称")
-                return
-            if original_name:
-                # 编辑过程中配置可能被移除，或被另一插件的同名配置替代。
-                source = form._server_data.get("_source")
-                if original_name not in sources or sources[original_name] != source:
-                    form._show_error(field, "服务器来源已变化，请重新打开后编辑")
-                    return
-                if source:
-                    server_data = {**server_data, "_source": source}
-                saved = mcp_sources.update_mcp_server(original_name, server_data)
-            else:
-                saved = mcp_sources.add_mcp_server(name, server_data)
+            error = mcp_sources.save_editor(form._original_name, form._server_data.get("_source"), server_data)
         except Exception as exc:
             logger.warning(f"[GlobalCard] MCP 配置保存失败 ({type(exc).__name__})")
-            saved = False
+            error = "未能保存 MCP 配置，请检查文件格式和写入权限"
         if self._mcp_edit_popup is not form:
             return
-        if saved is False:  # 新增成功返回 None，更新成功返回 True。
-            form._show_error(field, "未能保存 MCP 配置，请检查文件格式和写入权限")
+        if error:
+            form._show_error(field, error)
             return
         self._close_edit_card("mcp_edit")
         mcp_card._refresh()

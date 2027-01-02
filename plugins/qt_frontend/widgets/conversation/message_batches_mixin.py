@@ -17,7 +17,7 @@ from PyQt5.QtCore import QEvent, QTimer
 from PyQt5.QtWidgets import QApplication, QVBoxLayout, QWidget
 
 from ... import window_registry
-from ...dependencies import base_state, base_tokens, chat_session, constants, engine_messages, event_bus
+from ...dependencies import base_state, base_tokens, constants, engine_messages, event_bus
 from ...qt.info_bar import InfoBar, InfoBarPosition
 from ...session_client import session_ids
 from ...utils import memory_governor
@@ -44,7 +44,6 @@ from .reading_position_mixin import _chat_layout_geometry
 from .session_support import _start_usage_snapshot, _mw_attr
 from .window_host import ConversationHost
 
-ChatSession = chat_session.ChatSession
 
 
 # 每次完成至少一批离屏卸载，给 Qt 留出绘制与处理下一次输入的时间。
@@ -3084,7 +3083,7 @@ class MessageBatchMixin(ConversationHost):
         """检查 widget 是否存活（保留向后兼容）"""
         return is_widget_alive(widget)
 
-    def _restore_cached_session_cards(self, session: ChatSession) -> bool:
+    def _restore_cached_session_cards(self, session: Any) -> bool:
         """缓存仅存元信息，恒走全量重建（本方法恒返回 False）。"""
         if not session.messages:
             return False

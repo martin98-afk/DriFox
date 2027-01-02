@@ -38,6 +38,7 @@ def window(qapp, monkeypatch):
         ),
         set=save,
     )
+    monkeypatch.setattr("plugins.model_backend.core.modelmeta.editor_settings.base_settings", lambda: win.cfg)
     win._load_model_configs = Mock()
     win._update_balance_display = Mock()
     win.effort_btn = EffortButton(win)

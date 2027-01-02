@@ -113,6 +113,7 @@
       "tool.lsp_manager",
       "tool.lsp_settings",
       "tool.mcp",
+      "tool.mcp_settings",
       "tool.mcp_clients",
       "tool.mcp_lsp_safety",
       "tool.mcp_recovery",

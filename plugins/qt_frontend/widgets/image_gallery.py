@@ -12,7 +12,6 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import html
 import os
@@ -93,13 +92,11 @@ class PreviewImage:
 def _inline_image_bytes(data_uri: str, offset: int) -> bytes | QByteArray:
     """原图与缩略图共享分块解码，避免大图切片和 ASCII 副本同时驻留。"""
     size = len(data_uri) - offset
-    if size <= 128 * 1024:
-        return base64.b64decode(data_uri[offset:].encode("ascii", "ignore"))
-    from ..dependencies import image_utils
+    from ..dependencies import attachments
 
     raw = QByteArray()
     raw.reserve(size // 4 * 3)
-    for chunk in image_utils.iter_decoded_image(data_uri, offset, errors="ignore"):
+    for chunk in attachments.preview_chunks(data_uri, offset):
         raw.append(chunk)
     return raw
 

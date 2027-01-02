@@ -174,3 +174,14 @@ def activity_label(event: dict) -> str:
     if event.get("seconds"):
         fields.append(f"{event['seconds']} 秒")
     return " · ".join(fields)
+
+
+
+def token_breakdown(total, limit, active, summary):
+    """An early compaction result may exceed the API total. Never display negative input."""
+    from ...dependencies import base_tokens
+
+    summary_tokens = 0
+    if active and isinstance(summary, dict):
+        summary_tokens = min(total, max(0, base_tokens.per_message_tokens(summary)))
+    return min(100, int(total * 100 / limit)), total - summary_tokens, summary_tokens

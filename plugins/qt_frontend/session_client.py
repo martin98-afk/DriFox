@@ -11,7 +11,7 @@ from PyQt5 import sip
 from PyQt5.QtCore import QObject, pyqtSignal
 
 from .dependencies import (
-    agents, engine_memory, shared_history, backend_connect,
+    shared_history, backend_connect,
 )
 
 
@@ -258,8 +258,14 @@ class SessionClient(QObject):
     selected_agent = property(lambda self: self._read("agent"))
     turn_callbacks = property(lambda self: self._read("callbacks"))
     current_project = property(lambda self: self._read("project"), lambda self, value: self._send("set_project", value))
-    agent_manager = property(lambda self: agents())
-    memory_manager = property(lambda self: engine_memory() if self._read("memory_ready") else None)
+    agents_ready = property(lambda self: self._read("agents_ready"))
+    member_options = partialmethod(_read, "member_options")
+    task_roles = partialmethod(_read, "task_roles")
+    spawn_roles = partialmethod(_read, "spawn_roles")
+    workspace_extras = partialmethod(_read, "workspace_extras")
+    project_directory = partialmethod(_read, "project_directory")
+    select_runtime = partialmethod(_send, "select_runtime")
+    remember_directory = partialmethod(_send, "remember_directory")
     history_manager = property(lambda self: shared_history())
 
     def get_input_history_async(self, settled):
@@ -461,6 +467,15 @@ class SessionClient(QObject):
     def query_workspace_team_scope(self, sid, settled):
         return self._transport.command(self._key, "query_workspace_team_scope", settled, sid)
 
+    def join_team_member(self, sid, role):
+        return self._transport.command(self._key, "join_team_member", sid, role)
+
+    def team_handoff_source(self, sid):
+        return self._transport.command(self._key, "team_handoff_source", sid)
+
+    def transfer_team_member(self, sid, source, *, persist=True):
+        return self._transport.command(self._key, "transfer_team_member", sid, source, persist=persist)
+
     def start_team_navigation(self, sid, name, roles, model, settled, *, link_origin=False):
         return self._transport.command(
             self._key, "start_team_navigation", settled, sid, name, roles, model, link_origin=link_origin,
@@ -469,8 +484,9 @@ class SessionClient(QObject):
     def leave_team_navigation(self, sid, expected, settled, **options):
         return self._transport.command(self._key, "leave_team_navigation", settled, sid, expected, **options)
 
-    def team_template_action(self, action, settled, *, sid="", name=""):
-        return self._transport.command(self._key, "team_template_action", settled, action, sid, name)
+    def team_template_action(self, action, settled, *, sid="", name="", confirmed_roles=None, model=None):
+        options = {"confirmed_roles": confirmed_roles, "model": model} if action == "load" else {}
+        return self._transport.command(self._key, "team_template_action", settled, action, sid, name, **options)
 
     def query_team_management(self, sid, settled):
         return self._transport.command(self._key, "query_team_management", settled, sid)

@@ -33,7 +33,10 @@ def _make_window(current_workdir=None, memory_manager=None):
     backend = MagicMock()
     backend.memory_manager = memory_manager if memory_manager is not None else MagicMock()
     win.backend = backend
+    from plugins.storage_backend.utils.project_operations import ProjectOperations
+
     win.history_manager = MagicMock()
+    win.history_manager.recover_project_workspace = ProjectOperations.recover_project_workspace.__get__(win.history_manager)
     win.history_manager.project_workspaces.side_effect = lambda name: [current_workdir[name]]
     return win
 
@@ -87,7 +90,7 @@ class TestRecoverDeadWorkdir:
         dead = root / "codegraph"
         monkeypatch.setattr("plugins.foundation.utils.app_paths.get_default_workspaces_dir", lambda *a: root)
 
-        win = _make_window()
+        win = _make_window({"codegraph": str(dead)})
         assert win._recover_dead_workdir("codegraph", str(dead)) == str(dead)
         assert dead.is_dir(), "默认工作区内的死路径必须自动重建"
         win.history_manager.edit_project_settings.assert_not_called()
@@ -106,12 +109,22 @@ class TestRecoverDeadWorkdir:
             lambda override="": custom_root if override else builtin_root,
         )
 
-        win = _make_window()
-        win.cfg = SimpleNamespace(
-            default_workspaces_dir=SimpleNamespace(value=str(custom_root))
+        win = _make_window({"old-project": str(dead)})
+        monkeypatch.setattr(
+            "plugins.storage_backend.utils.project_operations.base_settings",
+            lambda: SimpleNamespace(default_workspaces_dir=SimpleNamespace(value=str(custom_root))),
         )
         assert win._recover_dead_workdir("old-project", str(dead)) == str(dead)
         assert dead.is_dir()
+
+    def test_stale_window_cannot_recreate_another_project(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
+        base = tmp_path / "workspaces"
+        win = _make_window({"A": str(base / "A")})
+        missing = str(base / "B")
+        assert win._recover_dead_workdir("A", missing) == missing
+        assert not (base / "B").exists()
+        win.history_manager.edit_project_settings.assert_not_called()
 
     def test_db_write_failure_does_not_raise(self, tmp_path):
         """持久层写失败不影响本次回落（缓存已改，本次会话可正常用）"""

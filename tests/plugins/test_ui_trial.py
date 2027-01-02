@@ -98,6 +98,7 @@ def test_scoped_live_ui_then_install_and_update(project, fresh_registry):
         assert (live / "config.json").read_text() == '{"pref":"keep"}'
         assert fresh_registry.get_floating_cards()[NAME].title == "改进版"
         assert next(edit.folder.glob("backup-*/ui/__init__.py")).read_text() == ENTRY
+        assert not list(edit.folder.rglob("config.json"))
     finally:
         edit.close()
 
@@ -260,7 +261,9 @@ def test_live_snapshots_do_not_replace_liked_versions_or_overwrite_user_changes(
         assert len(restored.revisions) == 2
         with pytest.raises(ValueError, match="原插件已改变"):
             # 已安装版本不能再次进入确认流程；单独覆盖事务层的来源校验。
-            restored._install()
+            from plugins.extension_host.services.studio import check_installed
+
+            check_installed(restored.plugin, restored.baseline)
     finally:
         restored.close()
 
@@ -482,3 +485,22 @@ def test_trial_real_pool_unregistration_cancels_pending_install(project):
         assert not live.exists()
     finally:
         registry.clear()
+
+
+def test_trial_rechecks_reviewed_access_and_work_location(project, tmp_path):
+    trial, host, work, live = project
+    trial.load(host)
+    trial.ready.capabilities.clear()
+    with pytest.raises(ValueError, match="声明已改变"):
+        _confirm_install(trial)
+    assert not live.exists()
+    trial.load(host)
+    confirm = trial._prepare_install(lambda: None)
+    moved = tmp_path / "relocated"
+    trial.work.rename(moved)
+    trial.work.symlink_to(moved, target_is_directory=True)
+    with pytest.raises(ValueError, match="链接"):
+        confirm(trial)
+    assert not live.exists()
+    with pytest.raises(ValueError, match="重新确认"):
+        confirm(trial)

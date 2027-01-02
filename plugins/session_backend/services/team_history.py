@@ -100,7 +100,7 @@ def _has_member_content(messages) -> bool:
     )
 
 
-def clear_member(history, sid, session, project) -> None:
+def clear_member(history, sid, session, project, *, keep_empty=False) -> None:
     """清除一个会话的团队身份（会话 metadata + 历史库 team 列）。
 
     会话对象不在内存（后台未加载成员 / 解散批量清理）时也要把 DB 记录里的
@@ -118,7 +118,7 @@ def clear_member(history, sid, session, project) -> None:
     if history is not None and run:
         history.prune_team_member_snapshot(run, sid)
         keep_placeholder = (rec or {}).get("user_edited_title") or (rec or {}).get("pinned")
-        if not (local_content or saved_content or keep_placeholder):
+        if not (keep_empty or local_content or saved_content or keep_placeholder):
             if rec is not None and not history.delete_history_by_id(sid, missing_ok=True):
                 raise OSError(f"无法移除空团队成员会话: {sid[:8]}")
             if session is not None:

@@ -3,7 +3,7 @@
 from loguru import logger
 from PyQt5.QtCore import QObject, QThreadPool, pyqtSignal
 
-from ....dependencies import base_paths, file_operation_recorder
+from ....dependencies import edit_review
 from ....qt.info_bar import InfoBar, InfoBarPosition
 
 
@@ -12,14 +12,13 @@ class _Cleanup(QObject):
 
     def __init__(self, owner, limit):
         super().__init__(owner)
-        self.root = base_paths.get_app_data_dir() / "backups"
         self.limit = limit
         self.owner = owner
         self.finished.connect(self._done)
 
     def run(self):
         try:
-            result = file_operation_recorder.cleanup_backups_partitioned(self.root, self.limit)
+            result = edit_review.cleanup(self.limit)
             error = ""
         except Exception as exc:
             logger.warning(f"清理备份失败 {exc}")
@@ -35,8 +34,8 @@ class _Cleanup(QObject):
         if hasattr(owner, "_sync_clean_btn_enabled"):
             owner._sync_clean_btn_enabled()
             owner._refresh_snapshot_stats()
-        edits = len(result.get("file_backups_removed") or [])
-        snapshots = len(result.get("snapshots_removed") or [])
+        edits = result.get("edits", 0)
+        snapshots = result.get("snapshots", 0)
         notify = InfoBar.warning if error else InfoBar.success
         notify(
             "清理失败" if error else "清理完成",

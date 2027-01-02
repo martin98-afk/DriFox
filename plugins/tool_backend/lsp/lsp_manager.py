@@ -210,14 +210,29 @@ class LspManager:
                 "extensions": tuple(config.extension_to_language or ()),
                 "installed": installed,
                 "running": bool(client.is_running),
-                "can_install": bool(config.install_hint),
-                "pending_key": self._pending_key(config),
+                "can_install": not installed and bool(config.install_hint),
+                "pending_key": "" if client.is_running else self._pending_key(config),
             })
         return result
 
     def install_hint(self, name: str) -> str:
         client = self._clients.get(name)
         return str(client.config.install_hint or "") if client else ""
+
+    def installation_command(self, name: str) -> str:
+        """只为当前已登记且尚未安装的服务准备命令，实际执行仍需人工确认。"""
+        import shutil
+
+        client = self._clients.get(name)
+        if self._stopping or not client or client.is_running or client.is_command_available():
+            return ""
+        hint = self.install_hint(name)
+        if hint.startswith("pip "):
+            if shutil.which("uv"):
+                return f"uv {hint}"
+            if not shutil.which("pip"):
+                return f'"{sys.executable}" -m {hint}'
+        return hint
 
     def approve_pending(self, key: str) -> bool:
         """只接受当前配置的待确认项。热更新换了命令时旧页面不能放行新进程。"""

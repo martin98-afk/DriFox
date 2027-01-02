@@ -24,6 +24,8 @@
       "event.conversation_activity",
       "event.event_types",
       "event.run_events",
+      "event.view_events",
+      "event.session_intents",
       "event.session_events",
       "event.session_events_api"
     ],

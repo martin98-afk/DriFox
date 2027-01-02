@@ -16,6 +16,9 @@ class _FakePM:
         self.items = list(items)
         self.enabled = set(enabled)
 
+    def get_plugin(self, name):
+        return next((item for item in self.items if item.name == name), None)
+
     def list_plugins(self):
         return list(self.items)
 
@@ -165,9 +168,7 @@ def places_env(fresh_registry, monkeypatch):
         ],
         enabled={"event-deck", "panel-plugin", "tool-only", "settings-only", "pinball"},
     )
-    from plugins.qt_frontend import dependencies as fe_deps
-
-    monkeypatch.setattr(fe_deps, "plugin_catalog", pm)
+    monkeypatch.setattr("plugins.extension_host.services.ui_catalog._manager", lambda: pm)
     return reg, pm, called
 
 
@@ -207,7 +208,9 @@ def test_extra_hub_plugins_only_user_plugins_without_entry(places_env):
     from plugins.qt_frontend.plugin_places import extra_hub_plugins
 
     _reg, pm, _called = places_env
-    extra = extra_hub_plugins({"panel-plugin"}, pm)
+    from plugins.qt_frontend.dependencies import plugin_catalog
+
+    extra = extra_hub_plugins({"panel-plugin"}, plugin_catalog)
     assert {item["name"] for item in extra} == {"event-deck", "stopped-plugin", "pinball"}
 
 
@@ -244,3 +247,18 @@ def test_layout_mounts_cannot_supply_command_ownership(fresh_registry, monkeypat
     places = collect_plugin_places(fresh_registry)
     assert not any(p["kind"] == "command" for p in places.get("display", []))
     assert any(p["key"] == "open" for p in places["owner"])
+
+
+def test_directory_projections_do_not_share_private_manifest(places_env):
+    from plugins.qt_frontend.dependencies import plugin_catalog
+
+    _, manager, _ = places_env
+    info = manager.items[0]
+    info.plugin_type, info.overridden_by = "user", ""
+    info.manifest["config"] = {"internal": True}
+    info.manifest["private"] = "hidden"
+    metadata = plugin_catalog.edit_metadata(info.name)
+    assert metadata["editable"] and metadata["location"] == ""
+    assert not {"config", "private"}.intersection(metadata["manifest"])
+    metadata["manifest"]["display_name"].clear()
+    assert info.manifest["display_name"]["zh"] == "星际观测站"

@@ -1678,12 +1678,9 @@ class _ContentStack(QWidget):
 def _session_is_team_context(view, session) -> bool:
     """当前会话是否带团队身份（团队会话即使 0 条消息也不是空白新建页）。"""
     try:
-        from ..dependencies import teams, tools_team_members
+        from ..dependencies import history_edits
 
-        if tools_team_members.session_team_meta(session):
-            return True
-        sid = str(getattr(session, "session_id", "") or "")
-        if sid and teams().is_team_member(sid):
+        if history_edits("team_identity_view", session, check_registry=True)["member"]:
             return True
     except Exception:
         pass
@@ -1972,8 +1969,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             if not getattr(self, "_construction_completed", False):
                 self._pending_api_wiring = _deferred_api_wiring
                 return
-            from ..dependencies import session_handler
-            from ..dependencies import local_service
+            from ..dependencies import desktop_gateway
 
             def _active_main_widget():
                 w = self.get_current_window()
@@ -1981,8 +1977,15 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     return w
                 return None
 
-            self._api_session_handler = session_handler.APISessionHandler(_active_main_widget)
-            local_service.LLMAPIService.set_session_handler(self._api_session_handler)
+            def model_config():
+                widget = _active_main_widget()
+                return widget._get_current_model_config() if widget is not None else {}
+
+            def workdir():
+                resources = getattr(_active_main_widget(), "_tool_resources", None)
+                return resources.get_workdir() if resources is not None else ""
+
+            self._release_api = desktop_gateway.bind(model_config, workdir)
 
             # 全局卡片控制器：系统设置/服务商编辑/Hook/MCP 卡片挂载在 Tab 窗口层
             # （单例在此处初始化，全局容器已随 _setup_ui 创建完毕）
@@ -6780,8 +6783,8 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         if projected and projected[0] == run_id:
             return projected[1] or team_name
         try:
-            from ..dependencies import chat_session
-            is_default_title = chat_session.is_default_title
+            from ..dependencies import session_projection
+            is_default_title = session_projection.default_title
         except Exception:
 
             def is_default_title(_text: str) -> bool:  # noqa: ARG001
@@ -7144,7 +7147,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             if initial is None and not member:
                 from ..dependencies import session_activity
 
-                if any(row.session_id == session_id for row in session_activity.list_active()):
+                if session_activity.contains(session_id):
                     return False
 
             def activate_projected(prepared, request):
@@ -7158,7 +7161,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     from ..dependencies import session_activity
 
                     # 活跃会话在绑定时以执行器为准，避免持续写入造成重新读取自激。
-                    if not any(row.session_id == session_id for row in session_activity.list_active()):
+                    if not session_activity.contains(session_id):
                         if self.defer_session_activation(
                             session_id, request.message_id, after_bind=request.after_bind, member=member
                         ):
@@ -7699,26 +7702,20 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         sid = strip.session_at(index)
         if not sid:
             return
-        from ..dependencies import conversation_activity
         from ..dependencies import session_activity
 
-        svc = session_activity
-        row = svc.activity(sid)
-        if row is None:
-            # 后台完成后活动表已移除，只清掉用户手动关闭的未读行。
-            if strip.is_unread(sid):
-                strip.discard(sid)
-            return
-        view = self._single_view()
-        if view is not None:
-            view._discard_session_requests(sid)
-        if row.state == conversation_activity.ActivityState.ERROR:
-            svc.dismiss_error(sid)
-        else:
-            if view is not None and self._current_view_session_id() == sid:
+        def discard(target):
+            if (view := self._single_view()) is not None:
+                view._discard_session_requests(target)
+
+        def stop_visible(target):
+            if (view := self._single_view()) is not None and self._current_view_session_id() == target:
                 view._on_stop_clicked()
-            if svc.snapshot(sid).get("running") or svc.pending_count(sid):
-                svc.stop(sid)
+
+        result = session_activity.close_activity(sid, discard, stop_visible)
+        if result == "absent" and strip.is_unread(sid):
+            strip.discard(sid)
+        elif result == "closed":
             self._drop_session_workspace_state(sid)
 
     def _drop_session_workspace_state(self, scope: str) -> None:
@@ -9862,18 +9859,14 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except Exception as e:
             logger.warning(f"[TabManager] cleanup LspManager.shutdown 失败: {e}")
         try:
-            from ..dependencies import local_service
-
-            local_service.stop_llm_api_service()
+            if release := self.__dict__.pop("_release_api", None):
+                release()
         except Exception as e:
             logger.warning(f"[TabManager] cleanup stop_llm_api_service 失败: {e}")
         try:
-            from ..dependencies import sync as _sync_service
+            from ..dependencies import personal_sync
 
-            # clear_state=False：进程退出只停监听，保留磁盘上的 SHA 缓存与合并基准。
-            # 传默认 True 会把它们当成解绑清掉，下次启动就误判为「新机首次同步」，
-            # 本地配置整份交给云端裁决（实测：切好的主题重启后被云端旧值刷回）。
-            _sync_service().disable(clear_state=False)
+            personal_sync.shutdown()
         except Exception as e:
             logger.warning(f"[TabManager] cleanup ConfigSyncService.disable 失败: {e}")
         # 正常退出时先退订，避免子窗口关闭过程反复刷新顶栏。壳期可能还未订阅。

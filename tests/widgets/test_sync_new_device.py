@@ -109,6 +109,7 @@ def run_client(step, mode, host):
     from plugins.qt_frontend.widgets.cards.settings.secret_mode_card import SecretModeSettingCard
     from plugins.qt_frontend.widgets.secret_unlock_dialog import SecretPasswordSetupDialog, SecretUnlockDialog
 
+    service = config_sync.ConfigSyncService.get_instance()
     page = PersonalInfoPage()
     page.resize(900, 700)
     page.bind_secret_mode_card(SecretModeSettingCard(page))
@@ -144,7 +145,7 @@ def run_client(step, mode, host):
     cfg.llm_saved_providers.valueChanged.connect(reload_models)
     dialogs = []
     results = []
-    page.service.syncDone.connect(lambda ok, msg: results.append((ok, msg)))
+    service.syncDone.connect(lambda ok, msg: results.append((ok, msg)))
 
     def respond():
         for dialog in app.allWidgets():
@@ -200,7 +201,7 @@ def run_client(step, mode, host):
 
     def wait_sync():
         deadline = monotonic() + 6
-        while monotonic() < deadline and (not results or page.service._state == "syncing" or
+        while monotonic() < deadline and (not results or service._state == "syncing" or
                 (cfg.secrets_locked and (step != "cancel" or not dialogs))):
             QTest.qWait(40)
         assert results
@@ -216,7 +217,7 @@ def run_client(step, mode, host):
         page.run_action("sync")
     elif step == "restart":
         check()
-        assert page.service.resume_if_bound()
+        assert service.resume_if_bound()
         if not cfg.personal_cloud_auto.value:
             page.run_action("sync")
     elif step == "offline":
@@ -272,7 +273,7 @@ def run_client(step, mode, host):
     else:
         assert enc["keyCount"] == len(keys), (step, enc, results)
         check()
-    page.service.disable(clear_state=False)
+    service.disable(clear_state=False)
     client.close()
     timer.stop()
     page.close()

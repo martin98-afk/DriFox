@@ -1,6 +1,8 @@
 """工具插件的会话生命周期。仅传普通数据，窗口、线程与派发权保留在宿主。"""
 
 import logging
+from uuid import uuid4
+from weakref import ref
 
 from . import dependencies
 from .dependencies import dispatch
@@ -51,6 +53,85 @@ def context_messages(source, text, untrusted=None):
     return messages
 
 
+# 每个来源只保留当前处理器的弱引用。更换、卸载或撤权后旧票据不能转交新处理器。
+_generations = {}
+
+
+def _generation(name, cb):
+    previous = _generations.get(name)
+    if previous and previous[0]() is cb:
+        return previous[1]
+    token = uuid4().hex
+    try:
+        owner = ref(cb)
+    except TypeError:
+        # 无弱引用支持的可调用对象仍可使用旧引擎接口，不发放延迟票据。
+        return None
+    _generations[name] = owner, token
+    return token
+
+
+def _matches(name, cb, identity):
+    if identity is cb:
+        return True
+    generation = _generations.get(name)
+    return bool(generation and generation[0]() is cb and generation[1] == identity)
+
+
+def handles(command):
+    return command_listener(command) is not None
+
+
+def dispatch_command(command, sid, args):
+    callback = command_listener(command)
+    if not callback:
+        return {}
+    out = invoke(callback, "command", command=command, session_id=sid, args=args)
+    return {"notice": str(out.get("notice") or ""), "wake": bool(out.get("wake")), "handled": bool(out.get("handled"))}
+
+
+def pending(sid):
+    tickets, notices = [], []
+    if sid:
+        for name, cb, caps in listeners():
+            if "session.send" not in caps:
+                continue
+            result = invoke(cb, "pending", session_id=sid)
+            if result.get("notice"):
+                notices.append(str(result["notice"]))
+            if result.get("key") is not None and (generation := _generation(name, cb)):
+                tickets.append((name, generation, sid, result["key"]))
+    return {"tickets": tickets, "notices": notices}
+
+
+def _recipient(ticket, sid):
+    name, identity, original, key = ticket
+    if original == sid and sid:
+        for source, cb, caps in listeners():
+            if name == source and "session.send" in caps and _matches(name, cb, identity):
+                return cb
+    return None
+
+
+def idle(sid, tickets, blocked):
+    for ticket in tickets:
+        if not valid(ticket, sid):
+            continue
+        if blocked():
+            return {"retry": True}
+        if (cb := _recipient(ticket, sid)) is None:
+            continue
+        out = invoke(cb, "idle", session_id=sid, key=ticket[3])
+        if out.get("text"):
+            return {"ticket": ticket, "input": context_messages(ticket[0], out["text"], out.get("untrusted"))}
+    return {}
+
+
+def reject(ticket, sid):
+    if (cb := _recipient(ticket, sid)) is not None:
+        invoke(cb, "rejected", session_id=sid, key=ticket[3])
+
+
 class TurnSignals:
     content_received = dispatch.Event()
     reasoning_content_received = dispatch.Event()  # DeepSeek thinking mode
@@ -89,9 +170,9 @@ class TurnEvents:
         self.allowed_tools = None
         self.rejected = bool(ticket)
         if sid:
-            for name, cb, _ in listeners():
+            for name, cb, grants in listeners():
                 local = {}
-                own = ticket and ticket[0] == name and ticket[1] is cb and ticket[2] == sid
+                own = ticket and ticket[0] == name and _matches(name, cb, ticket[1]) and "session.send" in grants and ticket[2] == sid
                 out = invoke(
                     cb,
                     "start",
@@ -168,7 +249,7 @@ def valid(ticket, sid):
     name, callback, original, key = ticket
     return original == sid and any(
         n == name
-        and cb is callback
+        and _matches(name, cb, callback)
         and "session.send" in caps
         and invoke(cb, "validate", session_id=sid, key=key).get("valid")
         for n, cb, caps in listeners()

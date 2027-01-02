@@ -1631,37 +1631,11 @@ class CommandCard(CompletionPanel):
                       解决失焦→重新聚焦时 active 状态丢失的问题）
             cursor_pos: 光标位置（供自动检测 --model= 值选择模式用）
         """
-        cmd_mgr = command_parser.CommandManager.get_instance()
-
-        # 确定使用哪个类型：优先传入参数，其次当前选中项类型
         use_type = selected_type or self._current_selected_type or ""
-
-        # 按类型查找对应 CommandDefinition（同名多类型时只显示选中类型的 hint）
-        entries = cmd_mgr._commands.get(cmd_name, {})
-        cmd = None
-        skill = None
-
-        if use_type == "skill":
-            # 技能类型：直接查技能，不查命令
-            # 修复：同名命令存在时，若不优先查技能，技能参数（--enable/--disable）
-            # 会被命令参数覆盖，因为下方兜底逻辑 `if not cmd and entries` 会抢走 cmd
-            skill = base_resources.get_skill_by_name(cmd_name)
-        elif use_type:
-            type_map = {
-                "command": command_parser.CommandType.FUNCTION,
-                "prompt": command_parser.CommandType.PROMPT,
-                "agent": command_parser.CommandType.AGENT,
-            }
-            preferred = type_map.get(use_type)
-            if preferred and preferred in entries:
-                cmd = entries[preferred]
-
-        # 兜底：未通过类型匹配到，退而尝试任意命令或技能
+        skill = base_resources.get_skill_by_name(cmd_name) if use_type == "skill" else None
+        cmd = None if skill else command_parser.detail(cmd_name, use_type)
         if not cmd and not skill:
-            if entries:
-                cmd = next(iter(entries.values()))
-            else:
-                skill = base_resources.get_skill_by_name(cmd_name)
+            skill = base_resources.get_skill_by_name(cmd_name)
 
         if not cmd and not skill:
             return
@@ -1767,7 +1741,7 @@ class CommandCard(CompletionPanel):
         #   重聚焦 → 重新进入 detail 模式时新建了 widgets，但 _active 默认 False
         # 调用 update_active_params 让输入框里已有的 --model=foo 立刻显示为激活态
         if has_params and self._param_widgets and full_text:
-            active = command_parser.CommandManager.parse_active_params(full_text) if full_text else set()
+            active = command_parser.parse_active_params(full_text) if full_text else set()
             self.update_active_params(active, full_text=full_text, cursor_pos=cursor_pos)
 
         # 动态计算高度
@@ -2149,12 +2123,9 @@ class CommandCard(CompletionPanel):
 
         # 安全兜底：_param_widgets 为空时重建
         if not self._param_widgets:
-            cmd_mgr = command_parser.CommandManager.get_instance()
-            entries = cmd_mgr._commands.get(self._detail_cmd_name, {})
-            for entry in entries.values():
-                if entry.parameters:
-                    self._build_param_widgets(entry.parameters)
-                    break
+            entry = command_parser.detail(self._detail_cmd_name, self._detail_selected_type, require_params=True)
+            if entry:
+                self._build_param_widgets(entry.parameters)
             if not self._param_widgets:
                 return
 

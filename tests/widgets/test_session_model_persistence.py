@@ -340,6 +340,7 @@ def test_selecting_model_records_session_metadata_and_persists(monkeypatch):
     inst._update_balance_display = lambda: None
     inst._model_selector_visible = lambda: False
     inst.cfg = _FakeCfg(saved, "cid-a")
+    monkeypatch.setattr("plugins.model_backend.core.modelmeta.editor_settings.base_settings", lambda: inst.cfg)
     inst.session_manager = types.SimpleNamespace(get_current_session=lambda: session)
 
     from plugins.foundation.infra import usage_service
@@ -351,6 +352,7 @@ def test_selecting_model_records_session_metadata_and_persists(monkeypatch):
     )
 
     inst._on_model_selected_from_popup("cid-b", "model-b")
+    assert inst.cfg.llm_selected_model.value == "cid-b"
     assert session.metadata["model"] == {
         "config_id": "cid-b",
         "model_name": "model-b",

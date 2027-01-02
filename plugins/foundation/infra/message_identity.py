@@ -225,3 +225,27 @@ def resolve_for_message(
     if sender:
         return MessageIdentity(name=sender, avatar="")
     return resolve_identity(role, session_id=session_id, team_agent=team_agent, window_id=window_id)
+
+
+def stamp_missing(messages, *, session_id="", team_agent="", window_id="") -> None:
+    """仅为缺少身份的历史消息写入独立快照；团队邮件显示真实发送者。"""
+    if not isinstance(messages, list):
+        return
+    cache = {}
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("_identity"):
+            continue
+        role = msg.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        sender = team_mail_sender(msg)
+        if sender:
+            msg["_identity"] = {"name": sender}
+            continue
+        if role not in cache:
+            cache[role] = resolve_identity(
+                role, session_id=session_id, team_agent=team_agent, window_id=window_id
+            )
+        data = cache[role].to_dict()
+        if data:
+            msg["_identity"] = data

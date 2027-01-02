@@ -25,38 +25,15 @@ from PyQt5.QtGui import QPainter
 from PyQt5.QtWidgets import QWidget
 
 from drifox_zero.capabilities import catalog
-from drifox_zero.loaders._ast_guard import guard_plugin_module
 from .loaders.webview_imports import bind_ui_webview_imports, compile_ui_entry
-from .dependencies import plugin_catalog, ui_sources
+from .dependencies import ui_control, ui_sources
 from .ui_plugin_registry import UIPluginRegistry
 from .dependencies import base_paths
-from .dependencies import safe_mode
 
 
 def _check_name(name: str) -> None:
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]*", name) or name.startswith("system-"):
         raise ValueError(f"不支持的插件目录名 {name!r}")
-
-
-def _tree(root: Path) -> dict[Path, bytes]:
-    """比对实际内容而非 mtime。拒绝链接和特殊文件，避免把试制目录之外的内容带入安装包。"""
-    if root.is_symlink() or root.is_junction() or not root.is_dir():
-        raise ValueError(f"无效的插件目录 {root}")
-    result = {}
-    total = 0
-    for path in root.rglob("*"):
-        rel = path.relative_to(root)
-        if path.is_symlink() or path.is_junction():
-            raise ValueError(f"不能试用含链接的插件 {rel}")
-        if path.is_dir() or "__pycache__" in rel.parts or path.suffix == ".pyc":
-            continue
-        if not path.is_file() or ".git" in rel.parts:
-            raise ValueError(f"请移除版本库或特殊文件 {rel}")
-        total += path.stat().st_size
-        if total > 32 * 1024 * 1024:
-            raise ValueError("试用包超过 32 MiB，请先移除构建产物和非必要资源")
-        result[rel] = path.read_bytes()
-    return result
 
 
 def _fingerprint(files: dict[Path, bytes]) -> dict[Path, bytes]:
@@ -319,12 +296,7 @@ class UITrial:
         self.prepare()
         if plugin:
             _check_name(plugin)
-            live = self._target(plugin)
-            info = plugin_catalog.get_plugin(plugin)
-            originals = self._installed_files(info, live)
-            self.baseline = _fingerprint(originals)
-            # 真实配置只在确认更新时原样带回，不复制进试制区。
-            _materialize({k: v for k, v in originals.items() if k != Path("config.json")}, self.work / plugin)
+            self.baseline = ui_sources.copy_installed(self.folder.name, plugin)
 
     def prepare(self) -> None:
         if self.work.resolve() != self.work:
@@ -565,7 +537,7 @@ class UITrial:
         helpers = runpy.run_path(str(script))
         if position not in helpers["POSITIONS"] or mode not in helpers.get("UI_MODES", ("native", "web")):
             raise ValueError("请指定有效的 position 和 ui 类型 native、web 或 web-list")
-        if self._target(name).exists() or plugin_catalog.get_plugin(name):
+        if ui_sources.name_taken(name):
             raise ValueError("插件名已占用，请另取名称")
         helpers["scaffold"](self.work / name, title.strip(), position, mode)
 
@@ -662,26 +634,12 @@ class UITrial:
             reply.update(ok=False, error=str(exc)[:500])
         _studio_write(self.folder, "reply.json", reply)
 
-    def _target(self, name: str) -> Path:
-        root = self.base / "plugins"
-        if root.is_symlink() or root.is_junction():
-            raise ValueError("用户插件根目录不能是链接")
-        return root / name
-
-    def _installed_files(self, info, target: Path) -> dict[Path, bytes]:
-        if not info or info.plugin_type != "user" or info.overridden_by == "system" or info.path.resolve() != target:
-            raise ValueError("只能复制当前启用的用户插件")
-        originals = _tree(target)
-        if self.baseline is not None and _fingerprint(originals) != self.baseline:
-            raise ValueError("原插件已改变，请保留当前修改并重新核对")
-        return originals
-
     def matches_installation(self) -> bool:
         """继续标注前核对安装来源，避免把新版插件的意见发给过期副本。"""
         if not self.plugin or self.baseline is None:
             return False
         try:
-            self._installed_files(plugin_catalog.get_plugin(self.plugin), self._target(self.plugin))
+            ui_sources.check_installed(self.plugin, self.baseline)
             return True
         except OSError, ValueError:
             return False
@@ -707,7 +665,7 @@ class UITrial:
             if self.work.resolve() != self.work:
                 return False
             roots = [p for p in self.work.iterdir() if p.is_dir() and not p.name.startswith(".")]
-            return roots == [self.work / self.plugin] and _tree(roots[0]) == current.files
+            return roots == [self.work / self.plugin] and ui_sources.trial_files(self.folder.name, self.plugin) == current.files
         except OSError, ValueError:
             return False
 
@@ -721,38 +679,11 @@ class UITrial:
         _check_name(source.name)
         if self.plugin and self.plugin != source.name:
             raise ValueError("试制目录与目标插件名不符")
-        files = _tree(source)
-        if Path("config.json") in files:
-            raise ValueError("config.json 是运行时配置，请使用清单的 config_schema")
-        manifest = json.loads(files.get(Path(".drifox-plugin/plugin.json"), b"{}"))
-        if manifest.get("name") != source.name or manifest.get("api_version") != 2:
-            raise ValueError(".drifox-plugin/plugin.json 的 name 应与目录同名，api_version 应为 2")
-        if not manifest.get("components", {}).get("ui") or Path("ui/__init__.py") not in files:
-            raise ValueError("缺少 components.ui 或 ui/__init__.py")
-        capabilities = manifest.get("capabilities")
-        if not isinstance(capabilities, list) or catalog.unknown_declared(capabilities):
-            raise ValueError("请在清单中显式声明所需的有效 capabilities，无需权限时使用 []")
-        root = self.folder / "versions" / uuid4().hex / source.name
-        if root.parent.parent.resolve() != root.parent.parent:
-            raise ValueError("版本目录不能是链接")
-        # 重新打开同一份代码复用上次快照，单纯重载不能增加版本号或改变收藏。
-        previous = self.revisions[-1] if self.revisions else None
-        if (
-            reuse_previous
-            and previous
-            and previous.resolve() == previous
-            and previous.is_dir()
-            and _tree(previous) == files
-        ):
-            root = previous
-        else:
+        version = uuid4().hex
+        previous = self.revisions[-1].parent.name if reuse_previous and self.revisions else ""
+        root, files, capabilities = ui_sources.snapshot(self.folder.name, source.name, version, previous)
+        if root.parent.name == version:
             self._scratch = root.parent
-            _materialize(files, root)
-        checker = self._resource("plugin-creator/scripts/check_plugin_imports.py")
-        problems = runpy.run_path(str(checker))["check"](root)
-        if problems:
-            raise ValueError("\n".join(problems[:8]))
-        ui_sources.validate_trial(root)
         self.plugin = source.name
         choice = StudioChoice.parse(files[_CHOICE]) if _CHOICE in files else None
         return Revision(root, files, entry, capabilities, choice=choice)
@@ -770,7 +701,7 @@ class UITrial:
         _check_name(source.name)
         if self.plugin and self.plugin != source.name:
             raise ValueError("试制目录与目标插件名不符")
-        files = _tree(source)
+        files = ui_sources.trial_files(self.folder.name, source.name)
         identity = (source.name, entry, _fingerprint(files))
         if identity == self._passed:
             return None
@@ -832,21 +763,15 @@ class UITrial:
             if self._passed != (revision.root.name, entry, _fingerprint(revision.files)):
                 raise ValueError("预览文件已改变，请重载最新版本。")
         path = revision.root / "ui/__init__.py"
-        if _tree(revision.root) != revision.files:
+        if ui_sources.trial_files(self.folder.name, self.plugin, revision.root.parent.name) != revision.files:
             raise ValueError("试用快照被改动，请重新加载工作区")
-        source = path.read_text(encoding="utf-8")
-        compile(source, str(path), "exec")
-        if not guard_plugin_module(
-            source, path, component="UITrial", entry_names=("register_ui",), plugin_dir=revision.root
-        ):
-            raise ValueError("ui/__init__.py 未通过宿主检查，请检查 register_ui 和模块写入")
         name = "ui_plugin_trial_" + uuid4().hex
         spec = importlib.util.spec_from_file_location(name, path)
         if spec is None:
             raise ImportError(str(path))
         self._module = name
         try:
-            code = compile_ui_entry(spec, source, path)
+            code = compile_ui_entry(spec, path, revision.root, trial=True)
             module = importlib.util.module_from_spec(spec)
             sys.modules[name] = module
             bind_ui_webview_imports(module, path.parent)
@@ -967,85 +892,27 @@ class UITrial:
             )
 
         reviewed = details()
-        used = False
+        commit = ui_control.review_trial(
+            project=self.folder.name,
+            name=self.plugin,
+            version=revision.root.parent.name,
+            baseline=self.baseline,
+            digest=_fingerprint(revision.files),
+            selected=revision.choice.selected if revision.choice else None,
+            capabilities=revision.capabilities,
+            check_access=check_access,
+        )
 
         def confirm(session):
-            nonlocal used
-            if used:
-                raise ValueError("请重新确认安装")
-            used = True
-            check_access()
-            if session is not self or self.installed or self.ready is not revision or details() != reviewed:
-                raise ValueError("试用版本已改变，请重新确认安装")
-            self._install()
+            baseline = commit(
+                current=lambda: session is self and not self.installed and self.ready is revision and details() == reviewed,
+                mounted=UIPluginRegistry.get_instance().is_loaded,
+            )
+            self.mark_ready()
+            self.baseline = baseline
+            self.installed = True
 
         return confirm
-
-    def _install(self) -> None:
-        """只安装用户正在试用的快照。安装时重新检查两边有无外部改动。"""
-        from .dependencies import ui_control
-
-        from .dependencies import builtin_reloaders
-        from drifox_zero.kernel import get_reloader_registry
-
-        revision = self.ready
-        if safe_mode.is_safe_mode() or revision is None:
-            raise ValueError("请在正常模式下先成功试用插件")
-        name = self.plugin
-        _check_name(name)
-        if self.folder.resolve() != self.folder or revision.root.resolve() != revision.root:
-            raise ValueError("试制目录已改变")
-        if _tree(revision.root) != revision.files or _tree(self.work / name) != revision.files:
-            raise ValueError("源码已改变，重新加载并试用后才能安装")
-        target = self._target(name)
-        pm = plugin_catalog
-        info = pm.get_plugin(name)
-        update = self.baseline is not None
-        originals = {}
-        if update:
-            originals = self._installed_files(info, target)
-        elif info or target.exists() or target.is_symlink() or ui_sources.bundled_exists(name):
-            raise ValueError("已有同名插件，请另取名称")
-        if pm.is_safe_mode() or not pm.is_initialized():
-            raise RuntimeError("插件管理器尚未就绪")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        backup = self.folder / ("backup-" + uuid4().hex)
-        pending = self.folder / ("install-" + uuid4().hex)
-        install_files = dict(revision.files)
-        if choice := revision.choice:
-            settings = json.loads(install_files[_CHOICE])
-            if settings["selected"] != choice.selected:
-                settings["selected"] = choice.selected
-                install_files[_CHOICE] = (json.dumps(settings, ensure_ascii=False, indent=2) + "\n").encode()
-        config = Path("config.json")
-        if config in originals:
-            install_files[config] = originals[config]
-        _materialize(install_files, pending)
-        reload_plugin = ui_control.reload_plugin_targeted
-        builtin_reloaders.register_builtin_reloaders(get_reloader_registry())
-        resume = ui_control.watcher_pause()
-        moved = False
-        try:
-            if update:
-                target.rename(backup)
-            pending.rename(target)
-            moved = True
-            result = reload_plugin(name, action="updated" if update else "installed")
-            if not result.get("ui") or not UIPluginRegistry.get_instance().is_loaded(name):
-                raise RuntimeError("正式 UI 注册失败，已撤销此次安装")
-        except Exception, SystemExit:
-            if moved:
-                target.rename(pending)
-            if backup.exists():
-                backup.rename(target)
-            if moved:
-                reload_plugin(name, action="updated" if update else "uninstalled")
-            raise
-        finally:
-            resume()
-        self.mark_ready()
-        self.baseline = _fingerprint(install_files)
-        self.installed = True
 
 
 def run_trial_check() -> int:

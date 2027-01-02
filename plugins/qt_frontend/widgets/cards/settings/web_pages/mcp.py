@@ -165,12 +165,18 @@ function makeMcp(row) {
                     const field = el('input', 'input mcp-cred-input');
                     field.type = 'password';
                     field.placeholder = item.cred.placeholder || '粘贴 Key 后自动保存';
-                    field.value = item.cred.value || '';
+                    field.autocomplete = 'new-password';
                     field.dataset.key = 'mcp_cred:' + item.name;
-                    const commit = () => bridge && bridge.setValue(field.dataset.key, field.value);
-                    field.addEventListener('change', commit);
-                    field.addEventListener('blur', commit);
+                    field.addEventListener('change', () => {
+                        if (!bridge || !field.value.trim()) return;
+                        bridge.setValue(field.dataset.key, field.value);
+                        field.value = '';
+                    });
                     cred.appendChild(field);
+                    const clear = el('button', 'action small', '清除 Key');
+                    clear.type = 'button';
+                    clear.addEventListener('click', () => bridge && bridge.invoke('mcp:clear_key:' + item.name));
+                    cred.appendChild(clear);
                     if (item.cred.get_url) {
                         const get = el('button', 'action small', '获取 Key');
                         get.type = 'button';

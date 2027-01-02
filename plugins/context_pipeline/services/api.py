@@ -13,7 +13,7 @@ def register(services):
     publish_module = services.local_interfaces(register)
     publish_module("budget", "..core.context.budget", "resolve_context_budget")
     publish_module("context", "..core.context", "TextTransformMemo")
-    publish_module("context_activity", "..core.context.activity", "TRIGGER_DETAILS", "activity_label", "clean_activity")
+    publish_module("context_activity", "..core.context.activity", "TRIGGER_DETAILS", "activity_label", "clean_activity", "token_breakdown")
     publish_module(
         "context_policy",
         "..contracts.context_policy",

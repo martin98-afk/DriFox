@@ -7,7 +7,7 @@ import time
 from loguru import logger
 from PyQt5.QtCore import QTimer
 
-from ...dependencies import base_paths, base_settings, base_state, engine_messages, model_selection
+from ...dependencies import base_settings, base_state, engine_messages, model_selection, temporary_pages
 from ..message_card import resolve_initial_welcome_mode
 from ..tab_manager_window import TabManagerWindow
 from ..ui_helpers import is_session_empty
@@ -450,12 +450,7 @@ class WelcomeMixin(ConversationHost):
                     kept = True
             if not kept:
                 try:
-                    import shutil
-
-                    shutil.rmtree(
-                        str(base_paths.get_app_data_dir() / "tmp-sessions" / str(getattr(self, "_window_id", ""))),
-                        ignore_errors=True,
-                    )
+                    temporary_pages.release(str(getattr(self, "_window_id", "")))
                 except Exception:
                     pass
             container = getattr(self, "_project_branch_container", None)
@@ -503,41 +498,11 @@ class WelcomeMixin(ConversationHost):
 
     def _list_temp_sessions(self) -> list:
         """当前窗口的临时会话（不落盘、不归属任何项目），供历史列表「最近」分组显示。"""
-        from ...dependencies import session_preview
+        from ...dependencies import history_edits
 
         sessions = list((self.__dict__.get("_temp_sessions") or {}).values())
-        cur = self.session_manager.get_current_session() if getattr(self, "session_manager", None) else None
-        if cur is not None and getattr(cur, "is_temp", False):
-            sessions.insert(0, cur)
-        out = []
-        seen = set()
-        for session in sessions:
-            if session is None:
-                continue
-            sid = str(getattr(session, "session_id", "") or "")
-            if not sid or sid in seen:
-                continue
-            seen.add(sid)
-            try:
-                if is_session_empty(session):
-                    continue
-                messages = list(getattr(session, "messages", None) or [])
-            except Exception:
-                continue
-            if not messages:
-                continue
-            title = str(getattr(session, "topic_summary", "") or getattr(session, "name", "") or "临时会话")
-            out.append(
-                {
-                    "session_id": sid,
-                    "title": title,
-                    "preview": str(session_preview.get_message_preview(messages) or ""),
-                    "last_time": str(getattr(session, "last_updated", "") or ""),
-                    "message_count": len(messages),
-                }
-            )
-        out.sort(key=lambda item: item["last_time"], reverse=True)
-        return out
+        current = self.session_manager.get_current_session() if getattr(self, "session_manager", None) else None
+        return history_edits("temporary_rows", [current, *sessions])
 
     def _close_temp_session(self, session_id: str) -> bool:
         """前后台临时会话均需空闲才能丢弃。关闭当前会话后保留页面的临时态。"""

@@ -79,7 +79,7 @@ def test_team_load_creates_member_sessions(ui_app, qtbot, tmp_path, monkeypatch)
     def _fake_list_agents(*args, **kwargs):
         return list(_agents)
 
-    monkeypatch.setattr(mw.backend.agent_manager, "list_agents", _fake_list_agents)
+    monkeypatch.setattr(by_scope(mw._window_id).backend.agent_manager, "list_agents", _fake_list_agents)
 
     try:
         # 先造一个普通会话（确保模板加载前绑定的是非团队会话）
@@ -139,7 +139,7 @@ def test_team_load_creates_member_sessions(ui_app, qtbot, tmp_path, monkeypatch)
         from plugins.session_backend.core.conversation.agent import Agent
         from plugins.tool_backend.toolkit.registry import ToolRegistry
 
-        am = mw.backend.agent_manager
+        am = by_scope(mw._window_id).backend.agent_manager
         for n in ("leader", "plan", "build", "review"):
             if am.get_agent(n) is None:
                 am._agents[n] = Agent(name=n, description=n, mode="all")
@@ -215,7 +215,7 @@ def test_team_role_permissions_do_not_leak_to_normal_sessions(ui_app, qtbot, tmp
     tmgr = tm_mod.TeamManager.get_instance()
     monkeypatch.setattr(dialogs_mod, "ConfirmDialog", _FakeConfirmDialog)
 
-    am = mw.backend.agent_manager
+    am = by_scope(mw._window_id).backend.agent_manager
     # leader 的 permission 全 deny（只留团队工具）——与真实模板一致，泄漏时普通会话 tools 全被禁
     am._agents["leader"] = Agent(
         name="leader",
@@ -233,7 +233,7 @@ def test_team_role_permissions_do_not_leak_to_normal_sessions(ui_app, qtbot, tmp
     )
     for n in ("plan", "build", "review"):
         am._agents[n] = Agent(name=n, description=n, mode="all", permission={"*": "allow"})
-    monkeypatch.setattr(mw.backend.agent_manager, "list_agents", lambda *a, **k: list(am._agents.values()))
+    monkeypatch.setattr(by_scope(mw._window_id).backend.agent_manager, "list_agents", lambda *a, **k: list(am._agents.values()))
 
     try:
         # 普通会话（已落库 + 活跃 runner）：切回走历史加载主路径，
@@ -316,7 +316,7 @@ def test_team_switch_new_chat_click_member_and_archive_reset(ui_app, qtbot, tmp_
     from types import SimpleNamespace
 
     _agents = [SimpleNamespace(name=n, mode="all") for n in ("leader", "plan", "build", "review")]
-    monkeypatch.setattr(mw.backend.agent_manager, "list_agents", lambda *a, **k: list(_agents))
+    monkeypatch.setattr(by_scope(mw._window_id).backend.agent_manager, "list_agents", lambda *a, **k: list(_agents))
 
     try:
         mw._create_new_session()
@@ -400,7 +400,7 @@ def test_team_handoff_keeps_member_in_team(ui_app, qtbot, tmp_path, monkeypatch)
     from types import SimpleNamespace
 
     _agents = [SimpleNamespace(name=n, mode="all") for n in ("leader", "plan", "build", "review")]
-    monkeypatch.setattr(mw.backend.agent_manager, "list_agents", lambda *a, **k: list(_agents))
+    monkeypatch.setattr(by_scope(mw._window_id).backend.agent_manager, "list_agents", lambda *a, **k: list(_agents))
     monkeypatch.setattr(mw, "_apply_agent_command_permissions", lambda *a, **k: None)
     # 隔离无关副作用：空会话欢迎卡会触发 changelog 网络检查 QThread，
     # 测试结束过快会把它随解释器析构（QThread destroyed while running）
@@ -480,7 +480,7 @@ def test_team_restore_reuses_original_run_and_members(ui_app, qtbot, tmp_path, m
     from types import SimpleNamespace
 
     _agents = [SimpleNamespace(name=n, mode="all") for n in ("leader", "plan", "build", "review")]
-    monkeypatch.setattr(mw.backend.agent_manager, "list_agents", lambda *a, **k: list(_agents))
+    monkeypatch.setattr(by_scope(mw._window_id).backend.agent_manager, "list_agents", lambda *a, **k: list(_agents))
     monkeypatch.setattr(mw, "_apply_agent_command_permissions", lambda *a, **k: None)
     monkeypatch.setattr(mw, "_schedule_initial_welcome", lambda *a, **k: None)
     monkeypatch.setattr(mw, "_show_initial_welcome", lambda *a, **k: None)
@@ -561,7 +561,7 @@ def test_team_member_model_selection_isolated_and_persisted(ui_app, qtbot, tmp_p
     tmgr = tm_mod.TeamManager.get_instance()
     monkeypatch.setattr(dialogs_mod, "ConfirmDialog", _FakeConfirmDialog)
     agents = [SimpleNamespace(name=n, mode="all") for n in ("leader", "plan", "build", "review")]
-    monkeypatch.setattr(mw.backend.agent_manager, "list_agents", lambda *a, **k: list(agents))
+    monkeypatch.setattr(by_scope(mw._window_id).backend.agent_manager, "list_agents", lambda *a, **k: list(agents))
     monkeypatch.setattr(mw, "_load_model_configs", lambda *a, **k: None)
 
     configs = {
@@ -639,7 +639,7 @@ def test_team_restore_keeps_member_model_over_stale_runner(ui_app, qtbot, tmp_pa
     tmgr = tm_mod.TeamManager.get_instance()
     monkeypatch.setattr(dialogs_mod, "ConfirmDialog", _FakeConfirmDialog)
     agents = [SimpleNamespace(name=n, mode="all") for n in ("leader", "plan", "build", "review")]
-    monkeypatch.setattr(mw.backend.agent_manager, "list_agents", lambda *a, **k: list(agents))
+    monkeypatch.setattr(by_scope(mw._window_id).backend.agent_manager, "list_agents", lambda *a, **k: list(agents))
     monkeypatch.setattr(mw, "_load_model_configs", lambda *a, **k: None)
     monkeypatch.setattr(mw, "_apply_agent_command_permissions", lambda *a, **k: None)
     monkeypatch.setattr(mw, "_schedule_initial_welcome", lambda *a, **k: None)
@@ -742,7 +742,7 @@ def test_team_sync_active_keeps_db_members(ui_app, qtbot, tmp_path, monkeypatch)
     tmgr = tm_mod.TeamManager.get_instance()
     monkeypatch.setattr(dialogs_mod, "ConfirmDialog", _FakeConfirmDialog)
     agents = [SimpleNamespace(name=n, mode="all") for n in ("leader", "plan", "build", "review")]
-    monkeypatch.setattr(mw.backend.agent_manager, "list_agents", lambda *a, **k: list(agents))
+    monkeypatch.setattr(by_scope(mw._window_id).backend.agent_manager, "list_agents", lambda *a, **k: list(agents))
     monkeypatch.setattr(mw, "_load_model_configs", lambda *a, **k: None)
     monkeypatch.setattr(mw, "_apply_agent_command_permissions", lambda *a, **k: None)
     monkeypatch.setattr(mw, "_schedule_initial_welcome", lambda *a, **k: None)
@@ -813,7 +813,7 @@ def test_team_new_task_fallback_leader(ui_app, qtbot, tmp_path, monkeypatch):
     tmgr = tm_mod.TeamManager.get_instance()
     monkeypatch.setattr(dialogs_mod, "ConfirmDialog", _FakeConfirmDialog)
     agents = [SimpleNamespace(name=n, mode="all") for n in ("leader", "plan", "build", "review")]
-    monkeypatch.setattr(mw.backend.agent_manager, "list_agents", lambda *a, **k: list(agents))
+    monkeypatch.setattr(by_scope(mw._window_id).backend.agent_manager, "list_agents", lambda *a, **k: list(agents))
     monkeypatch.setattr(mw, "_load_model_configs", lambda *a, **k: None)
     monkeypatch.setattr(mw, "_apply_agent_command_permissions", lambda *a, **k: None)
     monkeypatch.setattr(mw, "_schedule_initial_welcome", lambda *a, **k: None)
@@ -875,7 +875,7 @@ def test_leave_member_keeps_team_view_and_reenter_does_not_restore_departed(ui_a
     monkeypatch.setattr(tm_mod.TeamManager, "_instance", None)
     manager = tm_mod.TeamManager.get_instance()
     roles = ("leader", "plan", "build", "review")
-    monkeypatch.setattr(mw.backend.agent_manager, "list_agents", lambda *a, **k: [
+    monkeypatch.setattr(by_scope(mw._window_id).backend.agent_manager, "list_agents", lambda *a, **k: [
         SimpleNamespace(name=role, mode="all") for role in roles
     ])
     ids = set()
@@ -940,3 +940,31 @@ def test_leave_member_keeps_team_view_and_reenter_does_not_restore_departed(ui_a
         mw._drop_session_workspace_states(ids)
         for sid in ids:
             mw.history_manager.delete_history_by_id(sid, missing_ok=True)
+
+
+def test_manual_join_uses_bound_session(ui_app, qtbot, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from plugins.tool_backend.team.team_manager import TeamManager
+    from plugins.model_backend.core.modelmeta import models_dev_sync
+
+    monkeypatch.setattr(models_dev_sync, "_fetch_remote", lambda *a, **kw: (None, ""))
+    window = ui_app["chat_window"]
+    _wait_idle_init(window, qtbot)
+    monkeypatch.setattr(TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path / "teams"))
+    monkeypatch.setattr(TeamManager, "_instance", None)
+    manager = TeamManager.get_instance()
+    monkeypatch.setattr(by_scope(window._window_id).backend.agent_manager, "list_agents",
+                        lambda **kwargs: [SimpleNamespace(name="build", mode="all")])
+    window._create_new_session()
+    qtbot.wait(50)
+    sid = window._current_session_id
+    try:
+        window._handle_team_command("--join=unknown")
+        assert not manager.is_team_member(sid)
+        window._handle_team_command("--join=build")
+        assert manager.is_team_member(sid)
+        assert manager.get_member_run_id(sid) == window._team_run_id
+        assert by_scope(window._window_id).backend.get_current_session(sid).metadata["team"]["agent"] == "build"
+    finally:
+        window._stop_team_watcher()
+        manager.leave_team(sid)

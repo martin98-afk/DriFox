@@ -91,10 +91,10 @@ def release_ops(ops: Optional[List[Dict[str, Any]]]) -> None:
     """删除落盘快照（条目失效/被逐出时调用）。"""
     for op in ops or []:
         if op.get("version_pin"):
-            from ....dependencies import file_operation_recorder
+            from ....dependencies import edit_review
 
             try:
-                file_operation_recorder.release_version(Path(op["backup_path"]))
+                edit_review.release_pin(op["backup_path"])
             except OSError:
                 pass
             continue

@@ -172,7 +172,7 @@ class ProviderEditWebCard(ProviderForm):
             self._form["extra"][f.key] = str(self.provider_info.get(f.key, "") or "")
 
     def _provider_capability(self) -> str:
-        p = provider_catalog.get(self._provider_type)
+        p = editor_settings.provider_template(self._provider_type)
         return str((p.capability_type if p else "") or "chat")
 
     def _provider_def_name(self) -> str:
@@ -181,12 +181,12 @@ class ProviderEditWebCard(ProviderForm):
         return str(self.provider_info.get("provider_name") or self.provider_name or "")
 
     def _extra_fields_of(self, provider_name: str) -> list:
-        p = provider_catalog.get(provider_name)
+        p = editor_settings.provider_template(provider_name)
         return list(p.extra_quota_fields) if p is not None else []
 
     def _has_login(self) -> bool:
-        p = provider_catalog.get(self._provider_type)
-        return bool(p and p.capabilities.get("login_hook"))
+        p = editor_settings.provider_template(self._provider_type)
+        return bool(p and p.has_login)
 
     # ── schema ──────────────────────────────────────
 

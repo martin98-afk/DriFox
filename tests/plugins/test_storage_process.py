@@ -71,7 +71,6 @@ def _desktop(restore):
     from plugins.qt_frontend.dependencies import (
         backend_connect,
         dispatch,
-        engine_memory,
         desktop_lifecycle,
         shared_history,
         token_usage_stats,
@@ -140,11 +139,15 @@ def _desktop(restore):
             default = history.ensure_project_root("default-test")
             assert Path(default).parent == Path(os.environ["DRIFOX_DATA_DIR"]) / "workspaces"
         assert history.project_workspaces("beta") == roots[1:]
+        assert history.recover_project_workspace("beta", roots[0]) == roots[0]
+        assert history.project_workspaces("beta") == roots[1:]
+        assert history.import_project_bundle(str(Path.home() / "absent.zip"))["status"] == "empty"
+        assert history.export_bound_project("absent", str(Path.home() / "empty.zip")) is None
+        assert not (Path.home() / "empty.zip").exists()
         assert history.openable_project_root("beta") == roots[1]
         assert tuple(history.open_window_roots([*roots, roots[0]])) == tuple(roots)
         assert project_api["root_dirs"](["alpha", "beta"]) == {"beta": roots[1]}
         assert project_api["meta"](["beta"])["beta"]["worktrees"] == 1
-        memory = engine_memory()
         plugin = PluginDBProxy("phase2")
         from importlib import import_module
 
@@ -161,7 +164,7 @@ def _desktop(restore):
         assert browser.query_saved_passwords()[0]["username"] == "用户名"
         if not restore:
             path = str(Path.home())
-            assert memory.set_project_workspaces("测试", [path])
+            assert history.bind_new_project("测试", [path]) == path
             assert plugin.ensure_schema(["CREATE TABLE IF NOT EXISTS plugin_phase2_notes (text TEXT)"])[0]
             assert plugin.execute_immediate("INSERT INTO plugin_phase2_notes VALUES (?)", ("记录",))[0]
             assert not plugin.execute("SELECT title FROM sessions")[0]
@@ -260,7 +263,7 @@ def _desktop(restore):
         assert reopened_api.get_session(api_empty_id)["messages"] == []
         data["api_empty_id"] = api_empty_id
         data["rows"] = sorted(row["session_id"] for row in history.get_history_list())
-        data["project"] = memory.get_project_workspaces("测试")
+        data["project"] = history.project_workspaces("测试")
         data["header"] = history.get_session_header("keep")
         composer = []
         clients[1].get_input_history_async(lambda rows, error: composer.append((rows, error)))

@@ -183,7 +183,7 @@ def test_enabling_an_item_restores_siblings_after_reload(catalog, qtbot, monkeyp
     switches.set_component_enabled = lambda *_: catalog.disabled.discard("alpha:tools")
     switches.set_item_enabled = lambda *_: None
     switches.item_filter = lambda name, comp: lambda item: f"{name}:{comp}" not in catalog.disabled
-    monkeypatch.setattr(dependencies, "ui_control", SimpleNamespace(on_plugin_item_toggled=lambda *_: True))
+    monkeypatch.setattr(desktop_plugins, "on_plugin_item_toggled", lambda *_: True)
     card.refresh_components()
     row._expand_btn.click()
     assert not row._item_rows["second"].switch.isChecked()
@@ -198,7 +198,7 @@ def test_disabling_whole_component_keeps_filter_active(catalog, qtbot, monkeypat
     switches.set_component_enabled = lambda name, comp, _: catalog.disabled.add(f"{name}:{comp}")
     switches.item_filter = lambda name, comp: lambda item: f"{name}:{comp}" not in catalog.disabled
     reload = Mock(return_value=True)
-    monkeypatch.setattr(dependencies, "ui_control", SimpleNamespace(on_plugin_component_toggled=reload))
+    monkeypatch.setattr(desktop_plugins, "on_plugin_component_toggled", reload)
     _search(card, "first", qtbot)
     row = card._pool["alpha"].component_row("tools")
     assert row._item_rows["second"].isHidden()

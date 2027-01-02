@@ -1717,8 +1717,7 @@ def _plugin_entries(host: Any):
                 from ..dependencies import plugin_catalog
                 from ..qt.config import isDarkTheme
 
-                plugin = plugin_catalog.get_plugin(plugin_name)
-                icon_config = getattr(plugin, "icon_config", None) if plugin else None
+                icon_config = plugin_catalog.icon_paths(plugin_name)
                 if not icon_config:
                     return ""
                 return str(icon_config.get("dark" if isDarkTheme() else "light") or "")

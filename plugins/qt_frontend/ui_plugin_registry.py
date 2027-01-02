@@ -3631,30 +3631,9 @@ class UIPluginRegistry:
         return self._ui_commands_version
 
     def _resolve_ui_command_shortcut(self, name: str, owner: str, cmd_mgr) -> str:
-        """解析 UI 命令应使用的快捷键（shortcuts.json 为最高优先级）
+        from .dependencies import builtin_commands
 
-        来源优先级：
-        1. ``shortcuts.json[name]`` —— 用户在快捷键管理器为 UI 命令设的键
-        2. 旧名迁移：旧版把同插件的 UI 入口命名为 ``<owner>:<base_id>``，
-           用户键存在旧名下。合并成短名后该键会失配 → 一次性搬到新名并删旧键
-           （幂等：迁完旧键即不存在）
-        3. 同源 md frontmatter —— UI 入口与本插件 ``commands/*.md`` 同名合并时，
-           用户可能把键设在 md 那条上，沿用之，否则合并后键凭空消失
-        """
-        mapping = load_ui_command_shortcuts()
-        if name in mapping:
-            return mapping[name]
-        if owner and ":" not in name:
-            legacy_key = f"{owner}:{name}"
-            if legacy_key in mapping:
-                legacy = mapping[legacy_key]
-                if update_ui_command_shortcuts({name: legacy, legacy_key: None}, migrating=True):
-                    logger.info(f"[UIPluginRegistry] 快捷键迁移: {legacy_key} → {name} ({legacy})")
-                return legacy
-        existing = cmd_mgr.get_command(name)
-        if existing is not None and owner and existing.source == f"plugin:{owner}":
-            return existing.shortcut
-        return ""
+        return builtin_commands.resolve_binding(name, owner, load_ui_command_shortcuts())[0]
 
     def _rebind_shortcuts_if_alive(self, name: str) -> None:
         """UI 命令快捷键变动后重建 QShortcut（环境守卫：无 QApplication / 无活窗口跳过）
@@ -3687,59 +3666,19 @@ class UIPluginRegistry:
             return
         description, handler = spec[0], spec[1]
         owner = spec[2] if len(spec) > 2 else ""
-        override_external = spec[3] if len(spec) > 3 else True
-        try:
-            from .dependencies import builtin_commands
-            from .dependencies import engine_commands, command_parser
-        except Exception:
+        from .dependencies import builtin_commands
+
+        state, changed = builtin_commands.bind_ui_command(
+            name, description, owner, spec[3] if len(spec) > 3 else True,
+            name in self._ui_applied_names, load_ui_command_shortcuts(),
+        )
+        if state == "external":
             return
-        cmd_mgr = engine_commands()
-        # 让位分支：同名外部命令存在且本入口声明不抢占（浮动卡/输入按钮等）。
-        # 同源特例：该外部命令正是**本插件自己的 commands/*.md**（source=plugin:<owner>）
-        # 时，两者是同一动作的两种入口（md 提供描述与稳健 handler，UI 入口提供
-        # 上下文）。此处不接管 handler（卸载 UI 组件后命令仍需由 commands 组件
-        # 维持），只把用户快捷键同步过去，并在 _ui_command_names 里登记——这样
-        # 快捷键管理器把该名按 UI 命令处理，键写入 shortcuts.json（而不是再抄一份
-        # md 到 user-custom 造成双写）。
-        if cmd_mgr.has_command(name) and name not in self._ui_applied_names and not override_external:
-            existing_cmd = cmd_mgr.get_command(name)
-            if existing_cmd is not None and owner and existing_cmd.source == f"plugin:{owner}":
-                self._ui_command_names.add(name)
-                synced = self._resolve_ui_command_shortcut(name, owner, cmd_mgr)
-                if existing_cmd.shortcut != synced:
-                    cmd_mgr.register(
-                        name=name,
-                        command_type=existing_cmd.type,
-                        description=existing_cmd.description or description,
-                        argument_hint=existing_cmd.argument_hint,
-                        prompt_text=existing_cmd.prompt_text,
-                        parameters=existing_cmd.parameters,
-                        shortcut=synced,
-                        prompt_sections=existing_cmd.prompt_sections,
-                        source=existing_cmd.source,
-                    )
-                    self._rebind_shortcuts_if_alive(name)
-            return
-        # handler 始终刷新：命令可能被 register_all_commands 清空后由本账本重建，
-        # 且热重载后闭包指向新实例
-        builtin_commands.FunctionCommandHandlers.register(name, handler)
-        # 快捷键来源见 _resolve_ui_command_shortcut。同名外部命令已注册时（如旧版
-        # 兜底 md 残留，先于 UI 注册且带过期 shortcut），也重注册覆盖；register
-        # 同名同类型时保留旧 parameters/prompt_text，此处覆盖只影响 shortcut/description。
-        saved_shortcut = self._resolve_ui_command_shortcut(name, owner, cmd_mgr)
-        explicit_clear = not saved_shortcut and name in load_ui_command_shortcuts()
-        if not cmd_mgr.has_command(name) or saved_shortcut or explicit_clear:
-            cmd_mgr.register(
-                name=name,
-                command_type=command_parser.CommandType.FUNCTION,
-                description=description,
-                argument_hint="",
-                shortcut=saved_shortcut,
-                source=f"plugin:{owner}" if owner else "",
-            )
-        self._ui_applied_names.add(name)
+        if state == "owned":
+            builtin_commands.FunctionCommandHandlers.register(name, handler)
+            self._ui_applied_names.add(name)
         self._ui_command_names.add(name)
-        if saved_shortcut or explicit_clear:
+        if changed:
             self._rebind_shortcuts_if_alive(name)
 
     def unregister_ui_command(self, name: str) -> None:
@@ -3755,11 +3694,10 @@ class UIPluginRegistry:
             # 让位分支只登记了 _ui_command_names，未接管命令本体
             if spec is not None and name in self._ui_command_names:
                 try:
-                    from .dependencies import engine_commands
+                    from .dependencies import builtin_commands
 
-                    existing = engine_commands().get_command(name)
                     owner = spec[2] if len(spec) > 2 else ""
-                    if existing is not None and owner and existing.source == f"plugin:{owner}":
+                    if builtin_commands.command_origin(name, owner) == "same":
                         self._ui_command_names.discard(name)
                         self._ui_commands_version += 1
                 except Exception:
@@ -3770,10 +3708,8 @@ class UIPluginRegistry:
         self._ui_command_names.discard(name)
         try:
             from .dependencies import builtin_commands
-            from .dependencies import engine_commands
 
-            engine_commands().unregister(name)
-            builtin_commands.FunctionCommandHandlers._handlers.pop(name, None)
+            builtin_commands.unbind_ui_command(name, spec[2] if spec and len(spec) > 2 else "")
         except Exception:
             pass
         # 注销带快捷键的 UI 命令后重建 QShortcut，清掉幽灵绑定（环境守卫同 _apply_ui_command）
@@ -3870,10 +3806,9 @@ class UIPluginRegistry:
             return f"{plugin_name}:{base_id}"
         if base_id not in self._ui_applied_names:
             try:
-                from .dependencies import engine_commands
+                from .dependencies import builtin_commands
 
-                cmd = engine_commands().get_command(base_id)
-                if cmd is not None and not (plugin_name and cmd.source == f"plugin:{plugin_name}"):
+                if builtin_commands.command_origin(base_id, plugin_name) == "external":
                     return f"{plugin_name}:{base_id}"
             except Exception:
                 pass
@@ -6044,84 +5979,35 @@ class UIPluginRegistry:
         # 宿主注入时要按此拼成 file:// URL（见 resolve_fence_assets）。
         old_path = self._plugin_paths.get(plugin_name)
         try:
-            from .dependencies import plugin_catalog
+            from .dependencies import ui_startup
 
-            info = plugin_catalog.get_plugin(plugin_name)
-            if info is not None and info.path == plugin_path:
-                manifest = info.manifest
-            else:
-                import json
-                from drifox_zero.loaders._source_file import read_manifest_bytes
-
-                path = plugin_path / ".drifox-plugin/plugin.json"
-                manifest = json.loads(read_manifest_bytes(path)) if path.exists() else {}
-            from .dependencies import frontend_compat
-
-            if not frontend_compat.evaluate(manifest, "pyqt5")["load_ui"]:
+            previous_views = self.__dict__.setdefault("_native_views", {}).get(plugin_name)
+            plan = ui_startup.mount_plan(
+                plugin_name, plugin_path, loaded=self.is_loaded(plugin_name),
+                atomic=plugin_name in self.__dict__.get("_atomic_layouts", {}),
+                isolated=plugin_name in self._isolated_ui, native=bool(previous_views),
+            )
+            if plan.kind in ("skip", "removed"):
                 self.unload_plugin(plugin_name)
-                logger.info(f"[UIPluginRegistry] {plugin_name}: no compatible Qt presentation")
-                return True
-            from drifox_zero.loaders.stdio_ui import uses_stdio_ui
-
-            if uses_stdio_ui(manifest):
+                return plan.kind == "skip"
+            if plan.kind == "stdio":
                 from .loaders.stdio_ui import mount as mount_stdio
 
-                owner = info if info is not None and info.path == plugin_path else None
-                return mount_stdio(self, plugin_name, plugin_path, manifest, owner)
-            ui_dir = frontend_compat.pyqt5_directory(plugin_path)
-            ui_init = ui_dir / "__init__.py"
-            if not ui_init.is_file():
-                if ui_init.exists():
-                    logger.error(f"[UIPluginRegistry] UI 入口不是普通文件，保留原注册: {ui_init}")
-                    return False
-                if ui_dir != plugin_path / "ui":
-                    logger.warning(f"[UIPluginRegistry] 新版 PyQt5 入口尚不完整，保留上一版: {ui_init}")
-                    return False
-                # 普通 Python 入口被移除，释放该插件的注册和已挂载实例。
-                self.unload_plugin(plugin_name)
-                return False
-            if "ui.slots" in (manifest.get("capabilities") or ()) and self.is_loaded(plugin_name):
-                from drifox_zero.capabilities import catalog
-
-                if catalog.get("ui.slots") is None:
-                    logger.warning(f"{plugin_name} 需要重启加载新版 UI 能力目录，保留原界面")
-                    return False
-            atomic = manifest.get("ui_atomic_layout", False)
-            if atomic is not False or plugin_name in self.__dict__.get("_atomic_layouts", {}):
-                from .loaders.atomic_layout import LAYOUT
-
-                if (
-                    atomic is not True
-                    or set(manifest.get("capabilities") or ()) != {LAYOUT}
-                    or {"ui_worker", "ui_process", "service_process"}.intersection(manifest)
-                ):
-                    raise ValueError("事务布局要求 ui_atomic_layout=true、仅 layout 能力且无独立进程入口")
-            if "ui_worker" in manifest and {"ui_process", "service_process"}.intersection(manifest):
-                raise ValueError("ui_worker 与完整进程隔离入口互斥")
-            if "ui_process" in manifest:
+                return mount_stdio(self, plugin_name, plugin_path, plan)
+            if plan.kind == "process":
                 from .loaders.isolated_ui import mount
 
-                return mount(self, plugin_name, plugin_path, manifest["ui_process"], getattr(info, "runtime", None))
-            import os
-
-            if os.environ.get("DRIFOX_REQUIRE_ISOLATED_UI") == "1" and not (
-                info is not None and info.path == plugin_path and getattr(info, "is_system", False)
-            ):
-                raise PermissionError("严格模式拒绝在主进程加载第三方 UI")
-            if plugin_name in self._isolated_ui:
-                raise PermissionError("不能在重载期间取消 UI 进程隔离")
-            # 旧进程的注册表单例可能在加入业务进程支持前就已创建。
-            previous_views = self.__dict__.setdefault("_native_views", {}).get(plugin_name)
+                return mount(self, plugin_name, plugin_path, plan.config, plan)
+            ui_init = plan.entry
+            atomic = plan.kind == "atomic"
             views = None
-            if "ui_worker" in manifest:
+            if plan.kind == "worker":
                 from .loaders.native_ui import NativeViews
 
-                views = NativeViews(self, plugin_name, plugin_path, manifest["ui_worker"], getattr(info, "runtime", None))
+                views = NativeViews(self, plugin_name, plugin_path, plan.config, plan)
                 if previous_views:
                     previous_views.capture()
                     views.states.update(previous_views.states)
-            elif previous_views or "service_process" in manifest:
-                raise PermissionError("不能在重载期间取消业务进程隔离")
         except (Exception, SystemExit) as exc:
             logger.error(f"[UIPluginRegistry] {plugin_name} 无法确认 UI 隔离配置，保留原版本 {exc}")
             return False
@@ -6139,41 +6025,9 @@ class UIPluginRegistry:
             if spec is None or spec.loader is None:
                 logger.error(f"[UIPluginRegistry] Failed to load spec for {plugin_name}")
                 return False
-            # A1：exec 前 AST 安全网——ui loader 原先全裸奔（恶意模块级代码在
-            # exec 时已执行，事后 getattr 检查为时已晚）。此处拒绝 sys.modules
-            # 污染 + 强制 register_ui 入口，拒载语义与 tool/runtime loader 对齐。
-            try:
-                from drifox_zero.loaders._source_file import read_entry_text
-
-                ui_source = read_entry_text(ui_init)
-            except OSError as e:
-                logger.error(f"[UIPluginRegistry] 读取 {ui_init} 失败: {e}")
-                return False
-            from drifox_zero.contracts.manifest_schema import read_manifest_module_prefixes
-            from drifox_zero.loaders._ast_guard import guard_plugin_module
-            from .dependencies import tool_preflight
-
-            prepared = tool_preflight.take_code(ui_init, ui_source)
-
-            # 声明式放行：插件在 plugin.json 的 module_prefixes 里声明自有模块命名空间后，
-            # 允许其按文件路径 importlib 注册共享模块（assistant_hub 的 assistant_hub_manager
-            # 属此类）。未声明 → 任何 sys.modules 写入仍拒载（默认最严）。
-            if not guard_plugin_module(
-                ui_source,
-                ui_init,
-                require_register=True,
-                component="UIPluginRegistry",
-                entry_names=("register_ui",),
-                allowed_sys_modules=read_manifest_module_prefixes(plugin_path),
-                plugin_dir=plugin_path,
-            ):
-                logger.error(
-                    f"[UIPluginRegistry] 插件 {plugin_name} ui/__init__.py 未通过 AST 安全网，拒载: {ui_init}"
-                )
-                return False
             from .loaders.webview_imports import compile_ui_entry
 
-            entry_code = compile_ui_entry(spec, ui_source, ui_init, prepared)
+            entry_code = compile_ui_entry(spec, ui_init, plugin_path)
             # 入口未变，先检查已导入的子模块，避免保存中间态把窗口和订阅拆掉。
             # 入口更新时可能已经移除对旧文件的依赖，不能用旧导入表阻止升级。
             if old_module is not None and getattr(old_module.__spec__, "loader_state", None) is entry_code:
@@ -6250,7 +6104,7 @@ class UIPluginRegistry:
                     self._show_floating_card(cid, main_widget=mw)
                 except Exception as re:
                     logger.warning(f"[UIPluginRegistry] 恢复可见卡片 {cid} 失败: {re}")
-            if "service.desktop-studio:layout" in (manifest.get("capabilities") or ()):
+            if plan.layout:
                 from drifox_zero.capabilities.injection import after_deferred_injections
 
                 verdict = _DeferredLayoutResult()
@@ -6567,9 +6421,8 @@ class UIPluginRegistry:
         self._remove_services(plugin_name)
         # 清理进程内 MCP gateway 中该插件登记的 handler
         try:
-            from .dependencies import local_mcp_gateway
-            if (gateway := local_mcp_gateway.get_gateway(create=False)) is not None:
-                gateway.unregister_plugin(plugin_name)
+            from .dependencies import mcp_settings
+            mcp_settings.plugin_unloaded(plugin_name)
         except Exception as e:
             logger.debug(f"[UIPluginRegistry] MCP handler 清理失败: {e}")
         # 清理通用区域条目（Phase E）；settings: 分区中 auto_config_card 条目保留（同上）
@@ -7124,16 +6977,9 @@ class UIPluginRegistry:
         try:
             from .dependencies import plugin_catalog
 
-            pm = plugin_catalog
-            pi = pm.get_plugin(card_info.plugin_name)
-            if pi and pi.icon_config:
-                icon_info = {}
-                for theme in ("light", "dark"):
-                    p = pi.icon_config.get(theme)
-                    if p:
-                        icon_info[theme] = str(p)
-                if icon_info:
-                    ctx["plugin_icon"] = icon_info
+            icon_info = plugin_catalog.icon_paths(card_info.plugin_name)
+            if icon_info:
+                ctx["plugin_icon"] = icon_info
         except Exception:
             pass
 
@@ -7319,9 +7165,7 @@ class UIPluginRegistry:
         # 插件 → 作用域绑定里指向该作用域的条目一并清掉（后台线程会拿它解析 host）
         from .dependencies import extensions_capabilities
 
-        for _plugin, _host in list(extensions_capabilities.plugin_hosts.items()):
-            if _host is self._main_widget or str(getattr(_host, "_window_id", None) or "") in keys:
-                extensions_capabilities.forget_host(_plugin, _host)
+        extensions_capabilities.release_window_bindings(self._main_widget, keys)
         for key in keys:
             # per-tab 可见集合随作用域销毁清理；若被关闭的是当前投影标签，重置作用域
             self._tab_card_visibility.pop(key, None)

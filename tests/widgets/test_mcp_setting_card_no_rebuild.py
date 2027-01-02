@@ -21,6 +21,7 @@
 本测试锁定上述行为，防止回归。
 """
 
+from tests.mcp_settings_harness import bind_connections
 import sys
 import time
 from pathlib import Path
@@ -64,10 +65,7 @@ def _make_mcp_card():
     # 被测方法依赖的外部方法全部 mock
     card._get_servers = MagicMock(return_value=[])
     card._get_pm = MagicMock(return_value=MagicMock())
-    card._get_mcp_manager = MagicMock()
-    card._hot_connect = MagicMock()
-    card._hot_disconnect = MagicMock()
-    card._hot_disconnect_all = MagicMock()
+    card.clients = bind_connections(card, update=card._get_pm().update_mcp_server)
     card._refresh_status_dots = MagicMock()
     card._update_mcp_token_count = MagicMock()
     # _refresh 是我们要锁定「不被调用」的目标
@@ -81,7 +79,8 @@ class TestSingleServerSwitch:
     def test_debounced_switch_does_not_full_refresh(self):
         """开关单个服务器：不调用 _refresh，也不 emit serversChanged"""
         card = _make_mcp_card()
-        card._pending_server_switches = {"srv1": False}
+        card._pending_server_switches = {"srv1": (False, None)}
+        card._get_pm().apply_modes.return_value = [("srv1", "disconnect")]
         card._get_servers.return_value = [{"name": "srv1", "enabled": True}]
 
         card._do_debounced_switch()
@@ -89,7 +88,7 @@ class TestSingleServerSwitch:
         card._refresh.assert_not_called()
         card.serversChanged.emit.assert_not_called()
         # 行级更新仍应执行（热连接/断开 + token 估算）
-        card._hot_disconnect.assert_called_once_with("srv1")
+        card.clients.disconnect_server_background.assert_called_once_with("srv1")
         card._update_mcp_token_count.assert_called_once()
         # 自触发抑制标记已设置（带时间戳，3s 内有效），供热重载广播消费
         assert card._suppress_hot_reload_until > time.time()
@@ -97,14 +96,15 @@ class TestSingleServerSwitch:
     def test_debounced_switch_enable_does_not_full_refresh(self):
         """开启单个服务器：同样不触发全量刷新"""
         card = _make_mcp_card()
-        card._pending_server_switches = {"srv1": True}
-        card._get_servers.return_value = [{"name": "srv1", "enabled": False}]
+        card._pending_server_switches = {"srv1": (True, None)}
+        card._get_pm().apply_modes.return_value = [("srv1", "connect")]
+        card._get_servers.return_value = [{"name": "srv1", "enabled": True}]
 
         card._do_debounced_switch()
 
         card._refresh.assert_not_called()
         card.serversChanged.emit.assert_not_called()
-        card._hot_connect.assert_called_once()
+        card.clients.connect_server_background.assert_called_once()
 
 
 class TestGlobalSwitch:
@@ -120,7 +120,7 @@ class TestGlobalSwitch:
         card._refresh.assert_not_called()
         card.serversChanged.emit.assert_not_called()
         card.cfg.set.assert_called_once_with(card.cfg.mcp_enabled, False, save=True)
-        card._hot_disconnect_all.assert_called_once()
+        card.clients.disconnect_all_background.assert_called_once()
 
     def test_global_switch_on_does_not_full_refresh(self):
         card = _make_mcp_card()
@@ -137,7 +137,7 @@ class TestGlobalSwitch:
         card.serversChanged.emit.assert_not_called()
         card.cfg.set.assert_called_once_with(card.cfg.mcp_enabled, True, save=True)
         # 只热连接 enabled=True 的服务器
-        assert card._hot_connect.call_count == 1
+        assert card.clients.connect_server_background.call_count == 1
 
 
 class TestHotConnectResult:

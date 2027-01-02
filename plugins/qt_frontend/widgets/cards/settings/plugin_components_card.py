@@ -938,12 +938,11 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
 
     @staticmethod
     def _sync_component(row, pm, name, comp):
-        enabled = pm.is_component_enabled(name, comp)
-        row.set_checked_silent(enabled)
         tokens, count, visible_count = estimate_component_tokens(name, comp)
+        enabled, side_effect_only = pm.component_state(name, comp, count)
+        row.set_checked_silent(enabled)
         row.set_tokens(tokens, count, visible_count)
-        # 仅启用且没有任何已注册或停用工具时才是纯加载副作用，其他情况须保留恢复开关。
-        row.set_side_effect_only(comp == "tools" and enabled and not count and not pm.disabled_items(name, comp))
+        row.set_side_effect_only(side_effect_only)
         return enabled
 
     def _apply_state(self, section: PluginSectionWidget, entry: tuple, matched: Optional[List[str]], pm):
@@ -1092,11 +1091,11 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
 
     def _on_component_toggled(self, plugin_name: str, component: str, enabled: bool):
         try:
-            from ....dependencies import ui_control
-
             pm = self._pm()
-            if not pm.apply_component_toggle(plugin_name, component, enabled):
-                return  # 幂等（重建后的陈旧信号）
+            if not pm.submit_switch(
+                f"comp:{plugin_name}:{component}", enabled, components=self._components, defer=self._schedule_switch
+            ):
+                return
             # 停用后该组件不再进 prompt，token 汇总要跟着变
             tokens = estimate_component_tokens(plugin_name, component)[0]
             self._tokens += tokens if enabled else -tokens
@@ -1119,26 +1118,18 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
                 if not enabled:
                     self._reload_toggled_items(section, component, pm)
                     self._adjust_view_size()
-            self._defer_hot_reload(
-                ui_control.on_plugin_component_toggled,
-                plugin_name,
-                component,
-                enabled,
-                rebuild_items=(plugin_name, component),
-            )
         except Exception as e:
             logger.error(f"[PluginComponentsCard] 切换 {plugin_name}:{component} 失败: {e}")
 
     def _on_item_toggled(self, plugin_name: str, component: str, item_id: str, enabled: bool):
         """单个工具 / 智能体的开关"""
         try:
-            from ....dependencies import ui_control
-
-            pm = self._pm()
-            changed, enabling_parent = pm.apply_item_toggle(plugin_name, component, item_id, enabled)
-            if not changed:
-                return  # 幂等
-            if enabling_parent:
+            receipt = self._pm().submit_switch(
+                f"item:{plugin_name}:{component}:{item_id}", enabled, components=self._components, defer=self._schedule_switch
+            )
+            if not receipt:
+                return
+            if receipt["parent_enabled"]:
                 self._component_off -= 1
                 section = self._pool.get(plugin_name)
                 if section is not None:
@@ -1147,17 +1138,12 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
                         row.set_checked_silent(True)
             self._sig = self._signature()
             self._refresh_summary_text()
-            # 连带开启整类时，热重载后要恢复其他细项的真实状态。
-            self._defer_hot_reload(
-                ui_control.on_plugin_item_toggled,
-                plugin_name,
-                component,
-                item_id,
-                enabled,
-                rebuild_items=(plugin_name, component) if enabling_parent else None,
-            )
         except Exception as e:
             logger.error(f"[PluginComponentsCard] 切换细项 {plugin_name}:{component}:{item_id} 失败: {e}")
+
+    def _schedule_switch(self, finish, receipt):
+        target = (receipt["plugin"], receipt["component"]) if receipt["rebuild"] else None
+        self._defer_hot_reload(finish, rebuild_items=target)
 
     def _defer_hot_reload(self, fn, *args, rebuild_items=None):
         """把热重载挪到下一轮事件循环
@@ -1184,8 +1170,6 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             logger.error(f"[PluginComponentsCard] 热重载失败: {e}")
         finally:
             QApplication.restoreOverrideCursor()
-            # 重载后工具/智能体集合可能变了，两套缓存都要失效
-            self._pm().invalidate_item_index()
             invalidate_token_cache()
             if not sip.isdeleted(self):
                 self._refresh_after_reload(rebuild_items)

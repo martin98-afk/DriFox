@@ -141,11 +141,6 @@ class TeamConversationMixin(ConversationHost):
 
     def _handle_team_join(self, agent_name: str):
         """加入团队：--join=<agent> 直接指定，--join 由命令卡片枚举选择"""
-        agent_mgr = self.backend.agent_manager
-        if not agent_mgr:
-            _bottom_notice(self, InfoBar.error, "未就绪", "智能体管理器未初始化")
-            return
-
         if not agent_name:
             _bottom_notice(self, InfoBar.warning, "未指定角色", "请使用 --join=<agent> 指定子代理角色", duration=3000)
             return
@@ -155,86 +150,24 @@ class TeamConversationMixin(ConversationHost):
 
     def _do_join_team(self, agent_name: str):
         """实际执行加入团队（会话化：当前会话作为成员加入，成员身份 = session_id）"""
-        agent_mgr = self.backend.agent_manager
-        if not agent_mgr:
+        try:
+            receipt = self.backend.join_team_member(_mw_team_current_session_id(self), agent_name)
+        except ValueError as error:
+            _bottom_notice(self, InfoBar.warning, "无法加入团队", str(error), duration=5000)
             return
-        available_names = [a.name for a in agent_mgr.list_agents(include_hidden=False) if a.mode in ("subagent", "all")]
-        if agent_name not in available_names:
-            _bottom_notice(
-                self,
-                InfoBar.warning,
-                "未知智能体",
-                f"未找到: {agent_name}\n可用: {', '.join(available_names)}",
-                duration=5000,
-            )
+        except Exception as error:
+            _bottom_notice(self, InfoBar.error, "无法加入团队", str(error))
             return
-
-        # 切换智能体 + 注入 agent 工具权限(与 agent 命令路径一致)
+        agent_name = receipt["agent"]
+        self._team_run_id = receipt["run_id"]
+        self._team_name = receipt["name"]
+        self._team_agent_name = agent_name
         self._on_agent_changed(agent_name)
         self._apply_agent_command_permissions(agent_name)
-        tm = self._get_team_manager()
-        # 🆕 项目隔离：按当前标签页所属项目解析团队运行——同项目复用同一
-        # run，项目尚无团队（无成员归属的 run）时新建一个空团队运行。
-        project = str(self.__dict__.get("_current_project") or "")
-        # 临时对话页的工作目录是 tmp-sessions/{window_id}，不能写进团队级
-        # workdir（会污染整个团队的统一工作树）。
-        join_workdir = "" if self.__dict__.get("_is_temp_scope", False) else (self._resolve_project_workdir() or "")
-        run_id = tm.resolve_run_id_for_project(project, join_workdir)
-        if not run_id:
-            run_id = tm.get_team_run_id()
-        self._team_run_id = run_id
-        # 🛡️ M1'：按 run_id 粒度读模板名，多团队并存下不再被顶层 template
-        # 单槽的最新一次写入覆盖（A 团队成员 /team --join 时不会拿到
-        # B 团队的模板名）。未命中时用项目名兜底（新建团队槽 name=项目名），
-        # 再退 "default" 兼容老数据。
-        self._team_name = (tm.get_template_for_run_id(run_id) or {}).get("name") or project or "default"
-        # 🛡️ M1：手动 join 路径也透传 run_id / team_label 到 TeamManager，
-        # 让成员记录带上团队归属（多团队分组、跨团队拦截的前置条件）。
-        team_label = tm.get_team_label_by_run(run_id)
-        if not team_label or team_label == run_id:
-            team_label = self._team_name
-        # 🛡️ B1：self._team_agent_name 必须与 agent_name 同步（界面投影）
-        self._team_agent_name = agent_name
-
-        # 会话级团队身份：写当前绑定会话 metadata + 落库（切回/重载仍识别成员身份）
-        session = None
-        try:
-            session = self.session_manager.get_current_session() if self.session_manager else None
-        except Exception:  # noqa: BLE001
-            session = None
-        member_id = _mw_team_member_id(self)
-        if session is not None:
-            try:
-                from ...dependencies import tools_team_members
-
-                tools_team_members.set_session_team_meta(session, run_id=run_id, name=team_label, agent=agent_name)
-                self._persist_session_team_meta(session, run_id=run_id, team_name=team_label, agent_name=agent_name)
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"[_do_join_team] 写入会话团队身份失败: {e}")
-
-        tm.join_team(
-            window_id=member_id,
-            agent_name=agent_name,
-            run_id=run_id,
-            team_label=team_label,
-        )
-        # 应用团队级统一项目（若已设置）：手动加入团队后与团队共享同一项目。
-        team_project = ""
-        join_run_id = getattr(self, "_team_run_id", "") or ""
-        join_team_name = getattr(self, "_team_name", "") or tm.DEFAULT_TEAM
-        if join_run_id:
-            team_project = tm.get_project_for_run_id(join_run_id, team_name=join_team_name)
-        if not team_project:
-            team_project = tm.get_team_project(team_name=join_team_name)
-        if team_project:
-            self._apply_team_project(team_project)
-        # 应用团队级统一工作目录/工作树（若已设置）：与团队共享同一工作树
-        if join_run_id:
-            team_workdir = tm.get_team_workdir(join_run_id, team_name=join_team_name)
-        else:
-            team_workdir = tm.get_team_workdir(team_name=join_team_name)
-        if team_workdir:
-            self._apply_team_workdir(team_workdir)
+        if receipt["project"]:
+            self._apply_team_project(receipt["project"])
+        if receipt["workdir"]:
+            self._apply_team_workdir(receipt["workdir"])
         self._refresh_team_ui(agent_name)
 
         # 同步活跃会话集合（触发失效成员清理）
@@ -357,32 +290,18 @@ class TeamConversationMixin(ConversationHost):
 
     def _handle_team_load(self, name: str, *, confirmed_roles: tuple[str, ...] | None = None):
         """命令入口自行确认。团队面板已展示成员，须核对确认时的角色，避免模板热更新后误建。"""
-        from ...dependencies import templates as _templates_service
-        from ...dependencies import tools_template_types
-
+        sid = _mw_team_current_session_id(self)
         try:
-            tm = _templates_service()
-            template = tm.load(name)
-        except tools_template_types.TemplateError as e:
-            _bottom_notice(self, InfoBar.error, "加载失败", str(e), duration=5000)
+            preview = self.backend.team_template_action("preview", None, name=name)
+        except Exception as error:
+            _bottom_notice(self, InfoBar.error, "加载失败", str(error), duration=5000)
             return
-
-        # 校验 agent_name 在系统中存在
-        agent_mgr = self.backend.agent_manager
-        if not agent_mgr:
+        if not preview["ready"]:
             _bottom_notice(self, InfoBar.error, "未就绪", "智能体管理器未初始化", duration=3000)
             return
-        available_names = [a.name for a in agent_mgr.list_agents(include_hidden=False) if a.mode in ("subagent", "all")]
-        missing = template.validate_agent_names(available_names)
-        if missing:
-            # 🆕 缺失角色不再弹 InfoBar 报错 → 抛 CommandNeedDegrade 降级到
-            # prompt 注入补全流程：由 _execute_command 捕获后 select_prompt 按
-            # --load= 参数匹配 `<!-- section:load_missing -->` 段（详见
-            # `plugins/system-commands/commands/team.md`），AI 走补全流程。
-
+        if missing := preview["missing"]:
             raise command_parser.CommandNeedDegrade("team", f"--load={name} 缺失角色: {', '.join(missing)}")
-
-        agents_needed = [a.agent_name for a in template.agents]
+        agents_needed = [role["agent_name"] for role in preview["roles"]]
         needed_count = len(agents_needed)
 
         if confirmed_roles is not None:
@@ -397,7 +316,7 @@ class TeamConversationMixin(ConversationHost):
                 _confirmed[0] = True
 
             # 角色列表拼接展示（agent_name 为短英文名，单行拼接避免逐行列表超出弹框固定高度）
-            role_names = "、".join(a.agent_name for a in template.agents)
+            role_names = "、".join(agents_needed)
             _dialog = ConfirmDialog(
                 title="加载团队模板",
                 content=(
@@ -417,71 +336,23 @@ class TeamConversationMixin(ConversationHost):
             if not _confirmed[0]:
                 return
 
-        # 方案 A：开始一次团队运行（force=True 强制生成新 run_id），
-        # 每次新建团队对话都是独立运行，不复用旧 run_id，与一键恢复路径
-        # force=True 语义对齐；本次模板加载的所有新窗口共享同一 run_id，
-        # 团队会话自动保存时落库。
-        # 🛡️ M1：捕获返回值 new_run_id，批量透传给后续 _spawn_team_members，
-        # 保证一次 /team --load 创建的所有成员共享同一团队归属（多团队分组）。
-        # 🛡️ M1'：必须在 set_template_for_run_id 之前——后者按 run_id 粒度
-        # 写入 templates_by_run_id[run_id]，需要先有 run_id。
-        tm_mgr = self._get_team_manager()
-        new_run_id = tm_mgr.start_team_run(force=True)
-        # 记录团队模板上下文（供 SessionStart hook 注入团队描述 + 各成员角色描述）
-        # 🛡️ M1'：按 run_id 粒度写入 templates_by_run_id[run_id]，避免
-        # 多次 /team --load=不同模板 时顶层 template 单槽互相覆盖（A 团队
-        # 成员窗口 _team_name 变成 B 的模板名）。
-        tm_mgr.set_template_for_run_id(
-            {
-                "name": template.template_name,
-                "description": template.description,
-                "agents": [{"agent_name": a.agent_name, "description": a.description} for a in template.agents],
-            },
-            run_id=new_run_id,
+        if not sid or sid != _mw_team_current_session_id(self):
+            raise ValueError("对话已切换，请重新确认团队操作。")
+        model = {}
+        if target := self._team_member_model_selection():
+            cid, selected = target
+            model = {"config_id": cid, "model_name": selected,
+                     "provider_name": (self._valid_configs.get(cid) or {}).get("provider_name", "")}
+        receipt = self.backend.team_template_action(
+            "load", None, sid=sid, name=name, confirmed_roles=agents_needed, model=model,
         )
-
-        # 🐛 构建团队默认项目继承：团队级项目是持久化的（team.json 顶层，
-        # 任一成员切项目即写入）。若不在此重置，新团队会沿用上次构建残留的
-        # 旧项目，而不是继承「执行本次 /team --load 的那个标签页」的项目。
-        # 修复：开新团队时无条件把团队级项目重置为源标签页当前项目，使本次
-        # 所有新成员窗口（_spawn_team_member_window）在 _apply_team_project
-        # 时共享同一项目。
-        src_project = self.__dict__.get("_current_project") or ""
-        if src_project:
-            # #5a-fix Plan C：按 run_id 粒度重置本次新团队的项目，避免与之前
-            # 团队残留的 DEFAULT_TEAM.project 互相覆盖（bug：之前团队框
-            # header icon 被新团队项目覆盖）
-            tm_mgr.set_project_for_run_id(src_project, new_run_id)
-
-        # 🐛 构建团队默认工作目录继承：团队 workdir 与团队级项目同理按 run_id
-        # 粒度存储（workdirs_by_run_id[run_id]，与 projects_by_run_id 平级），
-        # 若不在此重置，新团队会沿用上次构建残留的旧工作目录，导致新成员窗口
-        # 左上角分支标签显示旧工作目录（其他项目/worktree）的分支，而非当前
-        # 团队项目。修复：开新团队时把本次 run_id 的团队工作目录重置为源标签页
-        # 当前工作目录，使本次所有新成员窗口在 _apply_team_workdir 时共享同一
-        # 工作树。带 run_id 写入后不再污染顶层/其他 run_id 槽位。
-        # 临时对话页的工作目录是 tmp-sessions/{window_id}，不能写进团队级
-        # workdir（会污染整个团队的统一工作树）；与 _do_join_team 同款守卫。
-        src_workdir = "" if self.__dict__.get("_is_temp_scope", False) else (self._resolve_project_workdir() or "")
-        tm_mgr.set_team_workdir(src_workdir, run_id=new_run_id)
-
-        # 为模板的每个角色新建一个全新空白窗口（复用公共创建链路：
-        # 会话创建时同步登记成员身份）。
-        # 注意：这是"开新团队"路径，run_id 已在上方 force 生成，
-        # _spawn_team_member_window 内部 get_team_run_id() 取到的即新 run_id。
-        # 🛡️ M1：透传 run_id + 模板名作为 team_label（多团队并存时按 label
-        # 分组展示）；team_label 优先用 template.template_name，无则回退
-        # 当前 TeamManager 推断值（get_team_label 会取 template["name"]）。
-        team_label = template.template_name or tm_mgr.get_team_label()
-        created = self._spawn_team_members(
-            agents_needed,
-            run_id=new_run_id,
-            team_label=team_label,
-            keep_current_active=confirmed_roles is not None,
-            origin_session=_mw_team_current_session_id(self),
-        )
+        if not receipt.get("first"):
+            raise ValueError("团队未就绪，请重新选择团队。")
+        self._sync_active_windows_to_team_manager()
         if confirmed_roles is not None:
-            return new_run_id, created
+            return receipt["run_id"], receipt["count"]
+        if sid == _mw_team_current_session_id(self) and (shell := TabManagerWindow.get_instance()):
+            shell._bind_session(receipt["first"])
 
     def _apply_model_selection_to_window(self, win, model_name: str = "", provider_name: str = "", config_id: str = ""):
         """把模型选择应用到团队新窗口（构建继承 / 恢复还原）。
@@ -1254,7 +1125,8 @@ class TeamConversationMixin(ConversationHost):
                 self._team_fs_watcher.removePath(p)
             except Exception:
                 pass
-        self._team_watch_paths.clear()
+        if hasattr(self, "_team_watch_paths"):
+            self._team_watch_paths.clear()
 
     def _snapshot_mail_ids(self, member_id=None) -> set:
         """扫描某成员会话邮箱目录的邮件 id 集合（F1 P0-1）。
@@ -1864,12 +1736,11 @@ class TeamConversationMixin(ConversationHost):
         self._clear_input_area()
 
         # 检查 AgentManager 中是否存在该智能体
-        agent_mgr = self.backend.agent_manager
-        if not agent_mgr:
+        if not self.backend.agents_ready:
             _bottom_notice(self, InfoBar.error, "未就绪", "智能体管理器未初始化")
             return
 
-        available_agents = [a.name for a in agent_mgr.list_agents(include_hidden=True)]
+        available_agents = self.backend.task_roles() or []
         if agent_name not in available_agents:
             _bottom_notice(
                 self,

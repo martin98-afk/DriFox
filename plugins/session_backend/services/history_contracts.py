@@ -222,3 +222,34 @@ def rename_legacy_archive(file_path, title):
         return True
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def hover_summary(sid, *, activity_project, current_project, live_title, fallback_title, fixed_title):
+    """Compose an activity preview strictly from the subscribed lightweight record."""
+    from ..core.conversation.chat_session import is_default_title
+    from ..dependencies import session_preview, shared_history
+
+    try:
+        record = shared_history().frontend_session_hover(sid) or {} if sid else {}
+    except Exception:
+        record = {}
+    stored = str(record.get("project") or "").strip()
+    project = activity_project or stored or current_project
+    directory = str(record.get("worktree_path") or "").strip() if project == stored else ""
+    desc = str(record.get("preview") or "").strip()
+    title = fallback_title
+    if sid and not fixed_title:
+        for value in (live_title, record.get("title"), fallback_title):
+            candidate = str(value or "").strip()
+            if candidate and candidate not in ("对话", "新对话") and not is_default_title(candidate):
+                title = candidate
+                break
+        else:
+            title = desc.splitlines()[0][:64] if desc else "新对话"
+        if title == desc:
+            desc = ""
+    trigger = str(record.get("last_user_ts") or record.get("last_time") or "")
+    return {
+        "project": project, "workdir": directory, "title": title, "desc": desc,
+        "time": session_preview.format_relative_time(trigger) if trigger else "",
+    }

@@ -783,7 +783,7 @@ class TestLoadConfirmationDialog:
         dialog.return_value.confirmed.connect.assert_called_once()
         dialog.return_value.exec_.assert_called_once()
         manager.start_team_run.assert_not_called()
-        win._spawn_team_members.assert_not_called()
+        win.backend.create_team_member.assert_not_called()
 
 
 class TestTemplateJoinDelayConstant:
@@ -799,7 +799,7 @@ class TestTemplateJoinDelayConstant:
 
     def test_handle_team_load_uses_constant_not_magic_number(self):
         """成员会话直接创建，不能重新引入旧窗口的 300ms 延迟。"""
-        assert "_spawn_team_members" in window_calls("_handle_team_load")
+        assert "team_template_action" in window_calls("_handle_team_load")
         assert "_create_team_member_session" in window_calls("_spawn_team_members")
         assert not re.search(r"\b300\b", ast.unparse(method_node("_spawn_team_members")))
 
@@ -1101,7 +1101,7 @@ class TestLoadMissingDegradation:
         notice.assert_not_called()
         dialog.assert_not_called()
         manager.start_team_run.assert_not_called()
-        win._spawn_team_members.assert_not_called()
+        win.backend.create_team_member.assert_not_called()
 
     def test_command_need_degrade_exception_exists(self):
         """`plugins/session_backend/core/commands/command_manager.py` 必须定义 `CommandNeedDegrade` 异常类。"""
@@ -1148,9 +1148,9 @@ class TestLoadMissingDegradation:
         dialog.return_value.confirmed.connect.assert_called_once()
         dialog.return_value.exec_.assert_called_once()
         manager.start_team_run.assert_called_once_with(force=True)
-        win._spawn_team_members.assert_called_once_with(
-            ["build", "review"], run_id="new-run", team_label="demo", keep_current_active=False, origin_session="source"
-        )
+        calls = win.backend.create_team_member.call_args_list
+        assert [c.args[0] for c in calls] == ["build", "review"]
+        assert all(c.kwargs["run_id"] == "new-run" and c.kwargs["team_label"] == "demo" for c in calls)
 
     def test_handle_team_load_resets_team_project_from_source_tab(self, monkeypatch):
         """先启动 run、再写源项目，创建成员时项目必须已经可读。"""
@@ -1159,11 +1159,13 @@ class TestLoadMissingDegradation:
         install_template(monkeypatch, "build")
         win = team_window(monkeypatch, manager)
         manager.set_project_for_run_id.side_effect = lambda *a: manager.start_team_run.assert_called_once()
-        win._spawn_team_members.side_effect = lambda *a, **k: manager.set_project_for_run_id.assert_called_once_with(
-            win._current_project, k["run_id"]
-        )
+        def create(*args, **kwargs):
+            manager.set_project_for_run_id.assert_called_once_with(win._current_project, kwargs["run_id"])
+            return Mock(session_id="created")
+
+        win.backend.create_team_member.side_effect = create
         win._handle_team_load("demo", confirmed_roles=("build",))
-        win._spawn_team_members.assert_called_once()
+        win.backend.create_team_member.assert_called_once()
         manager.set_project_for_run_id.assert_called_once_with("项目A", "new-run")
 
     def test_execute_command_catches_degrade_and_injects_prompt(self, monkeypatch):
@@ -1179,7 +1181,9 @@ class TestLoadMissingDegradation:
         win.session_manager = Mock(get_current_session=Mock(return_value=session))
         commands = Mock()
         commands.select_prompt.return_value = "请补全缺失角色"
-        monkeypatch.setattr(dependencies, "engine_commands", lambda: commands)
+        from plugins.session_backend.core.commands.command_manager import CommandManager
+
+        monkeypatch.setattr(CommandManager, "get_instance", staticmethod(lambda: commands))
         assert OpenAIChatToolWindow._execute_command(win, "team", "--load=demo") is False
         commands.select_prompt.assert_called_once_with("team", "--load=demo 缺失角色: analyst")
         assert session.metadata["_pending_command"] == {
@@ -1334,7 +1338,7 @@ class TestHistorySessionRestoreRegistersTeamMember:
 
     def test_team_branch_calls_join_watcher_sync(self, monkeypatch):
         """从会话切换入口恢复经清理的团队信息，缺失会话 id 时禁止注册。"""
-        from plugins.qt_frontend import dependencies
+        from plugins.session_backend.services import team_identity as dependencies
 
         switch_src = ast.unparse(method_node("_switch_to_session_by_id"))
         assert "self._sync_team_markers_from_record(session_record)" in switch_src
@@ -1348,6 +1352,9 @@ class TestHistorySessionRestoreRegistersTeamMember:
         inst._start_team_watcher.assert_not_called()
         inst._sync_active_windows_to_team_manager.assert_not_called()
 
+        inst.history_manager.peek_session_record.return_value = dict(
+            session_id="member", team_run_id="run-1", agent_name="review", team_name="demo"
+        )
         inst._sync_team_markers_from_record(dict(record, session_id=" member "))
         manager.join_team.assert_called_once_with(
             window_id="member", agent_name="review", run_id="run-1", team_label="demo"
@@ -1416,6 +1423,9 @@ class TestHistorySessionRestoreRegistersTeamMember:
         """行为级：恢复团队会话 → 会话被登记为成员（成员 id = session_id）+ watcher/同步被调用。"""
         mw, tm_mod = self._isolate_main_widget_deps(monkeypatch, tmp_path)
         inst = self._make_window_stub()
+        inst.history_manager.peek_session_record.return_value = dict(
+            session_id="sess_restore_001", team_run_id="team-run-001", agent_name="build", team_name="default"
+        )
         inst._sync_team_markers_from_record(
             {
                 "session_id": "sess_restore_001",

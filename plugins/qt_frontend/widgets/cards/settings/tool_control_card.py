@@ -854,13 +854,12 @@ class ToolControlCardFrame(SystemCardFrame):
         # 占位项:默认显示"用户自定义"(无 agent 覆盖),作为动作入口
         self._template_combo.addItem("用户自定义", userData="")
         try:
-            from ....dependencies import agents as _agents_service
+            from ....dependencies import agent_presets
 
-            agents = _agents_service().list_agents()
+            agents = agent_presets()
         except Exception:
             agents = []
-        for agent in agents:
-            name = getattr(agent, "name", "") or ""
+        for name in agents:
             if name:
                 self._template_combo.addItem(name, get_icon("设置-subagent"), userData=name)
 
@@ -876,23 +875,23 @@ class ToolControlCardFrame(SystemCardFrame):
         from ....qt.info_bar import InfoBar, InfoBarPosition
 
         try:
-            from ....dependencies import agents as _agents_service
+            from ....dependencies import agent_presets
 
-            agent = _agents_service().get_agent(name)
+            agent = agent_presets(name)
             if agent is None:
                 # 占位/无效:复位下拉 + 隐藏恢复,不触发 apply
                 self._on_agent_changed("")
                 return
             self._controller.apply_agent(
-                agent.name,
-                agent_tools=getattr(agent, "tools", None),
-                agent_permission=dict(getattr(agent, "permission", {}) or {}),
+                agent["name"],
+                agent_tools=agent["tools"],
+                agent_permission=agent["permission"],
             )
             # apply_agent 已同步 emit activeAgentChanged → _on_agent_changed 会
             # 把下拉当前项设为该 agent 并显示恢复;此处不再复位下拉。
             InfoBar.success(
                 title="",
-                content=f"已套用 {agent.name} 预设",
+                content=f"已套用 {agent['name']} 预设",
                 parent=self.window(),
                 duration=2000,
                 position=InfoBarPosition.BOTTOM,

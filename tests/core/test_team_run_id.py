@@ -124,10 +124,9 @@ class TestTeamRunInjectPoints:
         old_run = fresh_tm.start_team_run(force=True)
         install_template(monkeypatch, "build", "review")
         win = team_window(monkeypatch, fresh_tm)
-        win._spawn_team_members = Mock(wraps=MethodType(OpenAIChatToolWindow._spawn_team_members, win))
         sessions = connect_member_service(win, "session-1", "session-2")
         run_id, count = win._handle_team_load("demo", confirmed_roles=("build", "review"))
-        win._spawn_team_members.assert_called_once()
+        win._spawn_team_members.assert_not_called()
         assert count == len(sessions) == win.backend.create_team_member.call_count
         assert run_id and run_id != old_run and fresh_tm.get_team_run_id() == run_id
         for session, role in zip(sessions, ("build", "review"), strict=True):
@@ -152,6 +151,7 @@ class TestTeamRunInjectPoints:
         manager.get_team_run_id.return_value = "existing-run"
         manager.get_template_for_run_id.return_value = {"name": "demo"}
         win = team_window(monkeypatch, manager)
+        manager.get_project_for_run_id.return_value = win._current_project
         win._do_join_team("review")
         expected = matched or "existing-run"
         assert win._team_run_id == expected

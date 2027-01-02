@@ -80,6 +80,10 @@ def register(services):
     services.provide("event_bus", _event_bus)
     services.provide("settings", _settings)
     services.provide("usage", _usage)
+    publish_module(
+        "provider_usage", ".provider_usage", "supports_balance", "request_balance", "request_plan",
+        "invalidate", "release", "subscribe_balance", "subscribe_plan",
+    )
     publish_module("ca_bundle", "..utils.ca_bundle", "ensure_ca_bundle")
     publish_module(
         "desktop_process",
@@ -102,6 +106,14 @@ def register(services):
         "renderer_probe_enabled",
         "record_renderer_terminated",
         "record_renderer_pid_change",
+    )
+    publish_module(
+        "theme_options",
+        "..utils.config",
+        "DEFAULT_DARK_THEME",
+        "DEFAULT_LIGHT_THEME",
+        "motion_override",
+        "update_theme_options",
     )
     publish_module(
         "configuration",
@@ -148,6 +160,10 @@ def register(services):
     publish_module("file_transaction", "..utils.file_transaction", "exclusive", "replace_bytes")
     publish_module("frontend_compat", "..utils.frontend_compat", "evaluate", "pyqt5_directory")
     publish_module(
+        "edit_review", "..utils.edit_review", "cleanup", "read_pair", "diff_sources", "review_changes",
+        "file_state", "preview", "preview_state", "backup_info", "toggle_change", "release_pin",
+    )
+    publish_module(
         "file_operation_recorder",
         "..utils.file_operation_recorder",
         "FileOperationRecorder",
@@ -162,6 +178,9 @@ def register(services):
     )
     publish_module("git_worktree", "..utils.git_worktree", "GitWorktreeDetector", "WorktreeInfo", run_git="_run_git")
     publish_module(
+        "sdk_preload", "..utils.http_client", "preload_openai_resources"
+    )
+    publish_module(
         "http_client", "..utils.http_client", "build_openai_client", "chat_completion_text", "preload_openai_resources"
     )
     publish_module(
@@ -170,6 +189,7 @@ def register(services):
         "BUILTIN_AVATAR_DRIFOX",
         "BUILTIN_AVATAR_PREFIX",
         "MessageIdentity",
+        "stamp_missing",
         "clear_cache",
         "resolve_for_message",
         "resolve_identity",
@@ -228,6 +248,11 @@ def register(services):
     publish_module("safe_mode", "..utils.safe_mode", "SAFE_MODE_FLAG", "is_safe_mode")
     publish_module("scene_pixmap_cache", "..infra.scene_pixmap_cache", "scene_pixmap_cache")
     publish_module(
+        "secret_preferences", "..utils.secret_preferences", "MODE_KEYRING", "MODE_NONE", "MODE_PASSWORD",
+        "available", "has_password", "claim_unlock_prompt", "unlock", "switch_mode", "change_password",
+        "forget_password", "reset_after_confirmation", "purge_removed_provider",
+    )
+    publish_module(
         "secret_store",
         "..utils.secret_store",
         "MASTER_PASSWORD_ACCOUNT",
@@ -255,7 +280,8 @@ def register(services):
     )
     publish_module("startup_probe", "..utils._startup_probe", "dump", "footprint_mb", "mark", "trace_enabled")
     publish_module("state", "..utils.app_state", "get", "set")
-    publish_module("terminal_launcher", "..utils.terminal_launcher", "launch_in_terminal")
+    publish_module("temporary_pages", "..utils.temporary_pages", "open_page", "register", "release", "cleanup_orphans")
+    publish_module("terminal_launcher", "..utils.terminal_launcher", "launch_in_terminal", "confirm_install")
     publish_module(
         "tokens",
         "..infra.token_estimator",
@@ -269,6 +295,10 @@ def register(services):
         "per_message_tokens",
         "resolve_calibration",
         get_model_token_ratio="_get_model_token_ratio",
+    )
+    publish_module(
+        "desktop_updates", "..utils.desktop_updates", "preferences", "set_mode", "save_address", "test_address",
+        "check", "pick_asset", "compare_versions", "is_prerelease",
     )
     publish_module(
         "update_proxy",
