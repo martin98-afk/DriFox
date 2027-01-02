@@ -126,7 +126,6 @@ class TestInstanceAttributes:
             ("_is_streaming", "False"),
             ("_ai_state", "'idle'"),
             ("_card_manager", "CardManager.get_instance()"),
-            ("_team_fs_watcher", "QFileSystemWatcher(self)"),
         ],
     )
     def test_initial_assignment(self, attr, value):
@@ -362,7 +361,7 @@ class TestTeamCommands:
         if event != "rollback":
             host._finalize_single_team_mail.assert_called_once()
 
-    def test_handle_team_leave_stops_watcher_then_leaves(self, host, monkeypatch):
+    def test_handle_team_leave_does_not_manage_mail_watcher(self, host, monkeypatch):
         module = method_module("_handle_team_leave")
         monkeypatch.setattr(
             module, "base_settings", lambda: SimpleNamespace(llm_primary_agent=SimpleNamespace(value="build"))
@@ -371,7 +370,7 @@ class TestTeamCommands:
         host._stop_team_watcher = events.stop
         host._get_team_manager.return_value.leave_team = events.leave
         OpenAIChatToolWindow._handle_team_leave(host, silent=True)
-        assert events.mock_calls == [call.stop(), call.leave("member", save_now=True)]
+        assert events.mock_calls == [call.leave("member", save_now=True)]
         assert host._team_run_id == ""
 
     def test_handle_team_templates_lists_available(self, host):

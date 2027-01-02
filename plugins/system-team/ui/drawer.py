@@ -27,41 +27,8 @@ from drifox_zero.sdk import stable_text_hue as _stable_text_hue
 from drifox_zero.sdk import Member, TeamMemberTray
 
 
-def _team_reader():
-    from drifox_zero.sdk import caps_for
-
-    reader = caps_for("team.read", surface="ui")
-    return reader() if reader else None
-
-
 def session_id(window):
-    manager = getattr(window, "session_manager", None)
-    session = manager.get_current_session() if manager else None
-    return getattr(session, "session_id", "") or ""
-
-
-def _permission_reader():
-    try:
-        from collections.abc import Mapping
-
-        from drifox_zero.sdk import pool_for
-
-        pool = pool_for(surface="ui") if callable(pool_for) else None
-        key = "service.fox-runtime:permissions"
-        if isinstance(pool, Mapping) and key in pool:
-            return pool[key]
-    except Exception:
-        pass
-    return None
-
-
-def _member_detail(reader, sid):
-    try:
-        if reader and (row := reader(sid)):
-            return f"最近一次 Fox 运行 · 许可 {row['approved']} 次 · 拒绝 {row['denied']} 次"
-    except Exception:
-        pass
-    return ""
+    return getattr(window, "_current_session_id", "") or ""
 
 
 def button(parent, text, action):
@@ -74,6 +41,7 @@ def button(parent, text, action):
 class MemberDrawer(TeamMemberTray):
     def __init__(self, controller):
         super().__init__(controller.host)
+        self.controller = controller
         host = controller.host
         self.selected.connect(host._select_team_member)
         self.menuRequested.connect(host._show_team_member_menu)
@@ -88,15 +56,12 @@ class MemberDrawer(TeamMemberTray):
         self.progress.hide()
         self.layout().addWidget(self.progress)
         self._room = 0
-        self._version = None
-        self._read = None
         self._updates = QTimer(self)
         self._updates.setInterval(1000)
         self._updates.timeout.connect(self._progress)
 
     def bind(self, team_id, members, current, collapsed):
         if team_id != self.team_id:
-            self._version = None
             self.progress.clear()
             self.progress.hide()
         super().bind(team_id, members, current, collapsed)
@@ -115,22 +80,9 @@ class MemberDrawer(TeamMemberTray):
     def _progress(self):
         if not self.current:
             return
-        try:
-            if self._read is None:
-                from drifox_zero.sdk import caps_for
-
-                factory = caps_for("team.read", plugin="system-team", surface="ui")
-                if not factory:
-                    return
-                self._read = factory()
-            counts = self._read.get_team_progress(self.current, self._version)
-            if not counts or counts["run_id"] != self.team_id:
-                return
-        except Exception:
-            self._read = self._version = None
-            self.progress.hide()
+        counts = self.controller._view(self.current).get("progress")
+        if not counts or counts["run_id"] != self.team_id:
             return
-        self._version = counts["version"]
         total, done, blocked = counts["total"], counts["completed"], counts["blocked"]
         text = f"已完成 {done}/{total}" if total else ""
         if blocked:
@@ -468,65 +420,52 @@ class TeamDrawers:
         self.host = host
         self.members = self.origin = None
 
-    @staticmethod
-    def _member_run_id(sid: str) -> str:
-        """会话的团队运行 id（成员表权威；空=非成员）。"""
-        if not sid:
-            return ""
-        try:
-            tm = _team_reader()
-            return (tm.get_member_run_id(sid) or "") if tm is not None and tm.is_team_member(sid) else ""
-        except Exception:
-            return ""
+        self._sid, self._snapshot, self._pending, self._epoch = "", {}, "", object()
+        self._refresh = QTimer(host)
+        self._refresh.setInterval(750)
+        self._refresh.timeout.connect(self._tick)
 
-    def _session_states(self) -> dict[str, str]:
-        """一次抽屉刷新只读取一次活动表，前台会话的即时状态优先。"""
-        from drifox_zero.sdk import caps_for
+    def _tick(self):
+        current = self.host.get_current_window()
+        if current is not None and (sid := session_id(current)) == self._sid:
+            self._refresh_view(current, sid)
+    def _view(self, sid):
+        return self._snapshot if sid == self._sid else {}
 
-        try:
-            activity = caps_for("conversation.activity", surface="ui")
-            states = dict(activity["states"]()) if activity else {}
-        except Exception:
-            states = {}
-        cur = self.host.get_current_window()
-        state = getattr(cur, "_ai_state", "idle") or "idle"
-        if state != "idle" and (sid := session_id(cur)):
-            states[sid] = state
-        return states
+    def _refresh_view(self, current, sid):
+        if not sid or self._pending == sid or not hasattr(current.backend, "query_team_view"):
+            return
+        self._pending = sid
+        epoch = self._epoch
 
-    def _member_rows(self, rid: str):
-        """把当前 run 的成员（session_id）投影成 TeamMemberTray 的 Member 元组。"""
-        try:
-            manager = _team_reader()
-            records = manager.get_members(run_id=rid) if manager else None
-        except Exception:
-            return ()
-        if not records:
-            return ()
-        states = self._session_states()
+        def settled(snapshot, error):
+            if self._epoch is not epoch or self._sid != sid:
+                return
+            self._pending = ""
+            if error is None and snapshot is not None and snapshot != self._snapshot:
+                self._snapshot = snapshot
+                self.host._sync_team_tray()
+
+        current.backend.query_team_view(sid, settled)
+
+    def _member_run_id(self, sid):
+        return self._view(sid).get("run_id", "")
+
+    def _member_rows(self, run):
+        records = run.get("members", ())
+        states = run.get("states", {})
         counts = Counter(str(m.get("agent_name") or "") for m in records)
         members = []
-        reader = _permission_reader() if hasattr(Member, "detail") else None
         for m in sorted(records, key=lambda x: str(x.get("agent_name") or "") != "leader"):
             role = str(m.get("agent_name") or "")
             mid = str(m.get("window_id") or "")
-            if not role or not mid:
-                continue
-            name = role if counts[role] == 1 else f"{role} · {mid[:6]}"
-            state = states.get(mid, "idle")
-            fields = {}
-            if detail := _member_detail(reader, mid):
-                fields["detail"] = detail
-            if callable(Member):
-                members.append(Member(window_id=mid, role=role, name=name, state=state, **fields))
+            if role and mid:
+                name = role if counts[role] == 1 else f"{role} · {mid[:6]}"
+                members.append(Member(window_id=mid, role=role, name=name, state=states.get(mid, "idle")))
         return tuple(members)
 
-    def _origin_session(self, rid: str) -> str:
-        try:
-            manager = _team_reader()
-            return str(manager.origin_session(rid) or "") if manager is not None else ""
-        except Exception:
-            return ""
+    def _origin_session(self, rid):
+        return self._snapshot.get("runs", {}).get(rid, {}).get("origin", "")
 
     def return_action(self, rid):
         sid = self._origin_session(rid)
@@ -556,22 +495,18 @@ class TeamDrawers:
         """从发起会话进入团队（切到 leader 会话）。"""
         if not rid:
             return False
-        manager = _team_reader()
         current = self.host.get_current_window()
         cur_sid = session_id(current)
         if self._member_run_id(cur_sid) == rid:
             self.host._show_conversation_view()
             return True
-        if not manager or not cur_sid or manager.origin_session(rid) != cur_sid or self._member_run_id(cur_sid):
+        run = self._view(cur_sid).get("runs", {}).get(rid, {})
+        if not cur_sid or run.get("origin") != cur_sid or self._member_run_id(cur_sid):
             return False
-        leader = ""
-        try:
-            members = [str(m["window_id"]) for m in manager.get_members(run_id=rid) or [] if m.get("window_id")]
-            leader = str(manager.get_leader_window_id(run_id=rid) or "")
-            if leader not in members:
-                leader = members[0] if members else ""
-        except Exception:
-            leader = ""
+        members = [str(m["window_id"]) for m in run.get("members", ())]
+        leader = run.get("leader")
+        if leader not in members:
+            leader = members[0] if members else ""
         if not leader:
             return False
         try:
@@ -601,47 +536,36 @@ class TeamDrawers:
     def resolve(self, current):
         host = self.host
         cur_sid = session_id(current)
-        rid = self._member_run_id(cur_sid)
+        changed = cur_sid != self._sid
+        if changed:
+            self._sid, self._snapshot, self._pending, self._epoch = cur_sid, {}, "", object()
+        if cur_sid and (changed or not self._refresh.isActive()):
+            self._refresh.start()
+            self._refresh_view(current, cur_sid)
+        view = self._view(cur_sid)
+        rid = view.get("run_id", "")
         if rid:
             if self.members is None or sip.isdeleted(self.members):
                 self.members = MemberDrawer(self)
             tray = self.members
-            rows = self._member_rows(rid)
+            run = view.get("runs", {}).get(rid, {})
+            rows = self._member_rows(run)
             if not rows:
                 return None
-            try:
-                manager = _team_reader()
-                tray.pinned_window_id = manager.get_leader_window_id(run_id=rid) if manager else ""
-                tray.can_return = bool(manager and manager.origin_session(rid))
-            except Exception:
-                tray.pinned_window_id = ""
-                tray.can_return = False
+            tray.pinned_window_id = run.get("leader", "")
+            tray.can_return = bool(run.get("origin"))
             tray.recipient = next((m.name for m in rows if m.window_id == cur_sid), rows[0].name)
             tray.bind(rid, rows, cur_sid, host._tab_panel.team_collapsed(rid))
             if tray.parentWidget() is current._composer_tray:
                 current._composer_tray._sync_visibility()
             return tray
-        # 发起会话（非成员）：展示本会话发起的团队列表
-        try:
-            manager = _team_reader()
-            if manager is None:
-                return None
-            links = manager.origin_runs(cur_sid)
-        except Exception:
-            return None
-        if not links:
-            return None
-        activity = self._session_states()
         runs = {}
-        for run, info in links.items():
-            try:
-                records = manager.get_members(run_id=run) or []
-            except Exception:
-                records = []
-            member_ids = [str(m.get("window_id") or "") for m in records if m.get("window_id")]
+        for run, row in view.get("runs", {}).items():
+            info = dict(row.get("info") or {})
+            member_ids = [str(m["window_id"]) for m in row.get("members", ())]
             if not member_ids and not info.get("reply"):
                 continue
-            states = {activity.get(mid, "idle") for mid in member_ids}
+            states = set(row.get("states", {}).values())
             state = next(
                 (
                     v
@@ -655,10 +579,7 @@ class TeamDrawers:
                 ),
                 None,
             )
-            try:
-                leader = manager.get_leader_window_id(run_id=run)
-            except Exception:
-                leader = ""
+            leader = row.get("leader", "")
             if leader not in member_ids:
                 leader = ""
             info.update(
@@ -679,10 +600,13 @@ class TeamDrawers:
         return self.origin
 
     def release(self):
-        if not self.host._tab_panel._team_groups:
+        # 尚未收到快照时宿主不会挂载抽屉，但应继续观察当前会话。
+        if not self._sid:
             self.dispose()
 
     def dispose(self):
+        self._refresh.stop()
+        self._sid, self._snapshot, self._pending, self._epoch = "", {}, "", object()
         for tray in (self.origin, self.members):
             if tray is not None and not sip.isdeleted(tray):
                 tray.deleteLater()

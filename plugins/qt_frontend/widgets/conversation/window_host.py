@@ -388,6 +388,7 @@ if TYPE_CHECKING:
         # TeamConversationMixin
         _check_and_process_pending = _Window._check_and_process_pending
         _clear_session_team_identity = _Window._clear_session_team_identity
+        _ensure_team_watcher = _Window._ensure_team_watcher
         _execute_subagent_task = _Window._execute_subagent_task
         _finalize_injected_team_mails = _Window._finalize_injected_team_mails
         _forget_archived_team_members = _Window._forget_archived_team_members

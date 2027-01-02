@@ -93,7 +93,14 @@ def drive_team_mail(root, chat, tm, wait):
         return False
 
     def check(text, target, stage):
-        yield from wait(lambda: ready(text), stage + " ready", 9)
+        try:
+            yield from wait(lambda: ready(text), stage + " ready", 9)
+        except TimeoutError as exc:
+            saved = chat.backend.session_store.get_full_messages(chat._current_session_id) or []
+            cards_seen = [(m.get("id"), m.get("body") == text, c.viewer._is_js_ready if c.viewer else None)
+                          for c, m in quotes()]
+            mails_saved = [(m.get("_team_mail") or {}).get("id") for m in saved if m.get("_hook_event") == "TeamMail"]
+            raise AssertionError(f"{stage}: {cards_seen=}, {mails_saved=}") from exc
         yield 500
         dump(stage)
         card, meta = next((c, m) for c, m in quotes() if m["body"] == text)
@@ -168,10 +175,17 @@ def drive_team_mail(root, chat, tm, wait):
     leader = by["leader"]
     box.setPlainText(draft)
     assert chat._input_draft_key() == leader
-    send("plan", "leader", PLAIN)
-    yield from wait(
-        lambda: any(REPLIED in c.get_plain_text() for c in cards()) and not chat._is_streaming, "team idle complete"
-    )
+    first_mail = send("plan", "leader", PLAIN)
+    try:
+        yield from wait(
+            lambda: any(REPLIED in c.get_plain_text() for c in cards()) and not chat._is_streaming, "team idle complete"
+        )
+    except TimeoutError as exc:
+        mail = next((m for m in manager.get_mailbox_mails(leader) if m["id"] == first_mail), {})
+        saved = chat.backend.session_store.get_full_messages(leader) or []
+        raise AssertionError(f"team idle: {mail.get('status')=}, {chat._is_streaming=}, "
+                             f"roles={[(m.get('role'), m.get('_hook_event')) for m in saved]}, "
+                             f"cards={len(cards())}") from exc
     assert box.toPlainText() == draft
     path = root / "plugins/system-team/ui/mail_quote.py"
     source = path.read_text()
@@ -196,13 +210,16 @@ def drive_team_mail(root, chat, tm, wait):
     box.setPlainText(START)
     chat._on_send_clicked()
     yield from wait(lambda: (root / "incoming").exists(), "confirm busy")
-    send("review", "leader", BUSY)
-    # 让邮箱目录监听实际完成投递，不手调处理回调。
-    yield from wait(lambda: not manager.get_pending_tasks(leader), "busy injection", 8)
+    busy_mail = send("review", "leader", BUSY)
+    assert [m["id"] for m in manager.get_pending_tasks(leader)] == [busy_mail]
     write(root / "proceed", "1")
-    yield from wait(
-        lambda: any(ACK in c.get_plain_text() for c in cards()) and not chat._is_streaming, "team busy complete"
-    )
+    try:
+        yield from wait(
+            lambda: any(ACK in c.get_plain_text() for c in cards()) and not chat._is_streaming, "team busy complete"
+        )
+    except TimeoutError as exc:
+        mails = [(m["id"], m["status"]) for m in manager.get_mailbox_mails(leader)]
+        raise AssertionError(f"team busy: {mails=}, {chat._is_streaming=}, {chat.backend.session_snapshot(leader)=}") from exc
     assert [m["body"] for _, m in quotes()].count(PLAIN) == 1
     yield from check(BUSY, by["review"], "busy")
     send("build", "leader", BG)
@@ -230,7 +247,7 @@ def drive_team_mail(root, chat, tm, wait):
 
     # 当前成员处理第一封信时切走，新会话仍可收信，旧会话也要按原顺序收到补充。
     first = send("plan", "build", HOLD)
-    yield from wait(lambda: (root / "holding").exists() and chat._team_processing, "build handling")
+    yield from wait(lambda: (root / "holding").exists() and bool(manager.get_running_tasks(by["build"])), "build handling")
     tm._select_team_member(by["review"])
     yield from wait(lambda: chat._current_session_id == by["review"], "switch during delivery")
     assert not chat._team_processing and chat._current_team_mail is None
@@ -242,10 +259,10 @@ def drive_team_mail(root, chat, tm, wait):
         return all(any(m["id"] == token and m["status"] == "done" for m in mails) for token in ids)
 
     yield from wait(lambda: done("review", [other]) and ready(OTHER), "independent member")
-    assert by["build"] in chat._team_processing_sessions
+    assert [m["id"] for m in manager.get_running_tasks(by["build"])] == [first]
     write(root / "resume", "1")
     yield from wait(lambda: done("build", [first, second]), "background turn finished")
-    assert chat._current_session_id == by["review"] and not chat._team_processing_sessions
+    assert chat._current_session_id == by["review"] and not manager.get_running_tasks(by["build"])
     yield from check(OTHER, by["plan"], "switched")
     write(root / "interleaved", json.dumps({"build": [first, second], "review": [other]}))
     chat.history_manager.flush()

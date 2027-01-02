@@ -19,7 +19,6 @@ from PyQt5.QtCore import (
     QElapsedTimer,
     QEvent,
     QEventLoop,
-    QFileSystemWatcher,
     QPoint,
     Qt,
     QThreadPool,
@@ -1043,10 +1042,6 @@ class OpenAIChatToolWindow(
         # 在两分支收尾时接线。
         self._ensure_ab_active = False
         self._ensure_ab_active_until = 0.0
-        # 团队模式：文件系统监听器（检测新邮件到达）
-        self._team_fs_watcher = QFileSystemWatcher(self)
-        self._team_fs_watcher.directoryChanged.connect(self._on_team_mailbox_changed)
-        self._team_watch_paths: set = set()
         # 团队会话化：邮件处理状态按成员会话（session_id）隔离
         self._team_processing_sessions: set = set()  # 正在处理邮件的成员会话 id
         self._team_mail_errors: set[str] = set()  # 模型最终失败，等用户重试或下一次投递
@@ -1382,11 +1377,6 @@ class OpenAIChatToolWindow(
             "context_activity": self._on_context_activity,
         }
         self.backend.set_all_callbacks(callbacks)
-        # 团队邮件会话化：后台成员会话 run 终态（stream_finished/error）回调 → 收尾该会话邮件
-        try:
-            self.backend.set_session_terminal_hook(self._on_team_session_terminal, include_request_id=True)
-        except Exception:  # noqa: BLE001 - 测试桩/旧后端正无该方法时不拦
-            pass
         # [并发] 统一服务 UI 会话事件（挂起审批/提问状态变化）：跨线程 Queued 回主线程刷新浮层
         try:
             self.backend.ui_session_event.connect(self._on_ui_service_event)
@@ -6678,21 +6668,6 @@ class OpenAIChatToolWindow(
         except Exception:
             pass
 
-        # 🔧 清理团队邮箱监听器
-        if getattr(self, "_team_fs_watcher", None):
-            try:
-                # 🛡️ Bug5：先收尾团队邮件状态再停监听。流式中窗口关闭时，
-                # 正在处理/hook 注入的邮件若不同步，会永久卡 running（done/pending
-                # 收尾只在流式结束/手动停止路径触发，closeEvent 不触发则死锁）。
-                # _sync_team_mail_on_stop 按 _mail_was_responded 收尾：有响应→done，
-                # 无响应→回滚 pending（下次该窗口重建后可重新处理，不丢失）。
-                self._sync_team_mail_on_stop()
-            except Exception:
-                pass
-            try:
-                self._stop_team_watcher()
-            except Exception:
-                pass
 
         # 后台任务池：应用级共享，窗口关闭不再同步等待。
         # 历史：此处 waitForDone(1000) 等标题生成任务（LLM HTTP 往返常 3-10s），

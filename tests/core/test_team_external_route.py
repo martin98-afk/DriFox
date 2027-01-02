@@ -226,6 +226,9 @@ def test_restored_chat_retains_team_for_routing(route_env):
         _apply_agent_command_permissions=lambda a: None,
         _on_agent_changed=lambda a, **k: None,
     )
+    from types import MethodType
+
+    chat._ensure_team_watcher = MethodType(OpenAIChatToolWindow._ensure_team_watcher, chat)
     record = {
         "session_id": "restored-sess",
         "team_run_id": "restored-run",

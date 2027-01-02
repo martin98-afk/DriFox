@@ -339,7 +339,7 @@ def _exercise_mail_retry(root, chat, tm, manager, wait, snap):
             members["build"], "build", "leader", "请核对单条通知，收到后回复。", from_run_id=run_id, to_run_id=run_id
         )
         yield from wait(
-            lambda: sid in chat._team_mail_errors and not chat._is_streaming and button("errorCardRetry"),
+            lambda: sid in chat.backend.team_view(sid).get("failed", ()) and not chat._is_streaming and button("errorCardRetry"),
             "retry available",
             15,
         )
@@ -365,11 +365,12 @@ def _exercise_mail_retry(root, chat, tm, manager, wait, snap):
         lambda: manager.get_mailbox_mails(sid)[0]["status"] == "done" and not chat._is_streaming, "mail recovered", 15
     )
     yield 700
-    assert len(manager.get_mailbox_mails(sid)) == 1 and sid not in chat._team_mail_errors
+    assert len(manager.get_mailbox_mails(sid)) == 1 and sid not in chat.backend.team_view(sid).get("failed", ())
     assert chat.input_area.toPlainText() == draft and not button("errorCardRetry")
     assert len([m for m in session.messages if m.get("_hook_event") == "TeamMail"]) == 1
     assert len(session.messages) == before + 1 and session.messages[-1]["role"] == "assistant"
-    assert len(list(_mail_quotes(chat))) == 1
+    quotes = [(card.role, data.get("id"), data.get("event_id")) for card, data in _mail_quotes(chat)]
+    assert len(quotes) == 1, quotes
     snap("recovered")
     replies = [
         widget

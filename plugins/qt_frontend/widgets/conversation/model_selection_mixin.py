@@ -110,13 +110,6 @@ class ModelSelectionMixin(ConversationHost):
                 self._apply_interrupted_messages_to_session(interrupted)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[ActionQueue] 停流失败: {e}")
-        self.__dict__.setdefault("_team_stop_times", {})[_mw_team_member_id(self)] = time.monotonic()
-        try:
-            self._sync_team_mail_on_stop()
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[ActionQueue] 收尾团队邮件失败: {e}")
-            # 刷新上下文使用率指示器（清空后会回到 0%）
-            self._refresh_context_usage_indicator()
         finally:
             self._pending_session_hook = False
 

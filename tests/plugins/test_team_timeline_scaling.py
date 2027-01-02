@@ -76,64 +76,30 @@ def test_loading_more_history_does_not_accelerate_task_polling(qtbot):
     assert board._timer.interval() == 1000
 
 
-def test_member_drawer_reads_one_fresh_activity_snapshot_per_refresh(monkeypatch):
-    from drifox_zero import sdk
+def test_team_drawer_discards_stale_snapshot_and_coalesces_requests(qtbot):
+    from PyQt5.QtWidgets import QWidget
 
     drawer = import_module("plugins.system-team.ui.drawer")
-    members = [{"window_id": str(i), "agent_name": "build"} for i in range(32)]
-    monkeypatch.setattr(drawer, "_team_reader", lambda: SimpleNamespace(get_members=lambda run_id: members))
-    monkeypatch.setattr(drawer, "_permission_reader", lambda: None)
-    current = SimpleNamespace(
-        _ai_state="thinking",
-        session_manager=SimpleNamespace(get_current_session=lambda: SimpleNamespace(session_id="0")),
-    )
-    controller = drawer.TeamDrawers(SimpleNamespace(get_current_window=lambda: current))
-    seen = []
-    snapshot = {"0": "question", "1": "error"}
-
-    def states():
-        seen.append(1)
-        return snapshot
-
-    monkeypatch.setattr(sdk, "caps_for", lambda *args, **kwargs: {"states": states})
-    rows = controller._member_rows("run")
-    assert [member.state for member in rows[:3]] == ["thinking", "error", "idle"]
-    assert snapshot["0"] == "question"
-    current._ai_state = "idle"
-    snapshot.pop("1")
-    assert [member.state for member in controller._member_rows("run")[:3]] == ["question", "idle", "idle"]
-    assert len(seen) == 2
-
-
-def test_origin_drawer_groups_teams_by_one_snapshot(monkeypatch):
-    from drifox_zero import sdk
-
-    drawer = import_module("plugins.system-team.ui.drawer")
-    current = SimpleNamespace(
-        session_manager=SimpleNamespace(get_current_session=lambda: SimpleNamespace(session_id="s"))
-    )
-    controller = drawer.TeamDrawers(SimpleNamespace(get_current_window=lambda: current))
-    reader = SimpleNamespace(
-        is_team_member=lambda sid: False,
-        origin_runs=lambda sid: {"one": {}, "two": {}},
-        get_members=lambda run_id: [{"window_id": run_id + suffix} for suffix in ("1", "2")],
-        get_leader_window_id=lambda run_id: run_id + "1",
-    )
-    monkeypatch.setattr(drawer, "_team_reader", lambda: reader)
-    runs, seen = {}, []
-    monkeypatch.setattr(
-        drawer, "OriginDrawer", lambda parent: SimpleNamespace(bind=lambda sid, data: runs.update(data))
-    )
-
-    def states():
-        seen.append(1)
-        return {"one1": "thinking", "two1": "error", "two2": "question"}
-
-    monkeypatch.setattr(sdk, "caps_for", lambda *args, **kwargs: {"states": states})
-    controller.resolve(current)
-    assert list(runs) == ["two", "one"]
-    assert [info["state"] for info in runs.values()] == ["待确认", "思考中"]
-    assert len(seen) == 1
+    host = QWidget()
+    qtbot.addWidget(host)
+    calls = []
+    host._sync_team_tray = lambda: calls.append("update")
+    controller = drawer.TeamDrawers(host)
+    states = {"a": "question", "b": "error"}
+    rows = controller._member_rows({"members": [{"window_id": sid, "agent_name": "build"} for sid in states],
+                                    "states": states})
+    assert [member.state for member in rows] == ["question", "error"]
+    current = SimpleNamespace(backend=SimpleNamespace(query_team_view=lambda sid, done: calls.append((sid, done))))
+    controller._sid = "old"
+    controller._refresh_view(current, "old")
+    controller._refresh_view(current, "old")
+    assert len(calls) == 1
+    controller._sid, controller._pending, controller._epoch = "new", "", object()
+    controller._refresh_view(current, "new")
+    calls[0][1]({"run_id": "old-run"}, None)
+    assert not controller._view("new") and len(calls) == 2
+    calls[1][1]({"run_id": "new-run"}, None)
+    assert controller._view("new")["run_id"] == "new-run" and calls[-1] == "update"
 
 
 def test_null_history_in_legacy_mail_keeps_original_event():

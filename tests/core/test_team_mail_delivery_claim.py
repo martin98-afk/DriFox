@@ -257,5 +257,8 @@ def test_failed_model_pauses_unanswered_mail_and_releases_member(members, qapp, 
     ui._check_and_process_pending.assert_not_called()
     ui._current_session_id = mid
     ui._is_destroyed = False
+    ui.backend.team_delivery_failures = lambda: [mid]
+    ui.backend.retry_team_delivery = Mock()
     ui._on_error_retry_requested()
-    ui._check_and_process_pending.assert_called_once_with(mid)
+    ui.backend.retry_team_delivery.assert_called_once_with(mid)
+    ui._check_and_process_pending.assert_not_called()

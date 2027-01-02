@@ -292,17 +292,6 @@ class HistorySessionMixin(ConversationHost):
             except Exception as e:
                 logger.warning(f"[MainWidget] 新建会话停止流式失败: {e}")
             self._set_ai_state("idle")
-            # 🐛 修复：新建任务打断流式时收尾团队邮件，避免 _team_processing 死锁。
-            # 取消路径下 worker 不发射 finished_with_content → 绑定其的 _on_stream_finished
-            # 永不触发 → _team_processing 卡 True、正在处理的邮件卡 running、A 后续发来
-            # 的新邮件被 _check_and_process_pending 的 _team_processing 守卫跳过，B 完全
-            # 收不到。复用手动停止的成熟收尾逻辑（必须在 create_session 前，旧 session
-            # 判定口径正确）。非团队窗口 _current_team_mail 为 None 且 get_running_tasks
-            # 返回空，调用安全。
-            try:
-                self._sync_team_mail_on_stop()
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"[MainWidget] 新建会话收尾团队邮件失败: {e}")
 
         # 🛡️ 标记会话切换：stop_streaming 后 worker 仍可能在跨线程事件循环里
         # 投递 _on_messages_updated / _on_stream_finished / _do_post_stream_cleanup
@@ -1439,7 +1428,6 @@ class HistorySessionMixin(ConversationHost):
                         run_id=self._team_run_id,
                         team_label=self._team_name,
                     )
-                    self._start_team_watcher()
                     self._sync_active_windows_to_team_manager()
                 elif not _existing.get("run_id"):
                     tm.update_member_team(sid, self._team_run_id, self._team_name)

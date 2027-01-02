@@ -949,6 +949,9 @@ class ConversationService:
                 # 由内部投递唤醒时，前端需要为新回复准备独立视图。正文仍只存在于模型上下文。
                 payload["delivery_id"] = str(req.extra["_delivery_id"])
                 payload["source"] = str(req.extra.get("_hook_event") or "SessionSend")
+            if req.extra.get("_hook_event") == "TeamMail" and (mail := req.extra.get("_team_mail")):
+                payload["team_mail"] = dict(mail)
+                payload["team_text"] = req.content
             event = self._emit_locked(sid, ev.RUN_STARTED, payload, deliveries)
             self.activity_table.apply_event(sid, ev.RUN_STARTED, payload, seq=event["seq"], ts=event["ts"])
             dispatches.append((sid, req))

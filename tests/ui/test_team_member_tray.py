@@ -187,10 +187,11 @@ def test_origin_runs_and_board(ui_app, qtbot, drawer_plugins, team_manager, memb
             manager.link_origin(rid, sid, "同名团队")
             leaders.append(member_sessions("leader", rid))
         host._sync_team_tray()
+        qtbot.waitUntil(lambda: hasattr(host._team_tray, "list"), timeout=3000)
         tray = host._team_tray
         tray.toggle.click()
         qtbot.waitUntil(tray.strip.isVisible)
-        assert tray.list.count() == 2
+        qtbot.waitUntil(lambda: tray.list.count() == 2, timeout=3000)
         tray.list.setCurrentRow(1)
         assert tray.selected_run() == "second"
         host._sync_team_tray()
@@ -496,38 +497,27 @@ def test_team_dialog_draft_return_and_exit(
         qtbot.waitUntil(lambda: "1 受阻" in tray.progress.text(), timeout=2500)
         team_manager.save_team_task(leader, task_id=task["id"], status="completed")
         qtbot.waitUntil(lambda: tray.progress.text() == "已完成 1/1", timeout=2500)
-        before = api["describe"](leader)
+        resolved = []
+        api["describe"](leader, lambda snapshot, error: resolved.append((snapshot, error)))
+        qtbot.waitUntil(lambda: bool(resolved))
+        before, error = resolved[0]
+        assert error is None
         with pytest.raises(ValueError, match="已切换"):
-            api["describe"](sid)
-        with pytest.raises(ValueError, match="已变化"):
-            api["leave"](
-                expected_session_id=leader,
-                run_id=run,
-                members={},
-                leader=leader,
-                disband=True,
-            )
-        # 弹窗打开后又收到新任务，之前的默认结束选项不可直接解散整个团队。
-        with pytest.raises(ValueError, match="任务或待处理来信已变化"):
-            api["leave"](
-                expected_session_id=leader,
-                run_id=run,
-                members=before["members"],
-                leader=leader,
-                disband=True,
-                task_version=before["task_version"] - 1,
-            )
+            api["describe"](sid, lambda *_: pytest.fail("不得请求旧会话"))
+        def expect_leave_error(message, **overrides):
+            result = []
+            values = dict(expected_session_id=leader, run_id=run, members=before["members"], leader=leader, disband=True)
+            api["leave"](**{**values, **overrides}, settled=lambda value, error: result.append((value, error)))
+            qtbot.waitUntil(lambda: bool(result))
+            value, error = result[0]
+            assert value is None and isinstance(error, ValueError) and message in str(error)
+
+        expect_leave_error("已变化", members={})
+        expect_leave_error("任务或待处理来信已变化", task_version=before["task_version"] - 1)
         assert len(team_manager.get_members()) == 4
         other = next(mid for mid in ids if mid != leader)
         team_manager.set_member_runtime_status(other, "busy")
-        with pytest.raises(ValueError, match="处理任务"):
-            api["leave"](
-                expected_session_id=leader,
-                run_id=run,
-                members=before["members"],
-                leader=leader,
-                disband=True,
-            )
+        expect_leave_error("处理任务")
         confirm = open_popup()
         assert confirm.text() == "切回普通对话"
         confirm.click()
@@ -566,11 +556,7 @@ def test_team_dialog_draft_return_and_exit(
             assert control.font().pixelSize() == scale_font_size(14), control.objectName()
         confirm.click()
         qtbot.waitUntil(lambda: not team_manager.get_members())
-        assert (
-            not view._team_agent_name
-            and not view._team_run_id
-            and entry.text() == "团队"
-        )
+        qtbot.waitUntil(lambda: not view._team_agent_name and not view._team_run_id and entry.text() == "团队")
         assert view._tool_permission_controller.get_active_agent_name() is None
         for mid in ids:
             rec = view.history_manager.get_session_by_session_id(mid)

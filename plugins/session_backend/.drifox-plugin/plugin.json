@@ -73,6 +73,7 @@
     "service.tool_service:schemas",
     "service.tool_service:team_members",
     "service.tool_service:teams",
+    "service.tool_service:templates",
     "service.tool_service:tool_loading",
     "service.tool_service:tool_names",
     "service.tool_service:tool_permission_controller",

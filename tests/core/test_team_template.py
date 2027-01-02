@@ -1342,7 +1342,7 @@ class TestHistorySessionRestoreRegistersTeamMember:
         manager.join_team.assert_called_once_with(
             window_id="member", agent_name="review", run_id="run-1", team_label="demo"
         )
-        inst._start_team_watcher.assert_called_once_with()
+        inst._start_team_watcher.assert_not_called()
         inst._sync_active_windows_to_team_manager.assert_called_once_with()
         assert (inst._team_run_id, inst._team_name, inst._team_agent_name) == ("run-1", "demo", "review")
 
@@ -1419,7 +1419,7 @@ class TestHistorySessionRestoreRegistersTeamMember:
 
         tm = tm_mod.TeamManager.get_instance()
         assert tm.is_team_member("sess_restore_001"), "恢复团队会话后必须登记为团队成员（会话身份）"
-        assert inst._start_team_watcher.called, "必须启动邮箱 watcher"
+        inst._start_team_watcher.assert_not_called()
         assert inst._sync_active_windows_to_team_manager.called, "必须同步活跃会话集合"
         assert inst._team_run_id == "team-run-001", "UI 投影标记必须保留"
         assert inst._team_agent_name == "build", "UI 投影标记必须保留"
@@ -1482,17 +1482,21 @@ class TestHistorySessionRestoreRegistersTeamMember:
 
         members = {m["window_id"]: m for m in tm.get_members()}
         assert members["sess_agent_001"]["agent_name"] == "review", "agent_name 不一致时必须 rejoin 覆盖"
-        assert inst._start_team_watcher.called, "rejoin 后必须启动 watcher"
+        inst._start_team_watcher.assert_not_called()
         assert inst._sync_active_windows_to_team_manager.called, "rejoin 后必须同步活跃集合"
 
     def test_existing_window_member_skips_redundant_watcher_sync(self, tmp_path, monkeypatch):
-        """已是成员且 agent_name 一致 → 跳过 join/watcher/同步（保持恢复会话轻量）。"""
+        """已是成员且这一轮监听已启动 → 跳过重复 join/watcher/同步。"""
+        from types import SimpleNamespace
+
         mw, tm_mod = self._isolate_main_widget_deps(monkeypatch, tmp_path)
         tm = tm_mod.TeamManager.get_instance()
 
         tm.join_team(window_id="sess_agent_002", agent_name="review", run_id="team-run-004")
 
         inst = self._make_window_stub()
+        inst._team_watch_guard_timer = SimpleNamespace(isActive=lambda: True)
+        inst._team_watch_run_id = "team-run-004"
         inst._sync_team_markers_from_record(
             {
                 "session_id": "sess_agent_002",

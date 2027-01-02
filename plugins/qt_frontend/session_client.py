@@ -295,6 +295,8 @@ class SessionClient(QObject):
     create_session = partialmethod(_send, "create_session")
     create_detached_session = partialmethod(_send, "create_detached_session")
     register_owned_session = partialmethod(_send, "register_owned_session")
+    retry_team_delivery = partialmethod(_send, "retry_team_delivery")
+
     trigger_session_start_hook = partialmethod(_send, "trigger_session_start_hook")
     trigger_session_event = partialmethod(_send, "trigger_session_event")
     forget_session = partialmethod(_send, "forget_session")
@@ -382,9 +384,18 @@ class SessionClient(QObject):
     def query_history_pinned(self, sid, settled):
         return self._transport.command(self._key, "query_history_pinned", settled, sid)
 
-    def query_team_watch(self, watched, settled):
-        return self._transport.command(self._key, "query_team_watch", settled, watched)
+    def team_view(self, sid):
+        cached_sid, snapshot = self.__dict__.get("_team_view", ("", {}))
+        return snapshot if cached_sid == sid else {}
+    def query_team_view(self, sid, settled):
+        def save(snapshot, error):
+            if error is None and isinstance(snapshot, dict):
+                self._team_view = (sid, snapshot)
+            settled(snapshot, error)
+        return self._transport.command(self._key, "query_team_view", save, sid)
 
+    def query_team_management(self, sid, settled):
+        return self._transport.command(self._key, "query_team_management", settled, sid)
     def activate_history_async(self, sid, *, expected_session_id, navigation, ticket, settled, dirty=False, pinned=False, workdir_hint=None, temporary_target=False):
         return self._transport.command(
             self._key, "submit_history_activation", settled, sid,

@@ -2763,21 +2763,8 @@ class ReplyMixin(ConversationHost):
         # 工作目录没变 → chip 的缓存键没变，不主动重检就会一直显示切走前的分支。
         # 延后到下一轮事件循环，不抢终渲染的主线程；缓存命中时零 git 开销。
         QTimer.singleShot(0, lambda: self._update_branch(after_turn=True))
-
-        # 先释放本轮任务邮件，再处理同轮注入的信。只有后者会拉起下一封，
-        # 避免把刚启动的新邮件当成本轮未回复的旧信回滚。
-        try:
-            self._on_task_stream_finished()
-            if (
-                display.get("team_mail", True)
-                or _mw_attr(self, "_injected_team_mails")
-                or (_mw_attr(self, "_team_injected_by_session") or {}).get(_mw_team_member_id(self))
-            ):
-                self._finalize_injected_team_mails()
-        except (OSError, LookupError, RuntimeError) as exc:
-            logger.warning(f"[TeamMail] 回复结束时未能同步团队邮件: {exc}")
-
         self._focus_input_if_active()
+
 
         # 插件登记的动作（停流/新建/发消息）：本轮真正结束，主线程按序执行。
         # 放最后：drain 里新建会话会切走当前会话，避免旧会话的续发调度落在新会话上
@@ -2917,7 +2904,6 @@ class ReplyMixin(ConversationHost):
             self._team_run_id = run_id
             self._team_name = team_label
             self._team_agent_name = agent
-        self._rearm_team_watcher()
         if tm_win := TabManagerWindow.get_instance():
             tm_win._sync_team_tray()
 
@@ -2960,10 +2946,6 @@ class ReplyMixin(ConversationHost):
         self._notify_history_data_changed()
         try:
             self._sync_active_windows_to_team_manager()
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            self._rearm_team_watcher()
         except Exception:  # noqa: BLE001
             pass
 
@@ -3299,7 +3281,6 @@ class ReplyMixin(ConversationHost):
         if team_attached:
             try:
                 self._sync_active_windows_to_team_manager()
-                self._rearm_team_watcher()
                 host = TabManagerWindow.get_instance()
                 if host is not None:
                     host._sync_team_tray()
@@ -3534,7 +3515,6 @@ class ReplyMixin(ConversationHost):
             pass
         try:
             self._sync_active_windows_to_team_manager()
-            self._rearm_team_watcher()
         except Exception:  # noqa: BLE001
             pass
         try:
@@ -3720,11 +3700,6 @@ class ReplyMixin(ConversationHost):
         self._update_node_preview()
         self._refresh_cache_stats()
 
-        # 团队服务重载或断开时，普通会话仍须领取已取消的 worker 并保存中断消息。
-        try:
-            self._sync_team_mail_on_stop()
-        except (OSError, LookupError, RuntimeError) as exc:
-            logger.warning(f"[TeamMail] 停止时未能同步团队邮件: {exc}")
 
         if finalize_in_background:
             self._launch_background_finalize()

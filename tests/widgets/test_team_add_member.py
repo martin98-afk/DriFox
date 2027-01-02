@@ -557,7 +557,7 @@ def test_spawn_team_members_counts_and_creates_sessions(qapp):
     assert first_kwargs.get("team_label") == "t"
     # 切到首个成员会话
     tm_instance._bind_session.assert_called_once_with("sess-1")
-    inst._start_team_watcher.assert_called_once()
+    inst._start_team_watcher.assert_not_called()
     inst._sync_active_windows_to_team_manager.assert_called_once()
 
 
@@ -842,7 +842,7 @@ def test_handle_team_new_task_rotates_run_id(qapp):
     assert calls[0].kwargs.get("is_leader") is True
     # 4) 切到新 leader 会话 + 重挂 watcher/同步 + 提示
     tm_instance._bind_session.assert_called_once_with("sess-new1")
-    inst._start_team_watcher.assert_called_once()
+    inst._start_team_watcher.assert_not_called()
     inst._sync_active_windows_to_team_manager.assert_called_once()
     m_success.assert_called_once()
 

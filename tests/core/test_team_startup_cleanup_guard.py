@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
+
 from plugins.qt_frontend.widgets.conversation.team_mixin import TeamConversationMixin
 
 

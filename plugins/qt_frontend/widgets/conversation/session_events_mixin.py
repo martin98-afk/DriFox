@@ -865,6 +865,45 @@ class SessionEventsMixin(ConversationHost):
             active = snapshot.get("request_id")
             if (active and active != event.get("request_id")) or (not active and snapshot.get("queued")):
                 return
+        if etype == "run_started" and (mail := event.get("team_mail")):
+            rid = event["request_id"]
+            turn_id = f"team-mail:{mail['id']}"
+            if getattr(self._current_assistant_card, "_submit_request_id", None) == rid:
+                return
+            self._session_switched = False
+            self._reply_token = object()
+            self._response_start_time = time.time()
+            text = event.get("team_text", "")
+            source = {"role": "user", "content": text, "_hook_event": "TeamMail", "_team_mail": mail}
+            previous = self._current_assistant_card
+            if previous is not None and getattr(previous, "_team_delivery_mail_id", None) == mail.get("id") and previous.error:
+                card = previous
+                card.set_error_state(False)
+            else:
+                from .message_batches_mixin import _chat_message_cards
+
+                # Plain user cards hold a string body. Only the typed quote has a mail ID.
+                user = next((candidate for candidate in _chat_message_cards(self.chat_layout)
+                             if candidate.role == "user" and candidate._user_quote
+                             and candidate._user_quote["data"].get("id") == mail["id"]), None)
+                if user is None:
+                    user = self._append_user_message(text, source_message=source)
+                if not getattr(user, "_turn_id", None):
+                    user._turn_id = turn_id
+                card = self._append_assistant_message(
+                    model_name=self._current_model_name, config_id=self._current_provider_name,
+                )
+            card._team_delivery_mail_id = mail.get("id")
+            card._submit_request_id = rid
+            card._turn_id = turn_id
+            card._pending_question_batch = len(self._message_batch)
+            self._current_assistant_card = card
+            self._on_stream_started()
+            self._sync_batch_structures()
+            self._fix_new_card_message_index(user_text=text)
+            self._advance_visible_batch_window()
+            self._register_new_cards_into_batches()
+            return
         if etype == "run_started" and event.get("followup"):
             rid = event["request_id"]
             if getattr(self._current_assistant_card, "_turn_id", None) != rid:
@@ -1272,8 +1311,7 @@ class SessionEventsMixin(ConversationHost):
         if getattr(self, "_is_destroyed", False) or self._is_streaming:
             return
         mid = _mw_team_member_id(self)
-        if mid in _mw_attr(self, "_team_mail_errors", ()) and self._get_team_manager().get_pending_tasks(mid):
-            self._check_and_process_pending(mid)
+        if mid and self.backend.retry_team_delivery(mid):
             return
         # preserve_input=True：不碰用户输入框/附件草稿，也不污染输入历史
         self._on_send_clicked(user_text="继续当前任务", preserve_input=True)
@@ -1307,7 +1345,6 @@ class SessionEventsMixin(ConversationHost):
         # 在刷新成员栏前释放忙碌状态，流内自动重试仍沿用原来的状态同步规则。
         if _mw_attr(self, "_team_agent_name", ""):
             self._sync_team_member_runtime_status("idle")
-            self._on_team_session_terminal(_mw_team_member_id(self), "error")
         self._set_ai_state("error")
 
         self._toggle_send_stop(False)

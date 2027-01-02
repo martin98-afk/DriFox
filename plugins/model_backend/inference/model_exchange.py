@@ -1119,44 +1119,18 @@ class ModelExchange(session_events_api.TurnSignals):
                 # 消息提交成功后再开用户卡，下一步才可能到达流式 chunk。
                 self._emit_with_callback("queued_user_injected", self.queued_user_injected, interject_count)
 
-            # 🆕 主动检查团队待处理邮件（不依赖 QFileSystemWatcher）
-            if not include_team_mail:
-                return
-            from ..dependencies import teams
-            _format_hook_output = session_io.internal_format_hook_output
-            team_mail_content = engine_messages.team_mail_content
-            team_mail_envelope = engine_messages.team_mail_envelope
+            if include_team_mail:
+                from importlib import import_module
 
-            # 同一后台可并行运行多个成员，不能消费前台会话或同窗口其他成员的邮件。
-            sid = str(getattr(self, "session_id", "") or "")
-            member = sid or getattr(backend, "_window_id", "")
-            if not member:
-                return
-            tm = teams()
-            if sid and not tm.is_team_member(sid):
-                return
-            pending = tm.get_pending_tasks(member)
-            if not pending:
-                return
-            mail = pending[0]
-            text = team_mail_content(mail, injected=True)
-            msg = {
-                "role": "user",
-                "content": _format_hook_output("TeamMail", text, wrap_system_reminder=False),
-                "_hook_event": "TeamMail",
-                "_team_mail": team_mail_envelope(mail),
-                "_hook_injected": True,
-                "_delivery_id": f"team-mail:{mail['id']}",
-                "_delivery_session_id": sid,
-            }
-            if tm.mark_mail_running(mail["id"], member) is False:
-                return
-            try:
-                self._append_injected_messages_transactional([msg], session_messages_target)
-            except Exception:
-                tm.mark_mail_pending(mail["id"], member)
-                raise
-            logger.info(f"[TeamMail] Worker 注入团队邮件: #{mail['id']} → {member[:8]}")
+                from ..dependencies import teams
+
+                sid = str(getattr(self, "session_id", "") or "")
+                member = sid or getattr(backend, "_window_id", "")
+                import_module("plugins.system-team.services.delivery").inject_pending(
+                    teams(), member, sid, content=engine_messages.team_mail_content,
+                    envelope=engine_messages.team_mail_envelope, wrap=session_io.internal_format_hook_output,
+                    append=lambda msg: self._append_injected_messages_transactional([msg], session_messages_target),
+                )
         except Exception as e:
             if q is not None and queue_messages:
                 from ..dependencies import session_io

@@ -17,43 +17,26 @@ def team_controls(host):
             raise ValueError("对话已切换，请在当前对话重新打开团队。")
         return session, teams()
 
-    def describe(expected_session_id):
-        from ..dependencies import templates
+    def describe(expected_session_id, settled):
+        def is_current():
+            return (bool(expected_session_id) and host._current_session_id == expected_session_id
+                    and not host.__dict__.get("_is_destroyed") and host.window().get_current_window() is host)
 
-        session, manager = current(expected_session_id)
-        sid = session.session_id
-        run = manager.get_member_run_id(sid) if manager.is_team_member(sid) else ""
-        if not run:
-            if manager.is_team_member(sid):
-                raise ValueError("当前成员尚未关联团队，请用 /team --leave 离开。")
-            return {
-                "run_id": "",
-                "has_draft": bool(host.input_area.toPlainText() or host._attachments),
-                "templates": [
-                    {"name": t["name"], "description": t.get("description", ""), "roles": list(t["agent_names"])}
-                    for t in templates().list_templates()
-                ],
-            }
+        if not is_current():
+            raise ValueError("对话已切换，请在当前对话重新打开团队。")
 
-        members = {m["window_id"]: m["agent_name"] for m in manager.get_members(run_id=run)}
-        failed = set(members).intersection(host._team_mail_errors)
-        board = manager.get_team_tasks(sid, include_history=False)
-        return {
-            "run_id": run,
-            "task_version": board["version"],
-            "retry": sorted(failed),
-            "members": members,
-            "leader": manager.get_leader_window_id(run_id=run),
-            "busy": [
-                mid
-                for mid in members
-                if host._session_is_running(mid)
-                or (mid not in failed and manager.get_member_busy_status(mid) == "busy")
-                or mid in host._team_processing_sessions
-                or (mid == sid and host._is_streaming)
-            ],
-            "unfinished": sum(item["status"] != "completed" for item in board["items"]),
-        }
+        def ready(snapshot, error):
+            if not is_current():
+                settled(None, ValueError("对话已切换，请在当前对话重新打开团队。"))
+            elif error is not None:
+                settled(None, error)
+            else:
+                snapshot = {**snapshot, "has_draft": bool(host.input_area.toPlainText() or host._attachments)}
+                if snapshot.get("run_id") and host.__dict__.get("_is_streaming") and expected_session_id not in snapshot["busy"]:
+                    snapshot["busy"] = [*snapshot["busy"], expected_session_id]
+                settled(snapshot, None)
+
+        return host.backend.query_team_management(expected_session_id, ready)
 
     def start(name, *, expected_session_id, roles, carry_draft=False):
         from ..dependencies import command_parser
@@ -89,8 +72,21 @@ def team_controls(host):
         host.input_area.setFocus()
         return True
 
-    def leave(*, expected_session_id, run_id, members, leader, disband=False, task_version=None, retry=None):
-        latest = describe(expected_session_id)
+    def leave(*, expected_session_id, run_id, members, leader, settled, disband=False, task_version=None, retry=None):
+        def ready(latest, error):
+            if error is not None:
+                settled(None, error)
+                return
+            try:
+                result = apply_leave(latest, expected_session_id, run_id, members, leader, disband, task_version, retry)
+            except Exception as exc:
+                settled(None, exc)
+            else:
+                settled(result, None)
+
+        return describe(expected_session_id, ready)
+
+    def apply_leave(latest, expected_session_id, run_id, members, leader, disband, task_version, retry):
         if not run_id or latest["run_id"] != run_id or latest["members"] != members or latest["leader"] != leader:
             raise ValueError("团队成员已变化，请重新确认。")
         if expected_session_id in latest["busy"] or (disband and latest["busy"]):

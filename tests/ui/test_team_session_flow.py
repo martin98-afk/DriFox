@@ -897,11 +897,18 @@ def test_leave_member_keeps_team_view_and_reenter_does_not_restore_departed(ui_a
         assert host._bind_session(left) is not None
         qtbot.waitUntil(lambda: mw._current_session_id == left, timeout=10000)
         api = team_controls(mw)
-        described = api["describe"](left)
-        assert api["leave"](
+        resolved = []
+        api["describe"](left, lambda value, error: resolved.append((value, error)))
+        qtbot.waitUntil(lambda: bool(resolved))
+        described, error = resolved.pop()
+        assert error is None
+        api["leave"](
             expected_session_id=left, run_id=run,
             members=described["members"], leader=described["leader"],
+            settled=lambda value, error: resolved.append((value, error)),
         )
+        qtbot.waitUntil(lambda: bool(resolved))
+        assert resolved == [(True, None)]
         successor = manager.get_leader_window_id(run_id=run)
         assert successor == members["plan" if departing == "leader" else "leader"]
         qtbot.waitUntil(lambda: mw._current_session_id == successor, timeout=10000)
@@ -931,7 +938,6 @@ def test_leave_member_keeps_team_view_and_reenter_does_not_restore_departed(ui_a
         assert {m["window_id"] for m in manager.get_members(run_id=run)} == ids - {left}
         assert not manager.is_team_member(left)
     finally:
-        mw._stop_team_watcher()
         mw._create_new_session()
         for row in list(manager.get_members()):
             ids.add(row["window_id"])

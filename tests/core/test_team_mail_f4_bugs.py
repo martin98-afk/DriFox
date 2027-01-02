@@ -261,8 +261,8 @@ class TestTaskStreamFinishedFinalize:
 
 
 class TestCloseEventSyncsTeamMail:
-    def test_close_event_calls_sync_team_mail_on_stop(self):
-        """closeEvent 方法体必须调用 _sync_team_mail_on_stop（流式中关闭不卡 running）"""
+    def test_close_event_leaves_team_mail_to_backend(self):
+        """关闭 Qt 窗口不直接写入团队邮箱。"""
         import ast
 
         from tests.main_window_source import method_node
@@ -273,6 +273,5 @@ class TestCloseEventSyncsTeamMail:
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
         )
         names = [name for _, name in calls]
-        assert names.index("_sync_team_mail_on_stop") < names.index("_stop_team_watcher"), (
-            "关闭时必须先结束邮件处理，再停 watcher"
-        )
+        assert "_sync_team_mail_on_stop" not in names
+        assert "_stop_team_watcher" not in names

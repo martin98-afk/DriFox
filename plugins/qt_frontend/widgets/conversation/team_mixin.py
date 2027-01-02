@@ -256,9 +256,6 @@ class TeamConversationMixin(ConversationHost):
         # 同步活跃会话集合（触发失效成员清理）
         self._sync_active_windows_to_team_manager()
 
-        # 启动邮箱文件监听（检测新任务邮件）
-        self._start_team_watcher()
-
         # 🛡️ 团队 hook 补注入：手动 /team --join 不新建会话，SessionStart 不再
         # 触发，团队三 hook 挂在 SessionStart 的 #team_member matcher 下会缺失。
         self._ensure_team_session_start_hooks()
@@ -294,8 +291,6 @@ class TeamConversationMixin(ConversationHost):
         self._clear_session_team_identity(member_id, session=session)
         _mw_attr(self, "_team_mail_errors", set()).discard(member_id)
 
-        # 1) 先停 watcher（避免随后 rmtree 邮箱目录与监听竞态）再离开团队
-        self._stop_team_watcher()
         tm.leave_team(member_id, save_now=not batch_disband)
         self._tool_permission_controller.restore_user()
 
@@ -314,7 +309,6 @@ class TeamConversationMixin(ConversationHost):
 
         # 4) 批量解散由窗口在全部身份落库后统一重建监听和侧栏。
         if not batch_disband:
-            self._start_team_watcher()
             self._notify_history_data_changed()
 
         # 5) 还原智能体身份到系统 hook 设定
@@ -859,10 +853,6 @@ class TeamConversationMixin(ConversationHost):
             self._sync_active_windows_to_team_manager()
         except Exception:  # noqa: BLE001
             pass
-        try:
-            self._rearm_team_watcher()
-        except Exception:  # noqa: BLE001
-            pass
 
     def _create_team_member_session(
         self,
@@ -971,11 +961,6 @@ class TeamConversationMixin(ConversationHost):
                     _tmw._bind_session(str(getattr(created[0], "session_id", "") or ""))
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[_spawn_team_members] 切换到首个成员会话失败: {e}")
-        # 团队邮件监听：按当前成员会话重挂
-        try:
-            self._start_team_watcher()
-        except Exception:  # noqa: BLE001
-            pass
         return len(created)
 
     def _handle_team_add_member(self):
@@ -1173,10 +1158,6 @@ class TeamConversationMixin(ConversationHost):
                     tmw._bind_session(str(getattr(created[0], "session_id", "") or ""))
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[_handle_team_new_task] 切换到新成员会话失败: {e}")
-            try:
-                self._start_team_watcher()
-            except Exception:  # noqa: BLE001
-                pass
         _bottom_notice(
             self,
             InfoBar.success,
@@ -1272,14 +1253,35 @@ class TeamConversationMixin(ConversationHost):
 
     # ── 邮箱监听与任务处理 ───────────────────────────
 
+    def _ensure_team_watcher(self):
+        timer = self.__dict__.get("_team_watch_guard_timer")
+        if timer is None or not timer.isActive() or self.__dict__.get("_team_watch_run_id") != self._team_run_id:
+            self._start_team_watcher()
+
     def _start_team_watcher(self):
-        """启动邮箱目录监听（会话化：监听全部成员会话的 mailbox 目录）。"""
-        self._rearm_team_watcher()
-        # 启动快照（F1 P0-1）：已有邮件 id 记入已知，watcher 只对新 id 响应
-        for mid in _mw_team_member_ids(self):
+        """挂上邮箱监听，并补领启动之前已落盘的邮件。"""
+        run_id = self.__dict__.get("_team_run_id", "")
+        member_ids = _mw_team_member_ids(self)
+        history = getattr(self, "history_manager", None)
+        backend = _mw_attr(self, "backend", None)
+        if run_id and history is not None and backend is not None:
+            # 已登记的冷启动成员不一定已经被本客户端接管；先登记轻量记录，
+            # 后台接单时 runner 才能按会话 id 加载历史正文。
+            try:
+                registered = set(member_ids)
+                for record in history.get_team_sessions_by_run_id(run_id) or ():
+                    if record.get("team_run_id") == run_id and record.get("session_id") in registered:
+                        backend.register_owned_session(record)
+            except Exception:
+                logger.exception("[TeamMail] 恢复成员会话归属失败")
+        self._rearm_team_watcher(process_pending=False)
+        # 启动快照区分新邮件和状态写回；补扫所有成员，不只当前绑定会话。
+        for mid in member_ids:
             _mw_team_known_ids(self, mid).update(self._snapshot_mail_ids(mid))
-        # 启动时立即处理已有未处理邮件
-        self._check_and_process_pending()
+            self._check_and_process_pending(mid)
+        if not member_ids:
+            self._check_and_process_pending()
+        self._team_watch_run_id = run_id
         # 目录被删/路径丢失自愈定时器（低频重挂）
         timer = getattr(self, "_team_watch_guard_timer", None)
         if timer is None:
@@ -1334,7 +1336,7 @@ class TeamConversationMixin(ConversationHost):
         except Exception as error:  # noqa: BLE001
             settled(None, error)
 
-    def _rearm_team_watcher(self):
+    def _rearm_team_watcher(self, *, process_pending=True):
         """确保所有成员会话的 mailbox 目录存在且处于监听中（目录被删可自愈重建）。"""
         if getattr(self, "_is_destroyed", False):
             return
@@ -1367,7 +1369,7 @@ class TeamConversationMixin(ConversationHost):
                     # 目录曾消失后重挂：补一次 diff 检查（只处理出现的新邮件 id）
                     current = self._snapshot_mail_ids(mid)
                     known = _mw_team_known_ids(self, mid)
-                    if current - known:
+                    if process_pending and current - known:
                         known.clear()
                         known.update(current)
                         self._check_and_process_pending(mid)
@@ -2465,10 +2467,6 @@ class TeamConversationMixin(ConversationHost):
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[_on_team_restore_requested] 切换到恢复成员会话失败: {e}")
 
-        try:
-            self._start_team_watcher()
-        except Exception:  # noqa: BLE001
-            pass
         _bottom_notice(self, InfoBar.success, "团队已恢复", f"已恢复 {len(restored_infos)} 个成员会话", duration=4000)
         # 会话数据变更统一通知（补建快照成员时产生新会话记录）
         try:

@@ -198,7 +198,7 @@ class TeamDialog(FormDialog):
     def _exit_label(self):
         self.yesButton.setText("仅当前成员离开" if self.single.isChecked() else "结束团队")
 
-    def apply_choice(self, api):
+    def apply_choice(self, api, settled):
         if not self.state["run_id"]:
             if self._missing_tools():
                 raise ValueError(f"团队工具不可用，请在「{_TOOL_SETTINGS}」中启用。")
@@ -215,7 +215,7 @@ class TeamDialog(FormDialog):
             leader=self.state["leader"],
             disband=self.disband.isChecked(),
             task_version=self.state["task_version"],
-            retry=self.state["retry"],
+            retry=self.state["retry"], settled=settled,
         )
 
 
@@ -232,35 +232,48 @@ def open_team(context, dialogs):
     def warn(reason):
         if "ui.notify" in pool:
             pool["ui.notify"]("团队协作", reason, kind="warning")
+    if "team.session" not in pool:
+        return warn("请先在能力管理中启用团队会话。")
+    api = pool["team.session"]
+    if view.__dict__.get("_team_dialog_request") is not None:
+        return
+    token = view._team_dialog_request = object()
 
-    try:
-        if "team.session" not in pool:
-            return warn("请先在能力管理中启用团队会话。")
-        api = pool["team.session"]
-        state = api["describe"](sid)
+    def opened(state, error):
+        if sip.isdeleted(view) or view.__dict__.get("_team_dialog_request") is not token:
+            return
+        view._team_dialog_request = None
+        if isinstance(error, ValueError):
+            return warn(str(error))
+        if error is not None or not isinstance(state, dict):
+            return warn("无法读取当前团队，请检查团队插件是否可用。")
         if not state["run_id"] and not state["templates"]:
             return warn("没有可用团队，请启用内置团队模板或保存自己的团队模板。")
         manage = pool["plugin.tools.manage"] if "plugin.tools.manage" in pool else None
         dialog = TeamDialog(parent, sid, state, manage)
-    except ValueError as exc:
-        return warn(str(exc))
-    except Exception:
-        logger.exception("[system-team] 打开团队面板失败")
-        return warn("无法读取当前团队，请检查团队插件是否可用。")
 
-    def apply():
-        if dialog not in dialogs or sip.isdeleted(view):
-            return
-        try:
-            dialog.apply_choice(api)
-        except ValueError as exc:
-            warn(str(exc))
-        except Exception:
-            logger.exception("[system-team] 切换团队失败")
-            warn("未能切换团队，请核对当前会话。")
+        def settled(_, error):
+            if not sip.isdeleted(view) and error is not None:
+                warn(str(error) if isinstance(error, ValueError) else "未能切换团队，请核对当前会话。")
 
-    dialogs.add(dialog)
-    dialog.accepted.connect(apply)
-    dialog.finished.connect(lambda _: dialogs.discard(dialog))
-    dialog.show()
-    (dialog.cancelButton if state["run_id"] else dialog.yesButton).setFocus()
+        def apply():
+            if dialog not in dialogs or sip.isdeleted(view):
+                return
+            try:
+                dialog.apply_choice(api, settled)
+            except ValueError as exc:
+                warn(str(exc))
+            except Exception:
+                logger.exception("[system-team] 切换团队失败")
+                warn("未能切换团队，请核对当前会话。")
+
+        dialogs.add(dialog)
+        dialog.accepted.connect(apply)
+        dialog.finished.connect(lambda _: dialogs.discard(dialog))
+        dialog.show()
+        (dialog.cancelButton if state["run_id"] else dialog.yesButton).setFocus()
+
+    try:
+        api["describe"](sid, opened)
+    except Exception as exc:
+        opened(None, exc)

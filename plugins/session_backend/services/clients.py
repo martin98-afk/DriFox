@@ -23,6 +23,7 @@ _COMMANDS = {
     "create_session": ChatBackend.create_session,
     "create_detached_session": ChatBackend.create_detached_session,
     "register_owned_session": ChatBackend.register_owned_session,
+    "retry_team_delivery": ChatBackend.retry_team_delivery,
     "trigger_session_start_hook": ChatBackend.trigger_session_start_hook,
     "trigger_session_event": ChatBackend.trigger_session_event,
     "forget_session": ChatBackend.forget_session,
@@ -869,26 +870,23 @@ class Client:
                     from_api=True,
                 )
             return True, _READS["get_context_usage_snapshot"](backend, session, *rest, **kwargs)
-        if name == "team_watch_snapshot":
+        if name == "team_management_snapshot":
+            from importlib import import_module
+
+            from ..dependencies import teams, templates
+
+            sid, = args
+            plugin = import_module("plugins.system-team.services.delivery")
+            return plugin.management_view(teams(), backend._service_instance(), sid,
+                                          backend.team_delivery_failures(), templates)
+        if name == "team_view_snapshot":
+            from importlib import import_module
+
             from ..dependencies import teams
 
-            watched = set(args[0])
-            manager = teams()
-            rows = []
-            for member in manager.get_members():
-                mid = member.get("window_id")
-                if not mid:
-                    continue
-                path = manager.mailbox_path(mid)
-                ids = None
-                if path not in watched:
-                    ids = [m["id"] for m in manager.get_mailbox_mails(mid) if m.get("id")]
-                try:
-                    manager.retry_assignment_notifications(mid)
-                except Exception:
-                    pass
-                rows.append((path, mid, ids))
-            return rows
+            sid, = args
+            plugin = import_module("plugins.system-team.services.delivery")
+            return plugin.team_view(teams(), backend._service_instance(), sid, backend.team_delivery_failures())
         if name == "owned":
             return frozenset(backend._owned_session_ids) | backend._session_runners.keys()
         if name == "project":

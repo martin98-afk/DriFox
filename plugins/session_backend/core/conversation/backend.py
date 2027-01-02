@@ -1277,7 +1277,66 @@ class ChatBackend:
         self._defer_non_critical_components()
 
         self._initialized = True
+        self._start_team_delivery()
         logger.info("[ChatBackend] 初始化完成（同步段）")
+
+    def _start_team_delivery(self):
+        if self.__dict__.get("_team_delivery") is not None or self._history_manager is None:
+            return
+        from importlib import import_module
+
+        from ...dependencies import teams
+        from ...services.team_history import last_assistant_text, mail_was_responded
+        from .message_content import team_mail_content, team_mail_envelope
+
+        registry = import_module("plugins.system-team.services.delivery").registry
+        self._team_delivery = registry.attach(
+            self, manager=teams, schedule=dispatch.call_later,
+            lookup=self._session_location_record, owned=self.owns_session,
+            register=self.register_owned_session, busy=self._internal_delivery_is_busy,
+            send=lambda sid, mail: self._submit_team_turn(
+                sid, team_mail_content(mail), team_mail_envelope(mail),
+            ),
+            responded=mail_was_responded, result=last_assistant_text,
+        )
+        self._team_delivery_registry = registry
+
+    def _submit_team_turn(self, sid, content, envelope):
+        request_id = uuid.uuid4().hex
+        service = self._service_instance()
+        delivery = self.__dict__.get("_team_delivery")
+
+        def terminal(_, event):
+            kind = event.get("type")
+            if event.get("request_id") != request_id or kind not in (ev.RUN_FINISHED, ev.RUN_STOPPED):
+                return
+            subscription.unsubscribe()
+            if delivery is not None:
+                outcome = "stopped" if kind == ev.RUN_STOPPED else "stream_finished" if event.get("ok", True) else "error"
+                delivery.terminal(sid, outcome, self._session_by_id(sid), mail_id=envelope["id"])
+
+        subscription = service.subscribe(sid, terminal)
+        accepted = False
+        try:
+            accepted = self.send_to_session(
+                sid, content, request_id=request_id, _hook_event="TeamMail", _team_mail=envelope,
+                _turn_id=f"team-mail:{envelope['id']}",
+            )
+            return accepted
+        finally:
+            if not accepted:
+                subscription.unsubscribe()
+
+    def retry_team_delivery(self, sid):
+        if delivery := self.__dict__.get("_team_delivery"):
+            if sid in delivery.failed():
+                delivery.retry(sid)
+                return True
+        return False
+
+    def team_delivery_failures(self):
+        delivery = self.__dict__.get("_team_delivery")
+        return delivery.failed() if delivery else []
 
     # ========== 非首帧必需组件：主循环定时器 错峰创建 ==========
 
@@ -2373,7 +2432,7 @@ class ChatBackend:
 
             merged = merge_worker_messages(messages, current)
             session.set_messages(self._stamp_runner_elapsed(runner, merged), preserve_compaction=False)
-            if foreground:
+            if foreground and name == "messages_updated":
                 if durable:
                     self._persist_runner_session(session, asynchronous=True, from_turn=True)
                 return
@@ -2679,6 +2738,10 @@ class ChatBackend:
     def _on_runner_persistence_finished(self, session_id: str, event_name: str, request_id: str = "") -> None:
         if self._runner_persist_closing:
             return
+        if delivery := self.__dict__.get("_team_delivery"):
+            active = self.session_snapshot(session_id).get("request_id") if request_id else None
+            if not active or active == request_id:
+                delivery.terminal(session_id, event_name, self._session_by_id(session_id))
         hook = getattr(self, "_session_terminal_hook", None)
         if not callable(hook):
             return
@@ -3304,6 +3367,8 @@ class ChatBackend:
             finally:
                 if request_id:
                     self._end_approval(sid, request_id)
+                    if delivery := self.__dict__.get("_team_delivery"):
+                        delivery.terminal(sid, "stopped", runner.session)
 
     def finalize_stop(self, timeout_ms: Optional[int] = 400) -> List[Dict]:
         """完成停止流程（阻塞操作，获取中断消息并清理）
@@ -3338,6 +3403,9 @@ class ChatBackend:
         - 不清除任何单例/共享组件（AgentManager/MemoryManagerCore/HistoryManager/BuiltinTools）
         - 仅释放本窗口创建的实例和引用
         """
+        if registry := self.__dict__.pop("_team_delivery_registry", None):
+            self.__dict__.pop("_team_delivery", None)
+            registry.detach(self)
         self._initialized = False
         self.__dict__.get("_retained_temp_sessions", {}).clear()
 
