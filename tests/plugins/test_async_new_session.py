@@ -98,3 +98,30 @@ def test_welcome_context_reads_only_window_workdir_projection():
     assert context(view)['project_root'] == ''
     view._projected_temp_workdir = '/temporary'
     assert context(view)['project_root'] == '/temporary'
+
+
+def test_ordinary_select_commits_model_without_scope_or_duplicate_hook(monkeypatch):
+    from types import SimpleNamespace
+    from plugins.session_backend.services import clients
+
+    session = SimpleNamespace(session_id="new", metadata={})
+    backend = Mock()
+    backend.get_current_session.return_value = session
+    backend.owns_session.return_value = True
+    backend._session_by_id.return_value = session
+    backend.get_agent.return_value = SimpleNamespace(description="build")
+    backend._ui_agent = "build"
+    backend._is_session_pinned.return_value = False
+    client = SimpleNamespace(backend=backend, _background_runner=lambda sid: None, state=lambda name: ("new",))
+    scope = Mock(side_effect=AssertionError("ordinary session must not change scope"))
+    monkeypatch.setattr(clients, "_prepare_new_session_scope", scope)
+    receipt = clients.Client.command(client, "select", "new", session, new_session_setup={
+        "default_agent": "build", "previous_sid": "old", "model": {
+            "config_id": "conf", "model_name": "qa-default", "provider_name": "QA",
+        },
+    })
+    assert receipt["agent"] == "build"
+    assert session.metadata["model"]["model_name"] == "qa-default"
+    scope.assert_not_called()
+    backend.trigger_session_start_hook.assert_not_called()
+    backend.bind_ui_session.assert_called_once_with("new", session)

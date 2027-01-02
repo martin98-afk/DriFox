@@ -112,3 +112,18 @@ def test_update_branch_refreshes_composer_entries(plugin_module, git_flag):
     mw = SimpleNamespace(_project_tray=tray, _branch_widget=None)
     svc.update_branch(mw)
     notify.assert_called_once()
+
+
+def test_unpublished_workdir_does_not_query_backend(qtbot, plugin_module, git_flag, tmp_path):
+    host = _host(tmp_path)
+    host._current_workdir = {"other": str(tmp_path)}
+    host._resolve_project_workdir = Mock(side_effect=AssertionError("tray display must not query Worker"))
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    chip = _chip_cls()(host, parent)
+    assert chip.isHidden()
+    host._current_workdir["P"] = str(tmp_path)
+    git_flag["git"] = True
+    chip.on_tray_refresh()
+    assert not chip.isHidden()
+    host._resolve_project_workdir.assert_not_called()

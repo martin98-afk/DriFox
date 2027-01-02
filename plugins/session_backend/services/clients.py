@@ -257,8 +257,6 @@ def _prepare_new_session_scope(backend, sid, setup):
             memory.set_working_directory(project, workdir)
         roots = [workdir, *(memory.additional_workspaces(project, workdir) if memory else ())]
     session.is_temp = temporary
-    if model := setup.get("model"):
-        set_session_model(backend, sid, model["config_id"], model["model_name"], model["provider_name"])
     backend._current_project = project
     resources.set_current_project(project)
     resources.set_workdir(workdir)
@@ -488,6 +486,14 @@ class Client:
 
     def command(self, name, *args, **kwargs):
         backend = self.backend
+        if name == "start_team_navigation":
+            from .team_navigation import start
+
+            return start(backend, *args, **kwargs)
+        if name == "leave_team_navigation":
+            from .team_navigation import leave
+
+            return leave(backend, *args, **kwargs)
         if name == "commit_generated_title":
             from .session_actions import rename
 
@@ -642,8 +648,15 @@ class Client:
                     if not os.path.isdir(target_workdir):
                         raise LookupError("临时工作目录不可用")
                 else:
+                    workspace_record = record
+                    if target_team and not backend._is_session_pinned(sid):
+                        shared = team_manager.get_project_for_run_id(target_team["run_id"])
+                        if shared and shared != project:
+                            project = shared
+                            workspace_record = {"project": project}
+                            workdir_hint = None
                     target_workdir, target_worktree, persist_workdir = _activation_workspace(
-                        backend, record, workdir_hint, previous_temp=previous_session.is_temp
+                        backend, workspace_record, workdir_hint, previous_temp=previous_session.is_temp
                     )
                 previous_saved = False
                 if kwargs.get("dirty") and not old_running and not previous_session.is_temp:
@@ -869,8 +882,19 @@ class Client:
                 return True
             setup = kwargs.pop("new_session_setup", None)
             scope = None
-            if setup and "project" in setup:
-                scope = _prepare_new_session_scope(backend, args[0], setup)
+            if setup is not None:
+                # Model selection belongs to the ordered select receipt for both kinds of
+                # new session. Do not turn ordinary sessions into scoped ones: their
+                # workdir policy and SessionStart ownership are different.
+                sid = args[0]
+                current = backend.get_current_session()
+                if current is None or current.session_id != sid or not backend.owns_session(sid):
+                    raise LookupError("新会话已切换")
+                if "project" in setup:
+                    scope = _prepare_new_session_scope(backend, sid, setup)
+                if model := setup.get("model"):
+                    if set_session_model(backend, sid, model["config_id"], model["model_name"], model["provider_name"]) is None:
+                        raise LookupError("新会话模型设置失效")
             runner = backend.bind_ui_session(*args, **kwargs)
             if setup is None:
                 return runner is not None
@@ -896,13 +920,14 @@ class Client:
                     previous = setup["previous_sid"]
                     if run and _commit_shared_project(manager, previous, run, scope["project"]):
                         # run 团队的显示名不是 TeamManager 的存储命名空间。
+                        manager.set_team_workdir(scope["workdir"], run_id=run)
                         scope["shared_project"] = {"run": run, "team": "default"}
                     elif not run and _commit_legacy_shared_project(manager, previous, team, scope["project"]):
                         scope["shared_project"] = {"run": "", "team": team}
                 if current := backend.get_current_session(sid):
                     backend.trigger_session_start_hook(current)
                 record = backend.get_agent(agent)
-                result.update(scope, agent_description=record.description if record else "")
+                result.update(scope, agent_description=getattr(record, "description", ""))
             return result
         if name == "ensure_runner":
             return backend.ensure_session_runner(*args, **kwargs) is not None

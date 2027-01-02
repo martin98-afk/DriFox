@@ -221,3 +221,13 @@ def test_disabled_title_uses_local_fallback_without_request(monkeypatch):
     assert committed == [("w", "本地标题")]
     assert not ctrl._inflight
     pool["model.complete"].assert_not_called()
+
+
+def test_new_title_provider_avoids_read_before_submit():
+    pool = _pool()
+    pool["session.read"] = Mock(side_effect=AssertionError("sync title read"))
+    pool["session.title.commit"] = Mock(return_value=True)
+    controller = _load_generator()._TitleController(pool)
+    controller._on_result("w", "s", "标题")
+    pool["session.read"].assert_not_called()
+    pool["session.title.commit"].assert_called_once_with("w", "标题", session_id="s", defer=True)

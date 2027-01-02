@@ -368,14 +368,17 @@ class SessionClient(QObject):
     withdraw_interject = partialmethod(_send, "withdraw_interject")
     reclaim_pending_interjects = partialmethod(_send, "reclaim_pending_interjects")
     take_recovered_interjects = partialmethod(_send, "take_recovered_interjects")
-    def prepare_startup_async(self, name):
-        def settled(_result, error):
+    def prepare_startup_async(self, name, settled=None):
+        def ready(result, error):
             if error is not None:
                 from loguru import logger
 
                 logger.warning(f"启动准备 {name} 失败: {error}")
+            if settled is not None:
+                settled(result, error)
 
-        return self._transport.command(self._key, "submit_startup_preparation", settled, name)
+        return self._transport.command(self._key, "submit_startup_preparation", ready, name)
+
 
     prepare_memory = partialmethod(_send, "prepare_memory")
     prepare_tools = partialmethod(_send, "prepare_tools")
@@ -427,6 +430,14 @@ class SessionClient(QObject):
 
     def query_workspace_team_scope(self, sid, settled):
         return self._transport.command(self._key, "query_workspace_team_scope", settled, sid)
+
+    def start_team_navigation(self, sid, name, roles, model, settled, *, link_origin=False):
+        return self._transport.command(
+            self._key, "start_team_navigation", settled, sid, name, roles, model, link_origin=link_origin,
+        )
+
+    def leave_team_navigation(self, sid, expected, settled, **options):
+        return self._transport.command(self._key, "leave_team_navigation", settled, sid, expected, **options)
 
     def query_team_management(self, sid, settled):
         return self._transport.command(self._key, "query_team_management", settled, sid)

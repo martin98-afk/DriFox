@@ -3,7 +3,7 @@
 
 宿主已判完「该不该生成」，本模块只负责生成什么标题。从
 plugins/model_backend/inference/topic_summary.py 迁入两套 prompt、JSON 提取、失败回退。
-提交前用 session.read 比对 session_id 实现取消（切会话 / 关页丢弃结果）。
+新宿主按会话身份异步提交，旧宿主保留 session.read 校验。
 """
 from __future__ import annotations
 
@@ -198,6 +198,19 @@ class _TitleController:
         with self._lock:
             self._inflight.discard((window_id, session_id))
         if not title:
+            return
+        # The new provider validates ownership and manual-title state in the Worker.
+        # Avoid the synchronous read + rename sequence in the GUI callback.
+        try:
+            self._pool["session.title.commit"](window_id, title, session_id=session_id, defer=True)
+            return
+        except TypeError as exc:
+            # Only fall back for a legacy signature, not an error after submission.
+            if "defer" not in str(exc) or "keyword" not in str(exc):
+                logger.warning(f"[system-title-generator] 标题提交失败: {exc}")
+                return
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[system-title-generator] 标题提交失败: {exc}")
             return
         try:
             # 定向到发起窗口 + 发起会话：无参会解析到全局活跃窗口，切会话后误杀/误写结果。

@@ -28,9 +28,9 @@ from . import dispatch
 
 
 class _Task:
-    __slots__ = ("name", "fn", "priority", "delay_ms", "once", "ran", "started", "async_run")
+    __slots__ = ("name", "fn", "priority", "delay_ms", "once", "ran", "started", "async_run", "submit_run")
 
-    def __init__(self, name, fn, priority, delay_ms, once, async_run=False):
+    def __init__(self, name, fn, priority, delay_ms, once, async_run=False, submit_run=False):
         self.name = name
         self.fn = fn
         self.priority = priority
@@ -40,6 +40,7 @@ class _Task:
         # started：异步任务已投递到后台线程但尚未回填 ran（防重复启动）
         self.started = False
         self.async_run = async_run
+        self.submit_run = submit_run
 
 
 class DeferredTaskQueue:
@@ -91,6 +92,12 @@ class DeferredTaskQueue:
         fn 必须不碰 Qt widget（后台线程），且自身幂等。
         """
         return self._register_task(_Task(name, fn, "idle", int(delay_ms), True, async_run=True))
+
+    def register_submission(self, name, submit, *, priority="critical", delay_ms=0):
+        """Submit on the owner loop, but unblock dependencies only on the receipt."""
+        if priority not in ("critical", "idle"):
+            raise ValueError(f"不支持的延迟任务优先级 {priority!r}")
+        return self._register_task(_Task(name, submit, priority, int(delay_ms), True, submit_run=True))
 
     def _register_task(self, task: _Task) -> "DeferredTaskQueue":
         name = task.name
@@ -282,6 +289,19 @@ class DeferredTaskQueue:
 
     def _run_task(self, task: _Task):
         fn, task.fn = task.fn, None  # 保留已执行标记，及时释放捕获窗口或历史消息的闭包
+        if task.submit_run:
+            task.started = True
+
+            def done(_result=None, error=None):
+                if error is not None:
+                    logger.warning(f"[DeferredTaskQueue] 提交任务 {task.name} 失败: {error}")
+                self._on_async_task_done(task)
+
+            try:
+                fn(done)
+            except Exception as error:
+                done(None, error)
+            return
         if task.async_run:
             task.started = True
             try:
@@ -314,7 +334,7 @@ class DeferredTaskQueue:
 
     def _on_async_task_done(self, task: _Task):
         """任务可能已取消并重新注册，旧回执不能放行新任务的依赖。"""
-        if self._stopped or self._tasks.get(task.name) is not task:
+        if self._stopped or self._tasks.get(task.name) is not task or task.ran:
             return
         task.ran = True
         if task.once:

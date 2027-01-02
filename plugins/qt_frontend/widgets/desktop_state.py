@@ -164,29 +164,59 @@ class DesktopState(QObject):
             if isinstance(value, bool):
                 memory.setdefault(scope, value)
 
-    def open_initial_session(self, view):
-        """在首窗延迟初始化时恢复。保留可交互的草稿，沿用历史导航的取消机制。"""
+    def open_initial_session(self, view, settled=None):
+        """Restore the first conversation after the new-draft receipt, never before it."""
         window = self.parent()
+
+        def complete(result=None, error=None):
+            try:
+                if error is not None:
+                    logger.warning(f"[Desktop] 首个会话创建失败: {error}")
+                    return
+                if not self.enabled:
+                    return
+                if view is not window._draft_window or getattr(view, "_pending_history_load", None):
+                    return
+                sid = self.saved.get("session_id")
+                if not isinstance(sid, str) or not sid or view._is_temp_scope:
+                    return
+                history = view.history_manager
+                if not history:
+                    return
+                revision = getattr(history, "navigation_revision", None)
+                if settled is not None and callable(revision):
+                    # A team member may be hidden inside a merged history row.
+                    # The async activation performs the authoritative existence check.
+                    self.seed_layout(sid)
+                    window.defer_session_activation(sid, member=True)
+                    return
+                if history.is_archiving(sid) or not history.get_session_header(sid, allow_full_read=False):
+                    return
+                self.seed_layout(sid)
+                if not window.defer_session_activation(sid):
+                    window.activate_session_window(sid)
+            except Exception:
+                logger.exception("[Desktop] 无法恢复上次会话")
+            finally:
+                self.ready = True
+                self.schedule()
+                if settled is not None:
+                    settled(result, error)
+
         try:
             if view is not window._draft_window or getattr(view, "_pending_history_load", None):
+                self.ready = True
+                self.schedule()
+                if settled is not None:
+                    settled(None, None)
                 return
-            view._create_new_session(defer_session_start_hook=True)
-            if not self.enabled:
-                return
-            sid = self.saved.get("session_id")
-            if not isinstance(sid, str) or not sid or view._is_temp_scope:
-                return
-            history = view.history_manager
-            if not history or history.is_archiving(sid) or not history.get_session_header(sid, allow_full_read=False):
-                return
-            self.seed_layout(sid)
-            if not window.defer_session_activation(sid):
-                window.activate_session_window(sid)
-        except Exception:
-            logger.exception("[Desktop] 无法恢复上次会话")
-        finally:
-            self.ready = True
-            self.schedule()
+            if settled is None:
+                view._create_new_session(defer_session_start_hook=True)
+                complete()
+            else:
+                view._create_new_session(defer_session_start_hook=True, interactive=True, settled=complete)
+        except Exception as exc:
+            complete(None, exc)
 
     def save(self):
         if self._stopped:

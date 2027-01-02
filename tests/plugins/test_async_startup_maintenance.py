@@ -38,3 +38,26 @@ def test_subagent_cleanup_uses_async_storage_gateway(monkeypatch):
     assert gateway is sync_gateway and callable(settled)
     assert (group, name, args, kwargs) == ('store', 'schedule_subagent_cleanup', (14,), {})
     sync_gateway.assert_not_called()
+
+
+def test_preparation_receipt_uses_async_transport(monkeypatch):
+    from concurrent.futures import Future
+
+    views = connection.SessionViews()
+    remote = Mock(side_effect=AssertionError("startup preparation must not wait"))
+    views.clients["t"] = {"exchange": remote}
+    views.views["t"] = {}
+    views.versions["t"] = 1
+    done = Mock()
+    send = Mock()
+    monkeypatch.setattr(connection, "submit", send)
+    monkeypatch.setattr(views, "_accept", Mock(return_value=None))
+    views.command("t", "submit_startup_preparation", done, "prepare_engines")
+    _, complete = send.call_args.args
+    assert send.call_args.kwargs["name"] == "prepare_engines"
+    done.assert_not_called()
+    result = Future()
+    result.set_result((None, None, None))
+    complete(result)
+    done.assert_called_once_with(None, None)
+    remote.assert_not_called()

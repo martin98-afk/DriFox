@@ -208,3 +208,23 @@ def test_manual_title_rejection_keeps_session_and_team_title(monkeypatch):
     assert not session.user_edited_title
     host._publish_team_title.assert_not_called()
     warning.assert_called_once()
+
+
+def test_deferred_title_commit_targets_worker_and_never_reads_other_session(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from plugins.qt_frontend.capabilities import title_core
+
+    host = _CommitHost(session_id="s-2")
+    backend = SimpleNamespace(commit_generated_title=Mock(), session_by_id=Mock(side_effect=AssertionError("read")))
+    host.backend = backend
+    host._notify_history_data_changed = Mock()
+    monkeypatch.setattr(title_core, "_resolve_window_by_id", lambda wid: host)
+    assert title_core._session_title_commit(host)("w-1", "旧标题", session_id="s-1", defer=True)
+    sid, title, callback = backend.commit_generated_title.call_args.args
+    assert (sid, title) == ("s-1", "旧标题")
+    backend.session_by_id.assert_not_called()
+    callback(True, None)
+    assert host.title_edit.text == ""
+    host._notify_history_data_changed.assert_called_once()

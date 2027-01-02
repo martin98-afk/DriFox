@@ -59,18 +59,12 @@ class IndependentWorktreeChip(QCheckBox):
             return False
 
     def _workdir(self) -> str:
-        """当前窗口生效工作目录（优先宿主解析，缺失退回实例缓存）。"""
-        try:
-            resolver = getattr(self._host, "_resolve_project_workdir", None)
-            if callable(resolver):
-                wd = resolver()
-                if wd:
-                    return str(wd)
-            project = getattr(self._host, "_current_project", "") or ""
-            wd_map = getattr(self._host, "_current_workdir", {}) or {}
-            return str(wd_map.get(project, "") or "")
-        except Exception:
+        """只读工作目录的窗口投影；缺失时等待项目回执触发托盘刷新。"""
+        state = getattr(self._host, "__dict__", {})
+        if state.get("_is_temp_scope", False):
             return ""
+        project = state.get("_current_project") or ""
+        return str((state.get("_current_workdir") or {}).get(project) or "")
 
     def _git_initialized(self) -> bool:
         """工作目录是否在 git 仓库内（含 worktree / 仓库子目录）。"""

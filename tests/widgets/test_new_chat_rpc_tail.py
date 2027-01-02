@@ -30,3 +30,16 @@ def test_model_projection_does_not_send_before_async_new_session_binding():
                            session_manager=SimpleNamespace(get_current_session=lambda: session))
     TeamConversationMixin._store_window_model_for_session(view, session, persist=False)
     assert session.metadata['model'] == {'config_id': 'conf', 'model_name': 'model', 'provider_name': 'openai'}
+
+
+def test_ordinary_model_projection_uses_existing_default_policy_without_write():
+    from plugins.qt_frontend.widgets.conversation.history_sessions_mixin import HistorySessionMixin
+
+    calls = []
+    view = SimpleNamespace(
+        _select_new_session_model=lambda: calls.append("default"),
+        _store_window_model_for_session=lambda s, *, persist: calls.append((s.session_id, persist)),
+    )
+    session = SimpleNamespace(session_id="new")
+    HistorySessionMixin._prepare_new_session_model(view, session, False, None, persist=False)
+    assert calls == ["default", ("new", False)]

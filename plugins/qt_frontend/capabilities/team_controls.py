@@ -1,6 +1,8 @@
 """把团队面板的操作绑定到对话视图。确认前后核对会话及团队，避免跨会话操作。"""
 
 from loguru import logger
+from types import SimpleNamespace
+from weakref import ref
 
 
 def team_controls(host):
@@ -38,9 +40,79 @@ def team_controls(host):
 
         return host.backend.query_team_management(expected_session_id, ready)
 
-    def start(name, *, expected_session_id, roles, carry_draft=False):
+    def _begin(expected_session_id):
+        session = host.session_manager.get_current_session()
+        if (session is None or session.session_id != expected_session_id
+                or host._current_session_id != expected_session_id or host._is_streaming
+                or host.__dict__.get("_history_activation_pending")
+                or host.__dict__.get("_pending_history_load")):
+            raise ValueError("会话正在切换或工作，请稍后重试。")
+        state = {"previous": session, "request": SimpleNamespace(session_id=None), "next": None}
+        host._history_activation_pending = state
+        return session, state
+
+    def _finish(state):
+        from PyQt5 import sip
+        from PyQt5.QtCore import QTimer
+
+        if sip.isdeleted(host) or host.__dict__.get("_is_destroyed"):
+            return False
+        if host.__dict__.get("_history_activation_pending") is not state:
+            return False
+        host._history_activation_pending = None
+        if action := state["next"]:
+            QTimer.singleShot(0, action)
+            return False
+        return True
+
+    def start(name, *, expected_session_id, roles, carry_draft=False, settled=None):
         from ..dependencies import command_parser
         from ..widgets.ui_helpers import is_session_empty
+
+        if settled is not None and callable(getattr(type(host.backend), "start_team_navigation", None)):
+            if not roles or "leader" not in roles:
+                raise ValueError("请选择包含队长的团队模板。")
+            source = host.session_manager.get_current_session()
+            key = host._input_draft_key(session=source)
+            text, attachments = host.input_area.toPlainText(), list(host._attachments)
+            refs = host.input_area.session_references(text) if carry_draft else []
+            model = {}
+            if target := host._team_member_model_selection():
+                cid, selected = target
+                model = {"config_id": cid, "model_name": selected,
+                         "provider_name": (host._valid_configs.get(cid) or {}).get("provider_name", "")}
+            source, state = _begin(expected_session_id)
+            owner = ref(host)
+
+            def ready(receipt, error):
+                live = owner()
+                active = _finish(state)
+                if error is not None or not receipt:
+                    settled(None, error or ValueError("无法创建完整团队"))
+                    return
+                if not active or live is None or live._current_session_id != expected_session_id:
+                    # The confirmed team exists, but a newer navigation owns the view.
+                    settled(True, None)
+                    return
+                target = receipt["leader"]
+                shell = live.window()
+
+                def bound():
+                    if live._current_session_id == target:
+                        if carry_draft and (text or attachments):
+                            _move_draft(live, key, target, text, attachments, refs)
+                        shell._show_conversation_view()
+                        live.input_area.setFocus()
+                    settled(True, None)
+
+                shell._request_history_activation(target, member=True, after_bind=bound)
+
+            try:
+                host.backend.start_team_navigation(expected_session_id, name, list(roles), model, ready,
+                                                   link_origin=not is_session_empty(source) and not source.is_temp)
+            except Exception as error:
+                ready(None, error)
+            return None
 
         source, manager = current(expected_session_id)
         if manager.is_team_member(expected_session_id) or host._is_streaming:
@@ -73,6 +145,48 @@ def team_controls(host):
         return True
 
     def leave(*, expected_session_id, run_id, members, leader, settled, disband=False, task_version=None, retry=None):
+        if callable(getattr(type(host.backend), "leave_team_navigation", None)):
+            source, state = _begin(expected_session_id)
+            expected = {"run_id": run_id, "members": members, "leader": leader,
+                        "task_version": task_version, "retry": retry}
+            worktree = host.__dict__.get("_last_known_worktree") or ""
+            # The Worker flushes the authoritative snapshot before clearing membership.
+            dirty = bool(host.__dict__.get("_session_dirty"))
+            owner = ref(host)
+
+            def completed(receipt, error):
+                live = owner()
+                active = _finish(state)
+                if error is not None or not receipt:
+                    settled(None, error or ValueError("团队离开失败"))
+                    return
+                if live is None or live.__dict__.get("_is_destroyed"):
+                    return
+                if live._current_session_id == expected_session_id:
+                    for mid in receipt["left"]:
+                        live.__dict__.get("_team_mail_errors", set()).discard(mid)
+                    live._session_dirty = False
+                    live._restore_normal_session_context(projected_agent=receipt["agent"])
+                    session = live.session_manager.get_current_session()
+                    if session is not None:
+                        live.title_edit.setText(live._get_session_display_title(session))
+                        live._sync_dialog_title()
+                    live._update_model_selector_btn()
+                    live._notify_history_data_changed()
+                    target = receipt["target"]
+                    if active and target and not disband:
+                        live.window()._request_history_activation(target, member=True)
+                    elif active:
+                        live.input_area.setFocus()
+                settled(True, None)
+
+            try:
+                host.backend.leave_team_navigation(expected_session_id, expected, completed,
+                                                   disband=disband, dirty=dirty, worktree_path=worktree)
+            except Exception as error:
+                completed(None, error)
+            return None
+
         def ready(latest, error):
             if error is not None:
                 settled(None, error)

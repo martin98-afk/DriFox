@@ -330,3 +330,24 @@ class TestCrossProjectSwitch:
         assert svc.switch_to_worktree(mw, str(wt), scope="session", project="项目B") is False
         assert calls == [], "跨项目 session 作用域不得落任何写入"
 
+
+
+def test_branch_display_waits_for_local_workdir_projection(svc, tmp_path, monkeypatch):
+    from drifox_zero.sdk import WorkspaceSelector
+
+    mw = _mw()
+    local = {"root": ""}
+    mw._display_project_workdir = lambda: local["root"]
+    mw._resolve_project_workdir = Mock(side_effect=AssertionError("UI must not wait for Worker workdir"))
+    roots = Mock(return_value=[])
+    monkeypatch.setattr(WorkspaceSelector, "roots", roots)
+    svc.update_branch(mw)
+    mw._resolve_project_workdir.assert_not_called()
+    mw._branch_widget.setVisible.assert_called_with(False)
+    local["root"] = str(tmp_path)
+    svc._branch_cache_set(str(tmp_path), "main")
+    svc.update_branch(mw, workspace_roots=[str(tmp_path)])
+    mw._branch_widget.setText.assert_called_once_with("main")
+    roots.assert_called_once()
+    svc.on_branch_detected(mw, 1, str(tmp_path), "dev", ok=True)
+    mw._resolve_project_workdir.assert_not_called()

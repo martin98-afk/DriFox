@@ -196,6 +196,7 @@ class HistorySessionMixin(ConversationHost):
         *,
         interactive: bool = False,
         target_scope: tuple[str, bool] | None = None,
+        settled=None,
     ):
         """新建会话
 
@@ -240,7 +241,7 @@ class HistorySessionMixin(ConversationHost):
         if activation := self.__dict__.get("_history_activation_pending"):
             activation["next"] = lambda: self._create_new_session(
                 close_history, force_in_place, defer_session_start_hook, keep_worktree, handoff, project_switch,
-                interactive=interactive, target_scope=target_scope,
+                interactive=interactive, target_scope=target_scope, settled=settled,
             )
             return
         if close_history:
@@ -275,7 +276,7 @@ class HistorySessionMixin(ConversationHost):
         previous_sid = getattr(self.backend, "selected_session_id", None) or self._current_session_id
         async_create = getattr(self.backend, "create_session_async", None) if interactive else None
         async_bind = getattr(self.backend, "bind_ui_session_async", None) if interactive else None
-        async_new = callable(async_create) and callable(async_bind) and not defer_session_start_hook and not handoff
+        async_new = callable(async_create) and callable(async_bind) and not handoff
         if async_new and previous_sid:
             # 显示态随服务事件更新；未知时不主动停止一个可能正运行的后端轮次。
             running = self.backend.display_state(previous_sid).get("pinned", self._is_streaming)
@@ -365,6 +366,8 @@ class HistorySessionMixin(ConversationHost):
                     InfoBar.error("新建会话失败", "请重试。", parent=view.window())
                 finally:
                     finish(view)
+                    if settled is not None:
+                        settled(None, error or RuntimeError("新建会话失败"))
 
             def created(session, error):
                 if (view := live_view()) is None:
@@ -383,6 +386,14 @@ class HistorySessionMixin(ConversationHost):
                         fail(view, select_error or "执行端未选中新会话")
                         return
                     try:
+                        if defer_session_start_hook and target_scope is None:
+                            import threading
+
+                            ready = threading.Event()
+                            view._session_start_hook_ready = (session.session_id, ready)
+                            threading.Thread(
+                                target=view._run_deferred_session_start_hook, args=(session, ready), daemon=True,
+                            ).start()
                         view._reset_cards_for_new_session(
                             keep_home, previous_session=previous_session, running_hint=projection["old_pinned"],
                             known_ids=projection["session_ids"],
@@ -394,8 +405,16 @@ class HistorySessionMixin(ConversationHost):
                         host = TabManagerWindow.get_instance()
                         if host and host.get_current_window() is view and (strip := getattr(host, "_activity_strip", None)):
                             strip.set_active_session(session.session_id)
-                    finally:
+                    except Exception as exc:
                         finish(view)
+                        if settled is not None:
+                            settled(None, exc)
+                        logger.exception("新建会话投影失败")
+                    else:
+                        newer_navigation = pending["next"] is not None
+                        finish(view)
+                        if settled is not None:
+                            settled(session, RuntimeError("已选择其他会话") if newer_navigation else None)
 
                 try:
                     setup = {
@@ -405,7 +424,8 @@ class HistorySessionMixin(ConversationHost):
                     }
                     if target_scope is None:
                         view._mark_new_session_temporary(session)
-                        view._prepare_new_session_model(session, keep_worktree, handoff)
+                        view._prepare_new_session_model(session, keep_worktree, handoff, persist=False)
+                        setup["model"] = session.metadata.get("model")
                     else:
                         project, temporary = target_scope
                         view._select_new_session_model()
@@ -422,7 +442,7 @@ class HistorySessionMixin(ConversationHost):
                         fail(view, exc)
 
             try:
-                if target_scope is None:
+                if target_scope is None and not defer_session_start_hook:
                     async_create(created)
                 else:
                     async_create(created, trigger_hook=False)
@@ -452,6 +472,8 @@ class HistorySessionMixin(ConversationHost):
             self._pending_session_hook = False
         self._finish_new_session(session, keep_home, had_messages, keep_worktree, handoff, project_switch,
                                  (_t0, _t1, _t2, _time.perf_counter()))
+        if settled is not None:
+            settled(session, None)
 
     def _reset_cards_for_new_session(self, keep_home, *, previous_session=None, running_hint=None, known_ids=None):
         if keep_home:
@@ -481,11 +503,11 @@ class HistorySessionMixin(ConversationHost):
             _edit_session(self, session, "temporary", enabled=True)
 
 
-    def _prepare_new_session_model(self, session, keep_worktree, handoff):
+    def _prepare_new_session_model(self, session, keep_worktree, handoff, *, persist=True):
         # 交接延续原任务，包括只有 keep_worktree 标记的旧版交接。
         if not handoff and not keep_worktree:
             self._select_new_session_model()
-        self._store_window_model_for_session(session)
+        self._store_window_model_for_session(session, persist=persist)
 
     def _finish_new_session(
         self, session, keep_home, had_messages, keep_worktree, handoff, project_switch, timing, *, binding_projection=None,

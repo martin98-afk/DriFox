@@ -830,41 +830,19 @@ class OpenAIChatToolWindow(
         self.backend.initialize(workdir=initial_workdir, prepare_attachments=self._prepare_background_attachments)
         # ── 批4：backend 延迟创建迁移至队列（N16-N19）+ 前置保护任务（4-0a/N21）──
         q = self._deferred_queue
-
-        def prepare(name):
-            self._safe_timer_call(lambda: self.backend.prepare_startup_async(name))
-
-        q.register(
-            "create_memory_manager",
-            lambda: prepare("prepare_memory"),
-            priority="idle",
-            delay_ms=0,
-        )
-        q.register(
-            "create_tool_resources",
-            lambda: prepare("prepare_tools"),
-            priority="critical",
-            delay_ms=200,
-        )
-        # a1（#F22）：60ms 批预热 LSP 重链 import，把 N17 的 523ms import 锁拆两段
-        q.register(
-            "prewarm_import_lsp",
-            lambda: prepare("warm_lsp"),
-            priority="critical",
-            delay_ms=60,
-        )
-        q.register(
-            "create_engines",
-            lambda: prepare("prepare_engines"),
-            priority="critical",
-            delay_ms=400,
-        )
-        q.register(
-            "warm_git_cache",
-            lambda: prepare("warm_git"),
-            priority="idle",
-            delay_ms=600,
-        )
+        # Deliver completion receipts on the UI loop; the queue waits for the
+        # actual Worker result without parking the Qt thread.
+        for name, operation, priority, delay in (
+            ("create_memory_manager", "prepare_memory", "idle", 0),
+            ("prewarm_import_lsp", "warm_lsp", "critical", 60),
+            ("create_tool_resources", "prepare_tools", "critical", 200),
+            ("create_engines", "prepare_engines", "critical", 400),
+            ("warm_git_cache", "warm_git", "idle", 600),
+        ):
+            q.register_submission(
+                name, lambda done, op=operation: self.backend.prepare_startup_async(op, done),
+                priority=priority, delay_ms=delay,
+            )
         # 4-0a：ChatEngine(N18) 就绪后补执行暂存的智能体切换（O8）
         q.register(
             "apply_pending_agent",
@@ -1888,9 +1866,9 @@ class OpenAIChatToolWindow(
             self.backend.tool_resources_ready.connect(self._on_tool_resources_ready_for_sync)
 
         # 工作目录同步完成后再恢复现场，避免迟到的新建任务覆盖已恢复的对话。
-        q.register(
+        q.register_submission(
             "create_new_session",
-            lambda: self._safe_timer_call(self._open_initial_session),
+            self._open_initial_session,
             priority="critical",
             delay_ms=0,
         )
@@ -1934,6 +1912,7 @@ class OpenAIChatToolWindow(
                 delay_ms=2500,
             )
         # ── 批4：保序约束（O1/O5）+ 屏障（O7）+ 启动（幂等）──
+        q.add_order_constraint("create_tool_resources", "create_new_session")
         q.add_order_constraint("sync_working_directory", "create_new_session")  # O1
         q.add_order_constraint("models_dev_sync", "load_model_configs")  # O5
         # 头像字体缓存冷启动预热：放启动空闲期做，避免首帧计入长任务。
@@ -1958,13 +1937,18 @@ class OpenAIChatToolWindow(
         """
         QTimer.singleShot(0, lambda: self._safe_timer_call(self._sync_startup_working_directory))
 
-    def _open_initial_session(self):
+    def _open_initial_session(self, settled=None):
         window = TabManagerWindow.get_instance()
         state = getattr(window, "_desktop_state", None)
         if state is not None and window.get_current_window() is self:
-            state.open_initial_session(self)
-        else:
+            if settled is None:
+                state.open_initial_session(self)
+            else:
+                state.open_initial_session(self, settled=settled)
+        elif settled is None:
             self._create_new_session(defer_session_start_hook=True)
+        else:
+            self._create_new_session(defer_session_start_hook=True, interactive=True, settled=settled)
 
     def _on_initialization_complete(self):
         """初始化完成后调用，解除保护标志"""

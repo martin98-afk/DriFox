@@ -386,6 +386,11 @@ class WorktreeService:
         except Exception:
             pass
 
+    @staticmethod
+    def _display_workdir(mw: Any) -> str:
+        projection = getattr(mw, "_display_project_workdir", None)
+        return projection() if callable(projection) else (mw._resolve_project_workdir() or "")
+
     def update_branch(self, mw: Any, *, after_turn=False, workspace_roots=None) -> None:
         """刷新分支标签（原 main_widget._update_branch 迁入）。
 
@@ -398,7 +403,7 @@ class WorktreeService:
         bw = getattr(mw, "_branch_widget", None)
         if bw is None:
             return
-        workdir = mw._resolve_project_workdir()
+        workdir = self._display_workdir(mw)
         from drifox_zero.sdk import WorkspaceSelector
 
         # 轮次结束只复核 Git 分支。目录绑定变更、切换项目等普通刷新仍重新读取工作区。
@@ -467,7 +472,7 @@ class WorktreeService:
         self._branch_cache_set(workdir, branch)
         if request_id != getattr(bw, "_detect_request_id", -1):
             return  # 缓存写完后再校验一次（并发切换）
-        if mw._resolve_project_workdir() != workdir:
+        if self._display_workdir(mw) != workdir:
             return  # 当前 workdir 已变：只缓存，不上屏
         self._apply_branch_to_ui(mw, workdir, branch)
 

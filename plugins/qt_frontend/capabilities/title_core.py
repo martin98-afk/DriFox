@@ -27,7 +27,7 @@ def _session_title_commit(host: Any):
     RuntimeError 守卫。
     """
 
-    def commit(window_id: str = "", title: str = "", session_id: str = "") -> bool:
+    def commit(window_id: str = "", title: str = "", session_id: str = "", *, defer: bool = False) -> bool:
         target = _resolve_window_by_id(window_id) if window_id else host
         if target is None:
             return False
@@ -37,6 +37,35 @@ def _session_title_commit(host: Any):
 
         backend = getattr(target, "backend", None)
         sid = str(session_id or "").strip()
+        # The first-party generated-title caller may submit by identity without
+        # synchronously reading a session or writing history on the Qt thread.
+        # A True result for defer means accepted for submission, not persisted.
+        if defer and sid:
+            submit = getattr(backend, "commit_generated_title", None)
+            if callable(submit):
+                from weakref import ref
+
+                owner = ref(target)
+
+                def applied(ok, error=None, queued=False):
+                    view = owner()
+                    if error:
+                        logger.warning(f"[TitleCommit] 自动标题提交失败: {error}")
+                    if not ok or view is None or getattr(view, "_is_destroyed", False):
+                        return
+                    if str(getattr(view, "_current_session_id", "") or "") == sid:
+                        session = view.session_manager.get_current_session()
+                        if session is not None and session.session_id == sid and not session.user_edited_title:
+                            getter = getattr(view, "_get_session_display_title", None)
+                            view.title_edit.setText(getter(session) if callable(getter) else session.topic_summary)
+                            view._sync_dialog_title()
+                    notify = getattr(view, "_notify_history_data_changed", None)
+                    if callable(notify):
+                        notify()
+
+                submit(sid, clean, applied)
+                return True
+
         session = None
         if sid and backend is not None:
             # [统一会话] 定向到发起会话：异步生成期间用户可能已切会话，

@@ -204,7 +204,7 @@ class TeamDialog(FormDialog):
                 raise ValueError(f"团队工具不可用，请在「{_TOOL_SETTINGS}」中启用。")
             item = self.templates[self.picker.currentIndex()]
             return api["start"](
-                item["name"], expected_session_id=self.sid, roles=item["roles"], carry_draft=self.draft.isChecked()
+                item["name"], expected_session_id=self.sid, roles=item["roles"], carry_draft=self.draft.isChecked(), settled=settled
             )
         if self.state["busy"]:
             return api["back"](expected_session_id=self.sid, run_id=self.state["run_id"])

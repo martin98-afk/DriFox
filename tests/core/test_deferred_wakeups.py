@@ -181,3 +181,22 @@ def test_invalid_priority_cannot_spin_the_event_loop(clock):
         queue.register("bad", lambda: None, priority="other")
     assert clock() == 0
     assert clock() is None
+
+
+def test_receipt_task_waits_for_worker_and_ignores_stale_completion(clock):
+    queue = tasks.DeferredTaskQueue()
+    callbacks, ran = [], []
+    queue.register_submission("worker", callbacks.append)
+    queue.register("next", lambda: ran.append("next"), priority="critical")
+    queue.add_order_constraint("worker", "next")
+    queue.start()
+    assert clock() == 0
+    assert not ran and len(callbacks) == 1
+    assert clock() is None
+    queue.cancel("worker")
+    queue.register_submission("worker", callbacks.append)
+    assert clock() == 0 and len(callbacks) == 2
+    callbacks[0](None, None)
+    assert clock() is None and not ran
+    callbacks[1](None, None)
+    assert clock() == 0 and ran == ["next"]

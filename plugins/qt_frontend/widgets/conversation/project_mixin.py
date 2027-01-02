@@ -394,6 +394,14 @@ class ProjectMixin(ConversationHost):
         if svc is not None:
             svc.restore_main_repo(self)
 
+    def _display_project_workdir(self) -> str:
+        """Pure window projection for rendering; authoritative callers keep their resolver."""
+        state = self.__dict__
+        if state.get("_is_temp_scope", False):
+            return str(state.get("_projected_temp_workdir") or "")
+        project = state.get("_current_project", "")
+        return str((state.get("_current_workdir") or {}).get(project) or "")
+
     def _resolve_project_workdir(self) -> Optional[str]:
         """解析当前项目的工作目录（多窗口隔离：实例缓存 → DB → tool_resources）"""
         # 临时对话页：tmp 目录不入实例缓存/DB，三级链会在 DB 层错拿源项目目录，
