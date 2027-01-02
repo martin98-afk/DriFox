@@ -5,7 +5,7 @@ from functools import lru_cache
 
 from PyQt5.QtGui import QIcon
 
-from ....dependencies import plugin_catalog, plugin_display
+from ....dependencies import ui_settings
 
 
 def _text(value):
@@ -23,16 +23,7 @@ def plugin_icon(path: str) -> QIcon:
 
 def _plugin_info(owner):
     try:
-        plugin = plugin_catalog.get_plugin(owner)
-        if plugin:
-            manifest = plugin.manifest
-            icons = plugin.icon_config or {}
-            return {
-                "plugin_title": plugin_display.plugin_display_name(manifest) or owner,
-                "plugin_desc": _text(manifest.get("description")),
-                "icon_light": str(icons.get("light") or ""),
-                "icon_dark": str(icons.get("dark") or ""),
-            }, _mapping(manifest.get("skill_menu"))
+        return ui_settings.skill_display(owner)
     except Exception:
         # 插件卸载或目录服务尚未就绪，仍应允许按名称调用。
         pass

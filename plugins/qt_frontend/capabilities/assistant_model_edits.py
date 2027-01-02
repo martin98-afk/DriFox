@@ -3,7 +3,7 @@
 import json
 import re
 
-from ..dependencies import config_schemas, event_bus
+from ..dependencies import ui_settings, event_bus
 from ..widgets.cards.settings.plugin_config_form import refresh_config_field
 from . import assistant_models as models
 
@@ -41,7 +41,7 @@ def add_profile(cfg, plugin, profile, label, description, expected, value):
     if not isinstance(value, str) or (value and value not in models.candidates(cfg)):
         raise ValueError("请使用 model_options 中的候选原值，或留空跟随统一模型")
     snapshot = models.Snapshot()
-    schema = config_schemas.get(plugin)
+    schema = ui_settings.schema_for(plugin)
     report = models.inventory(cfg, plugin, "", None, "models", snapshot=snapshot)
     old = snapshot.values.get(plugin, {})
     if not schema or "model_profiles" not in old or expected != report["revision"]:
@@ -54,11 +54,11 @@ def add_profile(cfg, plugin, profile, label, description, expected, value):
         raise ValueError("档案 ID 已存在，请选择不同 ID 或修改原档案")
     rows.append(dict(id=profile, label=label or profile, description=description, model=value))
     raw = json.dumps(doc, ensure_ascii=False)
-    if config_schemas.get(plugin) is not schema or not snapshot.store.set_values(
-        plugin, {"model_profiles": raw}, expected=old
+    if not ui_settings.save_public_fields(
+        plugin, {"model_profiles": raw}, expected=old, expected_schema=schema
     ):
         raise RuntimeError("未能保存子代理档案，请重新查询")
-    if snapshot.store.get(plugin, "model_profiles") != raw:
+    if ui_settings.public_value(plugin, "model_profiles") != raw:
         raise RuntimeError("档案回读不一致，请重新查询")
     event_bus().publish(
         "plugin.config.changed", plugin_name=plugin, key="model_profiles", keys=("model_profiles",), source="assistant"
@@ -109,7 +109,7 @@ def _plans(snapshot, targets, value):
         else:
             changes[row["key"]] = value
     for name, (changes, profiles) in pending.items():
-        schema = config_schemas.get(name)
+        schema = ui_settings.schema_for(name)
         old = snapshot.values[name]
         if profiles:
             _profiles(schema, old, profiles, changes)
@@ -147,13 +147,13 @@ def update_models(cfg, plugin, key, profile, expected, value):
     saved = []
     for name, schema, changes, previous in plans:
         try:
-            if config_schemas.get(name) is not schema or not snapshot.store.set_values(
-                name, changes, expected=previous
+            if not ui_settings.save_public_fields(
+                name, changes, expected=previous, expected_schema=schema
             ):
                 raise RuntimeError("未能保存配置")
             saved.append(name)
             for changed, actual in changes.items():
-                if snapshot.store.get(name, changed) != (actual or schema.get_field(changed).default):
+                if ui_settings.public_value(name, changed) != (actual or schema.get_field(changed).default):
                     raise RuntimeError("设置回读不一致")
                 refresh_config_field(name, schema.get_field(changed), actual)
             event_bus().publish(

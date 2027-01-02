@@ -65,7 +65,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from ..dependencies import engine_messages, session_preview, tool_arg_lines
+from ..dependencies import engine_messages, session_preview, tools_registry
 from ..messages import content_to_markdown
 from ..qt.cards import CardSeparator, SimpleCardWidget
 from ..utils.appearance import get_font_family_css, get_icon
@@ -89,7 +89,7 @@ from .inline_disclosure import DisclosureMotion, InlinePanelSection
 from .message_footer import FooterActions, UserFooterActions, UserFooterSlot, footer_font_size
 from .modules.identity_header import _qcolor
 from .modules.message_bubble import MessageBubble, ensure_bubble_contrast
-from .render_helpers import _format_natural_preview, render_tool_block
+from .render_helpers import render_tool_block
 from .simple_hover_tooltip import install_hover_tooltip, show_immediate_tooltip
 from .waiting_dots import DOTS_WIDTH, PERIOD_MS, paint_waiting_dots
 
@@ -104,7 +104,6 @@ from .card_render_core import (
     FINISH_HEIGHT_ANIM_MS,
     FINISH_HEIGHT_ANIM_WINDOW_S,
     FINISH_HEIGHT_TRACK_FACTOR,
-    _FILE_EDIT_TOOLS_FALLBACK_TEXT,
     _MAX_CHART_PAYLOAD_B64,
     _placeholder_qss,
     _QWIDGETSIZE_MAX,
@@ -2070,15 +2069,13 @@ class MessageCard(SimpleCardWidget):
         if all(n == 1 for n in counts.values()):
             return specs
 
-        from ..dependencies import plugin_catalog, plugin_display
+        from ..dependencies import ui_settings
 
-        manager = plugin_catalog
         used = {label for key, label in specs if key not in tabs or counts[label] == 1}
         for index, (key, label) in enumerate(specs):
             if key not in tabs or counts[label] == 1:
                 continue
-            plugin = manager.get_plugin(tabs[key].plugin_name) if manager.is_initialized() else None
-            name = plugin_display.plugin_display_name(plugin.manifest) if plugin else ""
+            name = ui_settings.plugin_label(tabs[key].plugin_name, fallback="")
             if not name or name in used:
                 name = f"{label} · {key}"
             specs[index] = (key, name)
@@ -7306,56 +7303,12 @@ class MessageCard(SimpleCardWidget):
         # 🆕 第一次工具参数到达时，标记当前思考块为完成态（💡）
         # 修复 bug：reasoning 流结束 → tool_call 开始时，思考块 DOM 还显示"思考中"
         self._maybe_finish_thinking_for_tool(tool_call_id)
-        preview = ""
-        char_count = 0
-        add_lines = 0
-        del_lines = 0
-        if partial_args:
-            # tool_call_started 会再次送达无预览字段的原始参数，沿用工作线程的快照统计。
-            snapshot = partial_args.get("_snapshot_lines")
-            if isinstance(snapshot, (tuple, list)) and len(snapshot) == 2 and all(type(n) is int for n in snapshot):
-                self._tool_snapshot_lines[tool_call_id] = (snapshot[0], snapshot[1])
-            display = {k: v for k, v in partial_args.items() if not k.startswith("_")}
-            if display:
-                try:
-                    natural = _format_natural_preview(tool_name, display)
-                    if natural:
-                        # 有实参时：显示自然语言描述 + "中"，不需要字符数进度
-                        preview = natural + "中"
-                        char_count = 0
-                    else:
-                        args_str = json.dumps(display).decode("utf-8")
-                        if len(args_str) > 100:
-                            preview = args_str[:100] + "..."
-                        else:
-                            preview = args_str
-                        char_count = 0
-                except Exception:
-                    preview = "..."
-            else:
-                # 参数尚未到达或全是 _ 占位键
-                # 用 _args_len 获取缓冲区实际接收长度作为字符数进度
-                args_len = partial_args.get("_args_len", 0)
-                # 缓冲区提前提取的 _path（运行时 regex 提取），用于预览带真实文件名
-                _path = partial_args.get("_path", "")
-                preview_args = {"path": _path} if _path else {}
-                natural = _format_natural_preview(tool_name, preview_args)
-                if natural:
-                    preview = natural + "中"
-                else:
-                    # 🆕 编辑类工具在 path 未到达时不再空窗「准备中...」
-                    _fallback = _FILE_EDIT_TOOLS_FALLBACK_TEXT.get(tool_name, "")
-                    preview = f"{_fallback}中" if _fallback else "准备中..."
-                char_count = args_len if args_len else len(preview)
-                # 尚无可确认的差异时，编辑工具不显示参数字符数。
-                if tool_name in _FILE_EDIT_TOOLS_FALLBACK_TEXT:
-                    char_count = 0
-                add_lines = int(partial_args.get("_add_lines") or 0)
-                del_lines = int(partial_args.get("_del_lines") or 0)
-            if tool_call_id in self._tool_snapshot_lines:
-                add_lines, del_lines = self._tool_snapshot_lines[tool_call_id]
-            elif display:
-                add_lines, del_lines = tool_arg_lines.estimate_parsed_lines(tool_name, display)
+        preview, char_count, add_lines, del_lines, snapshot = tools_registry().parameter_preview(
+            tool_name, partial_args, previous_snapshot=self._tool_snapshot_lines.get(tool_call_id)
+        )
+        # Snapshot cache is UI-local state for this particular live card.
+        if snapshot is not None:
+            self._tool_snapshot_lines[tool_call_id] = snapshot
         self._inject_tool_streaming_html(
             tool_call_id,
             tool_name,
@@ -7383,30 +7336,7 @@ class MessageCard(SimpleCardWidget):
         """
         if tool_call_id in self._finished_streaming_ids:
             return
-        preview = ""
-        char_count = 0
-        if arguments:
-            display = {k: v for k, v in arguments.items() if not k.startswith("_")}
-            if display:
-                try:
-                    natural = _format_natural_preview(tool_name, display)
-                    if natural:
-                        # 完成态：自然语言描述，不加"中"后缀
-                        preview = natural
-                        char_count = len(preview)
-                    else:
-                        args_str = json.dumps(display).decode("utf-8")
-                        if len(args_str) > 100:
-                            preview = args_str[:100] + "..."
-                        else:
-                            preview = args_str
-                        char_count = len(args_str)
-                except Exception:
-                    preview = "..."
-            else:
-                # 参数全部是 _ 前缀占位键（preview 阶段），仅更新状态不覆盖文字
-                self._inject_tool_streaming_html(tool_call_id, tool_name, preview=None, char_count=0, completed=True)
-                return
+        preview, char_count, _, _, _ = tools_registry().parameter_preview(tool_name, arguments, completed=True)
         self._inject_tool_streaming_html(tool_call_id, tool_name, preview, char_count, completed=True)
 
     def _forget_tool_preview(self, tool_call_id: str) -> None:

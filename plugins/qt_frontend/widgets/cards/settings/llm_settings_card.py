@@ -5132,16 +5132,16 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     def _settings_search_index(self):
         """按当前插件声明复用索引。插件重新加载、标签页和表单注册更新时失效。"""
-        from ....dependencies import config_schemas, plugin_display
+        from ....dependencies import ui_settings
         from ....ui_plugin_registry import UIPluginRegistry
         from .setting_search import SettingsIndex
 
         cards = UIPluginRegistry.get_instance().get_settings_cards()
-        schemas = config_schemas.list_schemas()
+        schemas = ui_settings.schemas()
         snapshot = (cards, schemas, list(self._plugin_tab_infos.values()))
         cached = self.__dict__.get("_nav_plugin_index")
         if cached is None or cached[0] != snapshot:
-            index = SettingsIndex(self, cards, schemas, plugin_display.plugin_display_name)
+            index = SettingsIndex(self, cards, schemas, ui_settings.manifest_label)
             self._nav_plugin_index = (snapshot, index)
         return self._nav_plugin_index[1]
 

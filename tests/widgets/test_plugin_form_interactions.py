@@ -94,7 +94,7 @@ def test_failed_switch_write_and_env_override_restore_actual_value(qtbot, schema
 def test_localized_header_tracks_required_status(qtbot, schema, monkeypatch):
     fake = SimpleNamespace(manifest={"display_name": {"zh": "示例插件"}}, icon_config=None)
     pm = SimpleNamespace(is_initialized=lambda: True, get_plugin=lambda _: fake)
-    monkeypatch.setattr(dependencies, "plugin_catalog", pm)
+    monkeypatch.setattr("plugins.extension_host.services.settings_ui._manager", lambda: pm)
     assert PluginConfigStore().set_values(_NAME, {"name": " "})
     card = PluginConfigCard(_NAME)
     qtbot.addWidget(card)

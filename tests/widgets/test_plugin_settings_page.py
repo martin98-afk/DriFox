@@ -40,6 +40,9 @@ class _FakePM:
     def list_plugins(self):
         return list(self._plugins)
 
+    def get_plugin(self, name: str):
+        return next((plugin for plugin in self._plugins if plugin.name == name), None)
+
     def is_enabled(self, name: str) -> bool:
         return name in self._enabled
 
@@ -269,12 +272,14 @@ def test_filter_pending(env, qapp):
 
 
 def test_optional_empty_settings_are_not_missing_and_status_words_are_searchable(env, qtbot, monkeypatch):
-    original = page_mod.evaluate_config_status
+    from plugins.extension_host.services import settings_ui
 
-    def status(name, schema=None):
+    original = settings_ui._status
+
+    def status(name, schema):
         return ("unconfigured", []) if name == "git-panel" else original(name, schema)
 
-    monkeypatch.setattr(page_mod, "evaluate_config_status", status)
+    monkeypatch.setattr(settings_ui, "_status", status)
     page = page_mod.PluginSettingsPage()
     qtbot.addWidget(page)
     page.resize(980, 600)
@@ -957,7 +962,7 @@ def test_row_reuses_icon_until_source_or_plugin_changes(env, qapp, qtbot, monkey
     qtbot.addWidget(page)
     page.reload()
     _pump(qapp)
-    row = next(r for r in page._rows if r._entry.info is info)
+    row = next(r for r in page._rows if r._entry.info.name == info.name)
     assert calls == [False]
     page.refresh_style()
     assert calls == [False]
@@ -1341,7 +1346,7 @@ def test_same_order_reload_reuses_rows_and_replaces_content(env, qapp, qtbot, mo
     from PyQt5.QtGui import QColor, QPixmap
 
     def icon(info, size):
-        if color := info.manifest.get("test_color"):
+        if color := env.get_plugin(info.name).manifest.get("test_color"):
             pix = QPixmap(size, size)
             pix.fill(QColor(color))
             return pix

@@ -32,7 +32,7 @@ def register_system(services):
 
         services.provide("file_operations", file_operations)
         services.provide("file_changes", file_changes)
-        provide("scoped", "settings_action", "catalog")
+        provide("scoped", "settings_action", "catalog", "desktop_catalog")
         provide("capability_delivery", "capability_embeddings", "capability_index", "capability_management")
         provide("child_session", "command_runtime", "command_safety", "delivery_evidence")
         provide("resources", "facets", "invocations")

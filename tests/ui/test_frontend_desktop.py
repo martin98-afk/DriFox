@@ -103,10 +103,10 @@ def test_frontend_plugin_preferences(monkeypatch):
     config = PluginConfigSchema("weather", "天气", fields)
     data = {"enabled": False}
     events = []
-    reg = SimpleNamespace(get=lambda name: config)
-    store = SimpleNamespace(get=lambda name, key: data[key], set_values=lambda name, fields: not data.update(fields))
-    monkeypatch.setattr(dependencies, "config_schemas", reg)
-    monkeypatch.setattr(dependencies, "plugin_config_store", SimpleNamespace(PluginConfigStore=lambda: store))
+    from plugins.extension_host.services import settings_ui
+    monkeypatch.setattr(settings_ui, "schema_for", lambda name: config)
+    store = SimpleNamespace(get=lambda name, key: data[key], set_values=lambda name, fields, **kw: not data.update(fields))
+    monkeypatch.setattr(settings_ui.plugin_config_store, "PluginConfigStore", lambda: store)
     monkeypatch.setattr(
         dependencies, "event_bus", lambda: SimpleNamespace(publish=lambda name, **kw: events.append(kw))
     )

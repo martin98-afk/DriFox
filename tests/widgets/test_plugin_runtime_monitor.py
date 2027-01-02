@@ -82,8 +82,6 @@ def test_reopen_and_hot_refresh_repair_stale_orientation(page, qapp):
 
 
 def test_monitor_failure_is_not_an_empty_healthy_list(page, monkeypatch):
-    from plugins.qt_frontend import dependencies
-
     view, _ = page
     view._monitor_button.click()
     monitor = view._monitor
@@ -91,7 +89,7 @@ def test_monitor_failure_is_not_an_empty_healthy_list(page, monkeypatch):
     def unavailable(*a, **kw):
         raise RuntimeError("private exception detail")
 
-    monkeypatch.setattr(dependencies, "inspect_plugins", unavailable)
+    monkeypatch.setattr("plugins.extension_host.capabilities.inspection.inspect_plugins", unavailable)
     monitor.refresh()
     assert "不可用" in monitor._summary.text()
     assert "private" not in monitor._summary.text()

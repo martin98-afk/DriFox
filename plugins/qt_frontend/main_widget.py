@@ -5679,12 +5679,12 @@ class OpenAIChatToolWindow(
             return
         OpenAIChatToolWindow._tool_reload_notice_registered = True
         try:
-            from .dependencies import subscribe_tool_reloads
+            from .dependencies import tools_registry
 
             if tool_window._tool_reload_notice_bridge is None:
                 tool_window._tool_reload_notice_bridge = _ToolReloadNoticeBridge()
                 tool_window._tool_reload_notice_bridge.notified.connect(OpenAIChatToolWindow._on_tool_reload_notice)
-            if not subscribe_tool_reloads(tool_window._tool_reload_notice_bridge.reloaded.emit):
+            if not tools_registry().subscribe_reload_notice(tool_window._tool_reload_notice_bridge.reloaded.emit):
                 OpenAIChatToolWindow._tool_reload_notice_registered = False
                 return
             logger.debug("[ToolReloadNotice] 工具热重载风险通知监听已注册")

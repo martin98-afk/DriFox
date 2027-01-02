@@ -48,6 +48,14 @@ def register(services):
         "disabled_items",
     )
     publish_module(
+        "ui_settings",
+        ".settings_ui",
+        "schema_for", "schemas", "config_status", "form_values", "save_form_field",
+        "public_value", "save_public_fields", "pipeline_groups", "pipeline_values", "save_pipeline_fields",
+        "plugin_label", "manifest_label", "skill_display", "catalogue", "icon_paths",
+        "runtime_overview", "runtime_detail",
+    )
+    publish_module(
         "component_switches",
         ".desktop_plugins",
         "component_entries",

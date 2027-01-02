@@ -233,4 +233,136 @@ class Catalog:
         return ToolRegistry.get_instance().preview_target(*args, **kwargs)
 
 
+# Desktop callers need presentation and its notifications, not the result
+# constructor, a raw plugin renderer, or the execution-side streaming parser.
+# Keep this dedicated to the desktop grant so other Catalog consumers do not
+# implicitly acquire the new reload-notice operation.
+_FILE_EDIT_FALLBACK = {"write": "写入文件", "edit": "编辑文件", "multi_edit": "批量编辑文件"}
+
+
+class DesktopCatalog:
+    __slots__ = ()
+
+    has = Catalog.has
+    get = Catalog.get
+    list = Catalog.list
+    group_map = Catalog.group_map
+    tools_in_group = Catalog.tools_in_group
+    prepare = Catalog.prepare
+    control_snapshot = Catalog.control_snapshot
+    plugin_usage = Catalog.plugin_usage
+    presentation = Catalog.presentation
+    icon_for = Catalog.icon_for
+    version = Catalog.version
+    on_change = Catalog.on_change
+    off_change = Catalog.off_change
+    get_icon = Catalog.get_icon
+    get_cn_name = Catalog.get_cn_name
+    get_meta = Catalog.get_meta
+    get_render_mode = Catalog.get_render_mode
+    is_ui_managed = Catalog.is_ui_managed
+    is_interactive = Catalog.is_interactive
+    keep_in_content_tools = Catalog.keep_in_content_tools
+    open_preview = Catalog.open_preview
+    preview_target = Catalog.preview_target
+
+    def preview_text(self, tool_name: str, arguments: dict | None = None):
+        """Return the registered preview text, without handing UI a callback."""
+        try:
+            render = ToolRegistry.get_instance().get_preview(tool_name)
+            if render is not None:
+                return render(arguments or {}) or ""
+        except Exception:
+            pass
+        return ""
+
+    def render_output(self, tool_name: str, arguments: dict, content: str, success: bool,
+                      *, diff=None, echarts=None):
+        """Invoke only the already registered result renderer, with the original
+        output and existing legacy ToolResult semantics. Never invoke a tool's
+        implementation or return the renderer itself.
+        """
+        from ..toolkit.result import ToolResult
+
+        renderer = ToolRegistry.get_instance().get_render(tool_name)
+        if renderer is None:
+            return None
+        result = ToolResult(True, content=content, diff=diff, echarts=echarts)
+        return renderer(result, tool_name, arguments, success)
+
+    def primary_result_image(self, image_data):
+        """Current configuration-card result view displays its first valid image."""
+        from ..toolkit.result import as_image_list
+
+        images = as_image_list(image_data)
+        return images[0] if images else None
+
+    def parameter_preview(self, tool_name: str, arguments: dict | None, *, completed=False,
+                          previous_snapshot=None):
+        """Resolve streamed or completed parameter display from the same rules.
+
+        Only caller-owned current arguments and the UI's previous count enter;
+        the returned fields contain no registration object or tool callback.
+        """
+        from orjson import dumps
+        from ..execution.tool_arg_lines import estimate_parsed_lines
+
+        preview, chars, added, deleted = "", 0, 0, 0
+        snapshot = previous_snapshot
+        if not arguments:
+            return preview, chars, added, deleted, snapshot
+        visible = {key: value for key, value in arguments.items() if not key.startswith("_")}
+        if not completed:
+            current = arguments.get("_snapshot_lines")
+            if (isinstance(current, (tuple, list)) and len(current) == 2
+                    and all(type(value) is int for value in current)):
+                snapshot = current[0], current[1]
+        if visible:
+            try:
+                natural = self.preview_text(tool_name, visible)
+                if natural:
+                    preview = natural if completed else natural + "中"
+                    chars = len(preview) if completed else 0
+                else:
+                    serialized = dumps(visible).decode("utf-8")
+                    preview = serialized[:100] + "..." if len(serialized) > 100 else serialized
+                    chars = len(serialized) if completed else 0
+            except Exception:
+                preview = "..."
+        elif completed:
+            # Completion with only hidden progress keys changes status, not text.
+            return None, 0, 0, 0, snapshot
+        else:
+            path = arguments.get("_path", "")
+            natural = self.preview_text(tool_name, {"path": path} if path else {})
+            fallback = _FILE_EDIT_FALLBACK.get(tool_name)
+            preview = natural + "中" if natural else (fallback + "中" if fallback else "准备中...")
+            chars = 0 if fallback else arguments.get("_args_len", 0) or len(preview)
+            added = int(arguments.get("_add_lines") or 0)
+            deleted = int(arguments.get("_del_lines") or 0)
+        if not completed:
+            if snapshot is not None:
+                added, deleted = snapshot
+            elif visible:
+                added, deleted = estimate_parsed_lines(tool_name, visible)
+        return preview, chars, added, deleted, snapshot
+
+    def is_parameter_placeholder(self, tool_name: str, text: str, char_count: int):
+        """Initial generic progress is not a real, path-specific preview."""
+        if text == "准备中...":
+            return True
+        if not char_count and tool_name not in _FILE_EDIT_FALLBACK:
+            return False
+        generic = self.preview_text(tool_name, {}) or _FILE_EDIT_FALLBACK.get(tool_name)
+        return bool(generic and text == generic + "中")
+
+    def subscribe_reload_notice(self, listener):
+        """Subscribe to watcher changes only (not intentional startup scans)."""
+        from ..loaders.plugin_tool_loader import subscribe_reloads
+
+        return subscribe_reloads(listener)
+
+
 catalog = Catalog()
+
+desktop_catalog = DesktopCatalog()

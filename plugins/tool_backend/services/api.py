@@ -15,6 +15,12 @@ def _catalog():
     return catalog
 
 
+def _desktop_catalog():
+    from .catalog import desktop_catalog
+
+    return desktop_catalog
+
+
 def _settings_action(*args, **kwargs):
     from ..execution.settings_action import run
 
@@ -75,6 +81,7 @@ def register(services):
     publish_module("scoped", "..execution.scoped", "available", "Session", "ToolFailure", "workspace_path")
     services.provide("settings_action", _settings_action)
     services.provide("catalog", _catalog)
+    services.provide("desktop_catalog", _desktop_catalog)
     services.provide("mcp_clients", _mcp_clients)
     services.provide("registry", _registry)
     services.provide("sandbox_config", _sandbox_config)

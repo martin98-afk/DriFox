@@ -46,9 +46,8 @@ from ....qt.config import isDarkTheme
 from loguru import logger
 
 from drifox_zero.capabilities.catalog import expand, get as capability_spec
-from ....dependencies import plugin_display
 from drifox_zero.kernel import COMPONENT_ORDER
-from ....dependencies import config_schemas
+from ....dependencies import ui_settings
 from ....utils.design_tokens import Colors, set_style_sheet_if_changed
 from ....utils.scroll_tuning import install_fast_wheel, scroll_wheel_to
 from .plugin_config_form import PluginConfigForm, evaluate_config_status
@@ -71,11 +70,6 @@ _ISSUE_NAMES = {
     "contributions": "贡献项", "capabilities": "能力订阅", "events": "事件订阅", "windows": "窗口服务",
     "executors": "执行器",
 }
-# 「涉及模型」判定：声明这些能力即视为运行期会取用大模型。
-# model.metadata / model.schema 只是读元数据与工具 schema，不消耗 token，不计入。
-_MODEL_USE_CAPS = frozenset(
-    {"model.config", "model.config_for", "model.complete", "model.set", "provider.list", "model.enumerate"}
-)
 # 类型下拉最多直接可见的档位数，超出滚动（默认 -1 会按屏幕高度撑满）
 _TYPE_COMBO_MAX_VISIBLE_ITEMS = 10
 _STATE_RANK = {"missing": 0, "unconfigured": 1, "ok": 1, "none": 3}
@@ -202,7 +196,7 @@ class PluginEntry:
 
     def _build_search_text(self) -> str:
         info = self.info
-        terms = [plugin_display.plugin_display_name(info.manifest), info.name, info.description, *self.components]
+        terms = [info.title, info.name, info.description, *self.components]
         keywords = info.manifest.get("keywords")
         if isinstance(keywords, list):
             terms.extend(word for word in keywords if isinstance(word, str))
@@ -237,7 +231,7 @@ class _PluginListRow(QWidget):
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.StrongFocus)
-        title = plugin_display.plugin_display_name(entry.info.manifest)
+        title = entry.info.title
         self.setAccessibleName(title)
         self.setMinimumHeight(40)
 
@@ -292,7 +286,7 @@ class _PluginListRow(QWidget):
     def bind_entry(self, entry: PluginEntry) -> None:
         self._entry = entry
         self._icon_source = None  # 热更新可能原地替换同名图标
-        title = plugin_display.plugin_display_name(entry.info.manifest)
+        title = entry.info.title
         if self._name.text() != title:
             self._name.setText(title)
             self.setAccessibleName(title)
@@ -483,7 +477,7 @@ def _paint_theme_colors(root: QWidget) -> None:
 
 def _plugin_icon_path(info):
     try:
-        cfg = getattr(info, "icon_config", None)
+        cfg = ui_settings.icon_paths(info.name, generation=info.generation)
         return cfg.get("dark" if isDarkTheme() else "light") if cfg else None
     except Exception:
         return None
@@ -600,7 +594,7 @@ class _PluginDetailView(QWidget):
     def show_entry(self, entry: PluginEntry) -> None:
         self._entry = entry
         info = entry.info
-        self._title.setText(plugin_display.plugin_display_name(info.manifest))
+        self._title.setText(info.title)
         source = "内置" if info.is_system else "用户"
         if getattr(info, "overridden_by", "") == "system":
             source += "（覆盖内置版）"
@@ -694,7 +688,7 @@ class _PluginDetailView(QWidget):
         self._search_cards = {}
         if entry.custom_cards:
             return self._build_custom_cards_page(entry)
-        schema = config_schemas.get(entry.info.name)
+        schema = ui_settings.schema_for(entry.info.name)
         if schema is None:
             return _EmptyHint(
                 "此插件没有可配置项",
@@ -1247,7 +1241,7 @@ class PluginSettingsPage(QWidget):
         selected = self._detail._entry
         if selected is not None:
             for index, entry in enumerate(entries):
-                if entry.info is selected.info:
+                if (entry.info.name, entry.info.generation) == (selected.info.name, selected.info.generation):
                     if not force and signature[index] in self._sig:
                         entries[index] = selected
                     break
@@ -1299,7 +1293,7 @@ class PluginSettingsPage(QWidget):
             signature.append(
                 (
                     e.info.name,
-                    id(e.info),  # 同版本重新装载也要换掉旧实例的表单和图标。
+                    e.info.generation,  # 同版本重装也要换掉旧实例的表单和图标。
                     e.enabled,
                     e.runtime,
                     str(e.info.path),
@@ -1322,12 +1316,7 @@ class PluginSettingsPage(QWidget):
 
     def _collect_entries(self) -> List[PluginEntry]:
         try:
-            from ....dependencies import plugin_catalog
-
-            pm = plugin_catalog
-            if not pm.is_initialized():
-                return []
-            plugins = pm.list_plugins()
+            rows = ui_settings.catalogue()
         except Exception as e:
             logger.warning(f"[PluginSettingsPage] 读取插件清单失败: {e}")
             return []
@@ -1344,32 +1333,7 @@ class PluginSettingsPage(QWidget):
         except Exception as e:  # noqa: BLE001 - 注册表不可用时按无自定义卡处理
             logger.warning(f"[PluginSettingsPage] 读取插件自定义设置卡失败: {e}")
 
-        entries: List[PluginEntry] = []
-        snapshots = pm.runtime_snapshots(plugins)
-        schemas = {s.plugin_name: s for s in config_schemas.list_schemas()}
-        for p in plugins:
-            schema = schemas.get(p.name)
-            state, missing = evaluate_config_status(p.name, schema) if schema is not None else ("none", [])
-            comps = sorted(k for k, v in (p.components or {}).items() if v)
-            # expand 展开通配（`model.*` / `*`），否则通配声明会被字符串比对漏掉
-            caps = expand(p.manifest.get("capabilities") or [])
-            runtime = snapshots.get(p.name) or {}
-            entries.append(
-                PluginEntry(
-                    info=p,
-                    enabled=runtime["enabled"] if runtime else pm.is_enabled(p.name),
-                    runtime=runtime,
-                    state=state,
-                    missing=missing,
-                    has_schema=schema is not None,
-                    schema=schema,
-                    components=comps,
-                    custom_cards=list(custom_map.get(p.name, [])),
-                    uses_model=bool(caps & _MODEL_USE_CAPS),
-                )
-            )
-        entries.sort(key=lambda e: (_STATE_RANK.get(e.state, 3), not e.info.is_system, e.info.name.lower()))
-        return entries
+        return [PluginEntry(**row, custom_cards=list(custom_map.get(row["info"].name, []))) for row in rows]
 
     def _rebuild_rows(self) -> None:
         self._row_timer.stop()

@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 
-from ..dependencies import config_schemas, model_selection, plugin_config_store
+from ..dependencies import ui_settings, model_selection
 from ..widgets.cards.settings.model_picker import FOLLOW_LABEL
 
 _TOPIC = re.compile(r"供应商|服务商|模型|\b(?:providers?|models?|llm)\b", re.I)
@@ -124,13 +124,12 @@ class Snapshot:
     """一次查询内每个设置只取一次，版本包括待写入的原值，避免覆盖并发操作。"""
 
     def __init__(self):
-        self.store = plugin_config_store.PluginConfigStore()
         self.values = {}
 
     def get(self, plugin, key):
         data = self.values.setdefault(plugin, {})
         if key not in data:
-            data[key] = self.store.get(plugin, key)
+            data[key] = ui_settings.public_value(plugin, key)
         return data[key]
 
     def revision(self):
@@ -162,7 +161,7 @@ def inventory(cfg, plugin, query, page, scope, *, snapshot=None):
             has_more=False,
             note="软件的供应商和默认模型见 app。插件模型统一用 scope=models 查询。",
         )
-    schemas = config_schemas.list_schemas()
+    schemas = ui_settings.schemas()
     if plugin:
         schemas = [s for s in schemas if s.plugin_name == plugin]
         if not schemas:

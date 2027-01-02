@@ -664,55 +664,17 @@ class ContextPipelinePage(SettingsWebPage):
     def _threshold_groups() -> list[dict[str, Any]]:
         """从已启用插件的 config_schema 收集带 pipeline 声明的字段，按 group 分组。"""
         try:
-            from ....dependencies import config_schemas, plugin_catalog
+            from ....dependencies import ui_settings
 
-            plugins = plugin_catalog.get_enabled_plugins()
-            schemas = {schema.plugin_name: schema for schema in config_schemas.list_schemas()}
+            return ui_settings.pipeline_groups()
         except Exception as exc:
             logger.warning(f"[ContextPipelinePage] 读取插件配置声明失败: {exc}")
             return []
-        groups: list[dict[str, Any]] = []
-        for plugin in plugins:
-            if getattr(plugin, "load_blocked", False):
-                continue
-            schema = schemas.get(plugin.name)
-            if schema is None:
-                continue
-            fields = [f for f in schema.fields if isinstance(getattr(f, "pipeline", None), dict)]
-            if not fields:
-                continue
-            grouped: dict[str, list[Any]] = {}
-            for field in fields:
-                gid = str((field.pipeline or {}).get("group") or plugin.name)
-                grouped.setdefault(gid, []).append(field)
-            display = plugin.manifest.get("display_name")
-            if isinstance(display, dict):
-                label = str(display.get("zh") or next(iter(display.values()), plugin.name))
-            else:
-                label = str(display or schema.title or plugin.name)
-            for gid, gfields in grouped.items():
-                groups.append({
-                    "id": f"{plugin.name}:{gid}",
-                    "plugin": plugin.name,
-                    "label": label if len(grouped) == 1 else f"{label} · {gid}",
-                    "source": label,
-                    "fields": gfields,
-                })
-        return groups
 
     def _load_settings(self) -> dict[str, Any]:
-        from ....dependencies import plugin_config_store
+        from ....dependencies import ui_settings
 
-        store = plugin_config_store.PluginConfigStore()
-        values: dict[str, Any] = {}
-        for group in self._threshold_groups():
-            try:
-                raw = store.effective_values(group["plugin"])
-            except Exception:
-                raw = {}
-            for field in group["fields"]:
-                values[f"{group['plugin']}::{field.key}"] = raw.get(field.key, field.default)
-        return values
+        return ui_settings.pipeline_values()
 
     @staticmethod
     def _percent_value(group: dict, field: Any, values: dict, window: int) -> int:
@@ -832,20 +794,16 @@ class ContextPipelinePage(SettingsWebPage):
     @staticmethod
     def _plugin_label(plugin_name: str, manifest: dict[str, Any] | None = None) -> str:
         """优先使用插件声明的本地化名称，避免把内部标识放进界面。"""
-        from ....dependencies import plugin_display
+        from ....dependencies import ui_settings
 
         if isinstance(manifest, dict):
-            label = plugin_display.plugin_display_name(manifest)
+            label = ui_settings.manifest_label(manifest)
             if label and label != plugin_name:
                 return label
         try:
-            from ....dependencies import plugin_catalog
-
-            plugin = plugin_catalog.get_plugin(plugin_name)
-            if plugin is not None:
-                label = plugin_display.plugin_display_name(plugin.manifest)
-                if label and label != plugin_name:
-                    return label
+            label = ui_settings.plugin_label(plugin_name)
+            if label and label != plugin_name:
+                return label
         except Exception:
             pass
         return "扩展插件"
@@ -1508,9 +1466,8 @@ class ContextPipelinePage(SettingsWebPage):
         self.draft = proposed
 
     def _apply(self):
-        from ....dependencies import plugin_config_store
+        from ....dependencies import ui_settings
 
-        store = plugin_config_store.PluginConfigStore()
         by_plugin: dict[str, dict[str, str]] = {}
         for key, value in self._draft_values.items():
             if value == self._saved_values.get(key):
@@ -1520,7 +1477,7 @@ class ContextPipelinePage(SettingsWebPage):
                 continue
             by_plugin.setdefault(plugin, {})[field_key] = str(value)
         for plugin, payload in by_plugin.items():
-            if not store.set_values(plugin, payload):
+            if not ui_settings.save_pipeline_fields(plugin, payload):
                 self._message = f"保存「{self._plugin_label(plugin)}」配置失败，请检查日志。"
                 return
         if not self.registry.apply_layout(self.draft):

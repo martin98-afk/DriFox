@@ -202,12 +202,10 @@ class PluginRuntimeMonitor(QWidget):
     def refresh(self):
         if not self.isVisible():
             return
-        params = dict(query=self._search.text(), issues_only=self._issues.isChecked(), limit=30)
+        params = dict(query=self._search.text(), issues_only=self._issues.isChecked())
         try:
-            report = dependencies.inspect_plugins("overview", page=self._page, **params)
-            if self._page > 1 and not report["items"]:
-                self._page = 1
-                report = dependencies.inspect_plugins("overview", page=1, **params)
+            report = dependencies.ui_settings.runtime_overview(page=self._page, **params)
+            self._page = report["page"]
         except Exception as exc:
             self._summary.setText(f"运行监控不可用（{type(exc).__name__}），请核对宿主服务与授权后刷新")
             self._summary.setProperty("failed", True)
@@ -219,8 +217,8 @@ class PluginRuntimeMonitor(QWidget):
             self._set_rows([])
             return
         stats = report["summary"]
-        active = sum(t["active"] for t in report["tasks"])
-        queued = sum(t["queued"] for t in report["tasks"])
+        active = report["active"]
+        queued = report["queued"]
         self._summary.setText(
             f"插件  <b>{stats['plugins']}</b>　　需关注 {stats['attention']}　　托管资源  <b>{stats['resources']}</b>　　"
             + (f"任务  <b>{active}</b> 运行 / <b>{queued}</b> 排队" if active or queued else "暂无运行任务")
@@ -228,7 +226,7 @@ class PluginRuntimeMonitor(QWidget):
         from .monitor_dashboard import summary
 
         summary(self, stats, active, queued)
-        self._position.setText(f"{self._page} / {max(1, (report['total'] + 29) // 30)} 页  ·  {report['total']} 项")
+        self._position.setText(f"{self._page} / {report['pages']} 页  ·  {report['total']} 项")
         self._previous.setEnabled(self._page > 1)
         self._next.setEnabled(report["has_more"])
         self._set_rows(report["items"])
@@ -303,7 +301,7 @@ class PluginRuntimeMonitor(QWidget):
             self._detail.setPlainText("没有匹配的插件")
             return
         try:
-            report = dependencies.inspect_plugins("detail", plugin=name, page=self._detail_page, limit=30)
+            report = dependencies.ui_settings.runtime_detail(name, page=self._detail_page)
         except Exception as exc:
             self._more.hide()
             self._detail.setProperty("markup", None)

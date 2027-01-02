@@ -982,9 +982,7 @@ def _format_natural_preview(tool_name: str, tool_args: dict) -> str:
     try:
         from ..dependencies import tools_registry
 
-        preview_fn = tools_registry().get_preview(tool_name)
-        if preview_fn is not None:
-            return preview_fn(tool_args or {}) or ""
+        return tools_registry().preview_text(tool_name, tool_args)
     except Exception:
         pass
     return ""
@@ -1140,14 +1138,9 @@ def _render_text_output(
     try:
         from ..dependencies import tools_registry
 
-        render_fn = tools_registry().get_render(tool_name)
-        if render_fn is not None:
-            # 闭包签名：render(result, tool_name, tool_args, success)，result 为 ToolResult 对象
-            from ..dependencies import tools_results
-
-            body = render_fn(tools_results.ToolResult(True, content=result), tool_name, tool_args, True)
-            if body:
-                return body
+        body = tools_registry().render_output(tool_name, tool_args, result, True)
+        if body:
+            return body
     except Exception as e:
         logger.warning(f"[render] 工具 {tool_name} render 闭包异常，回退默认渲染: {e}")
 
@@ -1415,13 +1408,10 @@ def render_tool_block(
     if diff:
         try:
             from ..dependencies import tools_registry
-            from ..dependencies import tools_results
 
-            diff_render_fn = tools_registry().get_render(tool_name)
-            if diff_render_fn is not None:
-                body = diff_render_fn(tools_results.ToolResult(True, content=result or "", diff=diff), tool_name, tool_args, success)
-                if body:
-                    diff_html = body
+            body = tools_registry().render_output(tool_name, tool_args, result or "", success, diff=diff)
+            if body:
+                diff_html = body
         except Exception as e:
             logger.warning(f"[render] 工具 {tool_name} diff 渲染闭包异常: {e}")
             diff_html = ""
@@ -1434,13 +1424,10 @@ def render_tool_block(
         try:
             # 工具自定义渲染闭包优先（注册时声明 render 的工具）
             from ..dependencies import tools_registry
-            from ..dependencies import tools_results
 
-            render_fn = tools_registry().get_render(tool_name)
-            if render_fn is not None:
-                body = render_fn(tools_results.ToolResult(True, content=result or "", echarts=echarts), tool_name, tool_args, success)
-                if body:
-                    echarts_html = body
+            body = tools_registry().render_output(tool_name, tool_args, result or "", success, echarts=echarts)
+            if body:
+                echarts_html = body
             if not echarts_html:
                 import base64 as _b64
 

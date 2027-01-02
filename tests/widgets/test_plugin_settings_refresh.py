@@ -151,6 +151,7 @@ def test_same_version_replacement_shows_new_instance_data(settings, qtbot, tmp_p
     page.reload()
     assert page.select_plugin("alpha")
     old = page._detail._form
+    old_generation = page._detail._entry.info.generation
     editor = old._rows["first"]
     assert editor.text() == "旧值"
     editor.setText("旧实例未保存的改动")
@@ -159,7 +160,8 @@ def test_same_version_replacement_shows_new_instance_data(settings, qtbot, tmp_p
     page.reload()
     editor.editingFinished.emit()
     assert store.get("alpha", "first") == "新实例"
-    assert page._detail._entry.info is catalog._plugins[0]
+    assert page._detail._entry.info.generation != old_generation
+    assert page._detail._entry.info is not catalog._plugins[0]
     assert page._detail._form._rows["first"].text() == "新实例"
     qtbot.waitUntil(lambda: sip.isdeleted(old))
 

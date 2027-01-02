@@ -29,7 +29,7 @@ from ....utils.app_icon import AppIcon
 
 from loguru import logger
 
-from ....dependencies import config_schemas
+from ....dependencies import ui_settings
 from .expand_height_mixin import DynamicHeightExpandCardMixin
 
 
@@ -50,7 +50,7 @@ class PluginConfigCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
 
     def __init__(self, plugin_name: str, parent=None):
         self._plugin_name = plugin_name
-        schema = config_schemas.get(plugin_name)
+        schema = ui_settings.schema_for(plugin_name)
         title_text = schema.title if schema else "插件配置"
         # 副标题：归属 + 字段数（不同插件的 schema.title 可能重名，归属是扫视关键）
         plugin_label = self._plugin_display_name()
@@ -86,13 +86,7 @@ class PluginConfigCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         主题图标缺失/读取失败时静默回退 AppIcon.SETTING。
         """
         try:
-            from ....dependencies import plugin_catalog
-
-            pm = plugin_catalog
-            if not pm.is_initialized():
-                return None
-            plugin = pm.get_plugin(self._plugin_name)
-            icon_config = getattr(plugin, "icon_config", None) if plugin else None
+            icon_config = ui_settings.icon_paths(self._plugin_name)
             if not icon_config:
                 return None
             icon_path = icon_config.get("dark" if isDarkTheme() else "light")
@@ -107,12 +101,7 @@ class PluginConfigCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         回退目录名，保证任何情况下副标题都有内容。
         """
         try:
-            from ....dependencies import plugin_catalog, plugin_display
-
-            if plugin_catalog.is_initialized():
-                plugin = plugin_catalog.get_plugin(self._plugin_name)
-                if plugin is not None:
-                    return plugin_display.plugin_display_name(plugin.manifest) or self._plugin_name
+            return ui_settings.plugin_label(self._plugin_name)
         except Exception:
             pass
         return self._plugin_name
@@ -250,10 +239,9 @@ class ToolActionDialog(QDialog):
 
     def _on_result(self, result) -> None:
         """每轮结果：图片刷新展示 + content 刷新状态文案"""
-        from ....dependencies import tools_results
+        from ....dependencies import tools_registry
 
-        images = tools_results.as_image_list(getattr(result, "image_data", None))
-        img = images[0] if images else None
+        img = tools_registry().primary_result_image(getattr(result, "image_data", None))
         if img:
             try:
                 pm = QPixmap()

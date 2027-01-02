@@ -18,7 +18,8 @@ def menu(qtbot, monkeypatch):
         manifest={"name": "paper", "display_name": {"zh": "中文论文"}, "description": "撰写和排版"},
         icon_config={"light": "icons/light/技能.svg", "dark": "icons/技能.svg"},
     )
-    monkeypatch.setattr(skills, "plugin_catalog", SimpleNamespace(get_plugin={"paper": plugin}.get))
+    monkeypatch.setattr("plugins.extension_host.services.settings_ui._manager",
+                        lambda: SimpleNamespace(is_initialized=lambda: True, get_plugin={"paper": plugin}.get))
     entries = [
         {"name": "docx", "plugin_name": "paper", "description": "规范参考文献", "short_description": "排版"},
         {"name": "paper", "plugin_name": "paper", "display_name": "写作", "description": "撰写正文"},
@@ -186,9 +187,9 @@ def test_skill_metadata_and_ungrouped_library(tmp_path, monkeypatch):
         "skill_menu": {"group": False, "items": {"build": {"category": "开发", "display_name": "旧名"}}},
     }
     monkeypatch.setattr(
-        skills,
-        "plugin_catalog",
-        SimpleNamespace(get_plugin=lambda _: SimpleNamespace(manifest=manifest, icon_config=None)),
+        "plugins.extension_host.services.settings_ui._manager",
+        lambda: SimpleNamespace(is_initialized=lambda: True,
+                                get_plugin=lambda _: SimpleNamespace(manifest=manifest, icon_config=None)),
     )
     items = skills.command_catalog(
         [], [entry, {"name": "test", "plugin_name": "library"}], SimpleNamespace(get_ui_command_names=set)

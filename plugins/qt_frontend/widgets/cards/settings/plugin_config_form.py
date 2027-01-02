@@ -44,8 +44,7 @@ from ....utils.app_icon import AppIcon
 
 from loguru import logger
 
-from ....dependencies import plugin_config_store
-from ....dependencies import config_schemas
+from ....dependencies import ui_settings
 from .model_picker import FOLLOW_LABEL, ModelPickerRow, build_model_tree
 
 
@@ -140,37 +139,8 @@ class _FieldRow(QWidget):
 
 
 def evaluate_config_status(plugin_name: str, schema=None) -> Tuple[str, list]:
-    """配置完整度：('missing' | 'unconfigured' | 'ok' | 'none', 缺失字段 label 列表)
-
-    - missing：schema 声明了 required 且当前生效值为空
-    - unconfigured：未声明 required 的老插件，可填字段（text/password/textarea）全空
-    - ok：其余情况
-
-    设置页排序、卡片副标题、详情页状态都读这一处判定，避免多套口径漂移。
-    一次读盘取全部生效值（effective_values），不逐字段 get()。
-    """
-    if schema is None:
-        schema = config_schemas.get(plugin_name)
-    if schema is None:
-        return ("none", [])
-    fields = schema.form_fields
-    # bool/link/action 无「空值」语义。纯开关等表单无需读盘判断完整度。
-    required = [f for f in fields if f.required and f.type not in ("bool", "link", "action")]
-    checked = required or [f for f in fields if f.type in ("text", "password", "textarea")]
-    if not checked:
-        return ("ok", [])
-    try:
-        values = plugin_config_store.PluginConfigStore().effective_values(plugin_name)
-    except Exception as e:  # noqa: BLE001 - 状态判定失败按正常处理，不阻断表单
-        logger.debug(f"[PluginConfigForm] {plugin_name} 配置状态判定失败: {e}")
-        return ("ok", [])
-    # 数字默认值 0 有效，不能用真值判断空缺。
-    missing = [f.label for f in checked if values.get(f.key) is None or not str(values[f.key]).strip()]
-    if required and missing:
-        return ("missing", missing)
-    if len(missing) == len(checked):
-        return ("unconfigured", [])
-    return ("ok", [])
+    """配置完整度由后端统一判定；schema 参数仅保留旧控件调用兼容。"""
+    return ui_settings.config_status(plugin_name)
 
 
 _forms = WeakSet()
@@ -215,7 +185,7 @@ class PluginConfigForm(QWidget):
         layout.setSpacing(0)  # 字段块间距由 _add_field_row 显式控制
         self._layout = layout
 
-        schema = config_schemas.get(plugin_name)
+        schema = ui_settings.schema_for(plugin_name)
         self._form_fields = schema.form_fields if schema else []
         for f in self._form_fields:
             self._build_field(f)
@@ -429,10 +399,10 @@ class PluginConfigForm(QWidget):
 
     def echo(self) -> None:
         """整张表单共享当前配置快照，避免逐字段读盘和重复查找 schema。"""
-        schema = config_schemas.get(self._plugin_name)
+        schema = ui_settings.schema_for(self._plugin_name)
         if not self._rows or schema is None or schema.form_fields != self._form_fields:
             return
-        values = plugin_config_store.PluginConfigStore().effective_values(self._plugin_name)
+        values = ui_settings.form_values(self._plugin_name)
         self._echoing = True
         try:
             for field in self._form_fields:
@@ -473,7 +443,7 @@ class PluginConfigForm(QWidget):
         """
         if self._echoing:
             return
-        schema = config_schemas.get(self._plugin_name)
+        schema = ui_settings.schema_for(self._plugin_name)
         target_field = schema.get_field(key) if schema else None
         control = self._rows.get(key)
         # 换代后旧控件可能在失焦时发信号，禁止写入已经变更的字段。
@@ -491,12 +461,11 @@ class PluginConfigForm(QWidget):
             if text == self._echoed.get(key, ""):
                 return
             value = text.strip()
-        store = plugin_config_store.PluginConfigStore()
-        saved = store.set_values(self._plugin_name, {key: value})
+        saved, actual = ui_settings.save_form_field(self._plugin_name, key, value, expected_field=target_field)
         # 包括开关在内，写入失败或环境变量覆盖时恢复实际生效值。
         self._echoing = True
         try:
-            self._apply_value(control, target_field, store.get(self._plugin_name, key))
+            self._apply_value(control, target_field, actual)
         finally:
             self._echoing = False
         if not saved:
@@ -517,7 +486,7 @@ class PluginConfigForm(QWidget):
         kw = (keyword or "").strip().lower()
         if not kw:
             return True
-        schema = config_schemas.get(self._plugin_name)
+        schema = ui_settings.schema_for(self._plugin_name)
         haystack = [self._plugin_name, schema.title if schema else ""]
         if schema is not None:
             for f in schema.form_fields:

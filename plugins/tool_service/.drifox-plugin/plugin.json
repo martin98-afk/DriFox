@@ -97,6 +97,7 @@
       "tool.scoped",
       "tool.settings_action",
       "tool.catalog",
+      "tool.desktop_catalog",
       "tool.capability_delivery",
       "tool.capability_embeddings",
       "tool.capability_index",

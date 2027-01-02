@@ -2,7 +2,7 @@
 
 import re
 
-from ..dependencies import base_settings, config_schemas, event_bus, plugin_config_store
+from ..dependencies import base_settings, ui_settings, event_bus
 from . import assistant_models, frontend_actions, frontend_panels
 
 _APP = {
@@ -93,7 +93,7 @@ def _page(items, page, size=_PAGE):
 
 
 def _plugin_matches(query):
-    for schema in sorted(config_schemas.list_schemas(), key=lambda s: s.plugin_name):
+    for schema in sorted(ui_settings.schemas(), key=lambda s: s.plugin_name):
         fields = [f for f in schema.form_fields if _allowed(f) or assistant_models.readable(f)]
         matches = [f for f in fields if _match(query, f.key, f.label, f.description)]
         if matches or _match(query, schema.plugin_name, schema.title):
@@ -103,8 +103,8 @@ def _plugin_matches(query):
             yield row
 
 
-def _plugin_field(store, plugin, f):
-    current = frontend_panels._field_value(store, plugin, f)
+def _plugin_field(plugin, f):
+    current = frontend_panels._field_value(ui_settings.public_value, plugin, f)
     default = f.default
     if f.type == "number" and isinstance(default, str) and default.lstrip("-").isdigit():
         default = int(default)
@@ -155,14 +155,13 @@ def inspect_settings(*, scope="auto", plugin="", query="", page=1):
     elif scope == "models" or assistant_models.model_query(query):
         data = assistant_models.inventory(cfg, plugin, query, page, scope)
     elif plugin:
-        schema = config_schemas.get(plugin)
+        schema = ui_settings.schema_for(plugin)
         if not schema:
             raise ValueError("未找到该插件的声明式设置，请核对插件 ID、启用状态或自定义设置页")
         fields = [f for f in schema.form_fields if _allowed(f) and _match(query, f.key, f.label)]
-        store = plugin_config_store.PluginConfigStore()
-        models = [r for r in assistant_models.selections(schema, store) if _match(query, r["key"], r["title"])]
+        models = [r for r in assistant_models.selections(schema, assistant_models.Snapshot()) if _match(query, r["key"], r["title"])]
         data = _page(fields + models, page)
-        data["items"] = [f if isinstance(f, dict) else _plugin_field(store, plugin, f) for f in data["items"]]
+        data["items"] = [f if isinstance(f, dict) else _plugin_field(plugin, f) for f in data["items"]]
         data.update(plugin=plugin, title=schema.title, scope="plugins")
     elif scope == "plugins":
         data = dict(_page(list(_plugin_matches(query)), page, 40), scope=scope)
@@ -214,13 +213,12 @@ def _save_app(cfg, key, expected, value):
 
 
 def _save_plugin(plugin, key, expected, value):
-    schema = config_schemas.get(plugin)
+    schema = ui_settings.schema_for(plugin)
     f = schema.get_field(key) if schema else None
     if not f or not _allowed(f):
         raise ValueError("未开放该插件字段，请在插件设置页核对")
-    store = plugin_config_store.PluginConfigStore()
-    raw = store.get(plugin, key)
-    before = _plugin_field(store, plugin, f)["value"]
+    raw = ui_settings.public_value(plugin, key)
+    before = _plugin_field(plugin, f)["value"]
     if f.type == "number":
         expected, value = _integer(expected), _integer(value)
     _check(before, expected, value)
@@ -229,9 +227,9 @@ def _save_plugin(plugin, key, expected, value):
         raise ValueError("文本须在 240 字内且首尾不留空格")
     if value == before:
         return before, expected, value
-    if not store.set_values(plugin, {key: value}, expected={key: raw}):
+    if not ui_settings.save_public_fields(plugin, {key: value}, expected={key: raw}, expected_schema=schema):
         raise RuntimeError("未能保存插件配置，请检查插件数据目录")
-    actual = _plugin_field(store, plugin, f)["value"]
+    actual = _plugin_field(plugin, f)["value"]
     from ..widgets.cards.settings.plugin_config_form import refresh_config_field
 
     refresh_config_field(plugin, f, actual)
@@ -267,7 +265,7 @@ def configure(*, key, value, expected, plugin="", profile="", label="", descript
         raise RuntimeError("设置正在同步或软件即将退出，请稍后复查")
     if not isinstance(plugin, str) or not isinstance(key, str) or not key or len(key) > 160:
         raise ValueError("请指定准确的设置项")
-    schema = config_schemas.get(plugin) if plugin else None
+    schema = ui_settings.schema_for(plugin) if plugin else None
     field = schema.get_field(key) if schema else None
     if key == "add_model_profile":
         from .assistant_model_edits import add_profile

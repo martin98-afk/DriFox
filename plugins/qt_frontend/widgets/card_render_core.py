@@ -63,7 +63,6 @@ _QWIDGETSIZE_MAX = 16777215
 
 
 from .render_helpers import (
-    _format_natural_preview,
     _get_tool_cn_name,
     _get_tool_icon,
     _get_tool_icon_html,
@@ -1714,23 +1713,10 @@ def _think_snake_svg() -> str:
     )
 
 
-# 编辑类工具在 progress 阶段（path 尚未到达）的兜底文案：避免运行框空窗成「准备中...」
-_FILE_EDIT_TOOLS_FALLBACK_TEXT = {
-    "write": "写入文件",
-    "edit": "编辑文件",
-    "multi_edit": "批量编辑文件",
-}
-
-
 def _tool_preview_is_placeholder(tool_name: str, text: str, char_count: int) -> bool:
-    if text == "准备中...":
-        return True
-    # 编辑工具不展示字符数，仍须在收到文件路径后按新文本重算揭示动画。
-    if not char_count and tool_name not in _FILE_EDIT_TOOLS_FALLBACK_TEXT:
-        return False
-    # _path 和计数可能一起到达。已有实际路径的预览不应被当成占位文案再播一次。
-    generic = _format_natural_preview(tool_name, {}) or _FILE_EDIT_TOOLS_FALLBACK_TEXT.get(tool_name)
-    return bool(generic and text == generic + "中")
+    from ..dependencies import tools_registry
+
+    return tools_registry().is_parameter_placeholder(tool_name, text, char_count)
 
 
 def _format_tool_progress_badge(char_count: int, add_lines: int = 0, del_lines: int = 0) -> str:

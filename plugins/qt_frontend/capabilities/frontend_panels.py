@@ -156,8 +156,8 @@ def _visible_field(field):
     )
 
 
-def _field_value(store, plugin, field):
-    value = store.get(plugin, field.key)
+def _field_value(read, plugin, field):
+    value = read(plugin, field.key)
     # 插件存储沿用字符串约定。表单协议让数值读回和写入使用同一类型。
     if field.type == "number" and isinstance(value, str):
         try:
@@ -186,16 +186,15 @@ def _validate(field, value):
 
 def preferences(host, ctx):
     """和插件自己的 plugin.config.* 分开，仅显式授权的设置前端可用。"""
-    from ..dependencies import event_bus, config_schemas, plugin_config_store
+    from ..dependencies import event_bus, ui_settings
 
     def invoke(action, *, plugin, key="", expected=None, value=None):
-        schema = config_schemas.get(plugin)
+        schema = ui_settings.schema_for(plugin)
         if not schema:
             if action == "list":
                 return []
             raise ValueError("插件没有配置项")
         fields = {f.key: f for f in schema.form_fields if _visible_field(f)}
-        store = plugin_config_store.PluginConfigStore()
         if action == "list":
             return [
                 dict(
@@ -208,19 +207,20 @@ def preferences(host, ctx):
                     max=f.max,
                     step=f.step,
                     required=f.required,
-                    value=_field_value(store, plugin, f),
+                    value=_field_value(ui_settings.public_value, plugin, f),
                 )
                 for f in fields.values()
             ]
         if action != "set" or key not in fields:
             raise ValueError("未知的可编辑设置")
         _validate(fields[key], value)
-        current = _field_value(store, plugin, fields[key])
+        raw = ui_settings.public_value(plugin, key)
+        current = _field_value(lambda *_: raw, plugin, fields[key])
         if type(current) is not type(expected) or current != expected:
             raise ValueError("插件配置已变化，请重新加载")
-        if not store.set_values(plugin, {key: value}):
+        if not ui_settings.save_public_fields(plugin, {key: value}, expected={key: raw}, expected_schema=schema):
             raise RuntimeError("未保存插件配置")
         event_bus().publish("plugin.config.changed", plugin_name=plugin, key=key, keys=(key,))
-        return _field_value(store, plugin, fields[key])
+        return _field_value(ui_settings.public_value, plugin, fields[key])
 
     return invoke

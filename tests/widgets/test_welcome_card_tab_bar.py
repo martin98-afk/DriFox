@@ -70,8 +70,6 @@ class TestStripLabelEmoji:
 def test_duplicate_welcome_labels_follow_plugin_lifecycle(_qt_app, monkeypatch):
     from types import SimpleNamespace
 
-    from plugins.qt_frontend import dependencies
-
     registry = UIPluginRegistry.get_instance()
     owners = ("test-activity", "test-token")
     names = dict(zip(owners, ("活动趋势", "Token 用量")))
@@ -84,7 +82,7 @@ def test_duplicate_welcome_labels_follow_plugin_lifecycle(_qt_app, monkeypatch):
         for owner, label in zip(owners, ("📊 用量", "🔢 用量")):
             registry.register_welcome_tab(owner, owner, label, lambda ctx: "")
         with monkeypatch.context() as patch:
-            patch.setattr(dependencies, "plugin_catalog", manager)
+            patch.setattr("plugins.extension_host.services.settings_ui._manager", lambda: manager)
             card._rebuild_welcome_tab_buttons()
             assert card._welcome_tab_ids[-2:] == list(owners)
             assert [b._label.text() for b in card._welcome_tab_buttons[-2:]] == list(names.values())
