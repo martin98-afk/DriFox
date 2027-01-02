@@ -1080,6 +1080,7 @@ def publish_model(services):
     services.provide("ui_model_metadata", bind(_model_metadata))
     services.provide("ui_provider_list", bind(lambda host: model_meta.provider_list(host)))
     services.provide("ui_model_enumerate", bind(lambda host: model_meta.model_enumerate(host)))
+    services.provide("ui_model_directory", bind(lambda host: model_meta.directory(host)))
 
 
 def publish_interaction(services):

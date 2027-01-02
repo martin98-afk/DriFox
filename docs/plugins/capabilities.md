@@ -427,6 +427,7 @@ drifox_zero.capabilities.pool.CapabilityDenied:
 | `model.set` | **high** | 设置当前窗口的服务商与模型（只改窗口实例态，不写全局默认）；`window_id` 参数可定向到指定窗口 |
 | `provider.list` | low | 已配置服务商清单（id / 名称 / 模型数，**不含密钥与 URL**） |
 | `model.enumerate` | low | 指定服务商的可选模型列表（含视觉 / 思考能力标记） |
+| `model.directory` | low | 一次获取服务商与模型目录（UI，`catalog=True` 可批量读取，`names_only=True` 仅轻量名称） |
 | `model.complete` | medium | 用当前 / 指定模型做一次性补全（不带工具，不自动读取历史，消耗 token），返回完整文本；`prompt` 支持纯文本或 content blocks（多模态） |
 
 > `model.complete` 是插件「要一段模型输出、不需要完整对话栈」的唯一正确入口：请求头由宿主 `resolve_extra_headers` 统一组装（OpenCode 的 `x-opencode-session`、服务商伪装头）。插件自建 client 会漏掉这层，OpenCode 网关直接 400 `MissingSessionID`。

@@ -403,6 +403,13 @@
           "ui"
         ]
       },
+      "model.directory": {
+        "level": "low",
+        "summary": "模型目录快照（服务商与模型清单，不含密钥与 URL）",
+        "surfaces": [
+          "ui"
+        ]
+      },
       "model.enumerate": {
         "level": "low",
         "summary": "指定供应商的可选模型列表（含视觉/思考能力标记）",

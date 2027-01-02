@@ -703,7 +703,8 @@ class SecurityCenterCard(QWidget):
         """
         from ....dependencies import model_meta
 
-        tree = build_model_tree(model_meta.provider_list(None), model_meta.model_enumerate(None))
+        directory = model_meta.directory(None)(catalog=True, names_only=True)
+        tree = build_model_tree(lambda: directory["providers"], lambda cid: directory["catalog"].get(cid, []))
         if tree:
             return tree
         from ....dependencies import base_settings

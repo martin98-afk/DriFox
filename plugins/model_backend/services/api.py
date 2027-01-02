@@ -90,7 +90,7 @@ def register(services):
         "STATUS_UNREACHABLE",
         "now_ts_str",
     )
-    publish_module("model_meta", "..capabilities.model_meta", "model_enumerate", "provider_list")
+    publish_module("model_meta", "..capabilities.model_meta", "model_enumerate", "provider_list", "directory")
     publish_module(
         "model_metadata",
         "..core.modelmeta.model_capabilities",

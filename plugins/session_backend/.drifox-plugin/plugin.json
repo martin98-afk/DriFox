@@ -149,6 +149,7 @@
       "model.ui_model_metadata": "ui_model_metadata",
       "model.ui_provider_list": "ui_provider_list",
       "model.ui_model_enumerate": "ui_model_enumerate",
+      "model.ui_model_directory": "ui_model_directory",
       "model.tool_model_metadata": "tool_model_metadata",
       "model.tool_model_schema": "tool_model_schema",
       "model.tool_model_config": "tool_model_config",

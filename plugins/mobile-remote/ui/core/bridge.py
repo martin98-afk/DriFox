@@ -342,11 +342,14 @@ def model_choices(window_id: str, session_id: str, provider: str, catalog: bool 
     row = next((r for r in windows() if r["window_id"] == window_id and r["session_id"] == session_id), None)
     if not row:
         return {"ok": False, "error": "该会话已关闭，请重新选择"}
+    directory_fn = _cap("model.directory")
     providers_fn = _cap("provider.list")
     models_fn = _cap("model.enumerate")
-    if not providers_fn or not models_fn or not _cap("model.set"):
+    if (not directory_fn and (not providers_fn or not models_fn)) or not _cap("model.set"):
         return {"ok": False, "error": "宿主未提供模型切换能力，请在桌面会话中选择模型"}
-    rows = [p for p in providers_fn() if p.get("id") and p.get("capability_type", "chat") == "chat"]
+    directory = directory_fn(provider, catalog=True, names_only=True) if directory_fn else None
+    rows = [p for p in (directory["providers"] if directory is not None else providers_fn())
+            if p.get("id") and p.get("capability_type", "chat") == "chat"]
     providers = [{"id": p["id"], "label": p.get("display_name") or p["id"]} for p in rows]
     active = current_window().get("session_id") == session_id
     ids = {p["id"] for p in rows}
@@ -356,10 +359,13 @@ def model_choices(window_id: str, session_id: str, provider: str, catalog: bool 
     if provider and not any(p["id"] == provider for p in rows):
         return {"ok": False, "error": "服务商已不可用，请重新打开模型选择器"}
     selected = provider or current or (providers[0]["id"] if providers else "")
+    def model_rows(cid):
+        return directory["catalog"].get(cid, []) if directory is not None else models_fn(cid)
+
     if catalog:
         for item in providers:
-            item["models"] = list(dict.fromkeys(m["name"] for m in models_fn(item["id"]) if m.get("name")))
-    models = models_fn(selected) if selected else []
+            item["models"] = list(dict.fromkeys(m["name"] for m in model_rows(item["id"]) if m.get("name")))
+    models = model_rows(selected) if selected else []
     return {
         "ok": True,
         "providers": providers,

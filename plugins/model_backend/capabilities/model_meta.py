@@ -113,7 +113,7 @@ def model_enumerate(host: Any):
     未知服务商返回空列表，**不静默串到别的服务商**。缺省 provider = 当前服务商。
     """
 
-    def enumerate_models(provider: str = "") -> List[Dict[str, Any]]:
+    def enumerate_models(provider: str = "", *, names_only: bool = False) -> List[Dict[str, Any]]:
         selection = selection_for(host)
         valid = getattr(selection, "_valid_configs", None)
         if not isinstance(valid, dict) or not valid:
@@ -149,12 +149,31 @@ def model_enumerate(host: Any):
                     "name": name,
                     "is_current": bool(current_model) and name == current_model,
                     "capability_type": str(config.get("capability_type", "chat") or "chat"),
-                    **_model_caps(name, pname),
+                    **({} if names_only else _model_caps(name, pname)),
                 }
             )
         return out
 
     return enumerate_models
+
+
+
+def directory(host: Any):
+    """One safe model-directory snapshot; only configured IDs and public metadata."""
+    def read(provider: str = "", *, catalog: bool = False, names_only: bool = False):
+        selection = selection_for(host)
+        providers = provider_list(selection)()
+        enumerate_models = model_enumerate(selection)
+        models = enumerate_models(provider, names_only=names_only)
+        result = {"providers": providers, "models": models}
+        if catalog:
+            result["catalog"] = {
+                row["id"]: enumerate_models(row["id"], names_only=names_only)
+                for row in providers
+            }
+        return result
+
+    return read
 
 
 def _model_caps(model: str, provider_name: str) -> Dict[str, Any]:

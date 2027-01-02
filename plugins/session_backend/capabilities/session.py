@@ -409,8 +409,7 @@ class Frontend:
     def state(self, session_id="", *, query="snapshot", provider=""):
         if query == "options":
             return public_data({
-                "providers": model_meta.provider_list(None)(),
-                "models": model_meta.model_enumerate(None)(provider),
+                **model_meta.directory(None)(provider),
                 "projects": list(self.backend.history_manager.get_project_list()),
                 "agents": [a.name for a in self.backend.agent_manager.list_primary_agents()],
             })

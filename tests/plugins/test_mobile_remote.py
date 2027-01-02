@@ -1585,3 +1585,30 @@ def test_live_sse_stops_after_revoking_paired_device(remote):
             assert not res.read()
     finally:
         server.shutdown();server.server_close();thread.join()
+
+
+def test_model_picker_prefers_one_directory_call(remote, monkeypatch):
+    calls = []
+    row = {"window_id": "w", "session_id": "s", "config_id": "p", "model": "m"}
+
+    def directory(provider, **kwargs):
+        calls.append((provider, kwargs))
+        return {
+            "providers": [{"id": "p", "display_name": "Provider"}, {"id": "img", "capability_type": "image_generation"}],
+            "models": [{"name": "m"}],
+            "catalog": {"p": [{"name": "m", "is_current": True}], "img": [{"name": "image"}]},
+        }
+
+    caps = {
+        "conversation.activity": {"sessions": lambda: [row]},
+        "model.directory": directory,
+        "provider.list": lambda: pytest.fail("legacy provider list"),
+        "model.enumerate": lambda p: pytest.fail("legacy per-provider enumeration"),
+        "model.set": lambda **kw: {"ok": True, **kw},
+    }
+    monkeypatch.setattr(bridge, "_cap", caps.get)
+    monkeypatch.setattr(bridge, "current_window", lambda: row)
+    result = bridge.model_choices("w", "s", "", catalog=True)
+    assert result["ok"] and result["current"] == "m"
+    assert result["providers"] == [{"id": "p", "label": "Provider", "models": ["m"]}]
+    assert calls == [("", {"catalog": True, "names_only": True})]

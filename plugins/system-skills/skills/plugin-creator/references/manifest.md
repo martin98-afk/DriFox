@@ -262,6 +262,7 @@ manifest 加 `api_version: 2`，必须同时把用到的能力全部列上。** 
 | `model.config_for` / `model.set` | 按 query 解析可执行配置（含明文 key）/ 设置窗口服务商与模型（只改窗口实例态，`window_id` 可定向） | ui, tool / **ui** |
 | `model.complete` | 用当前/指定模型做**一次性补全**（不带工具与历史上下文，消耗 token），返回完整文本；`prompt` 可为纯文本或 content blocks 列表（多模态看图）；请求头由宿主统一组装 | ui, tool |
 | `provider.list` / `model.enumerate` | 服务商清单（**不含密钥与 URL**）/ 服务商可选模型列表（含视觉/思考标记） | ui, tool |
+| `model.directory` | 服务商及模型目录单次快照，不含密钥与 URL | ui |
 | `session.read` / `session.write` | 会话读写（write 写库 + 刷 UI + 发事件；两者 `window_id` 可定向到指定窗口） | ui, tool |
 | `session.list` | 窗口内存会话列表（`host.session_manager.sessions`） | ui |
 | `session.history` / `session.history.write` | **持久化**历史会话只读面 / 改写（置顶·移动·归档·恢复·删除·导入） | ui |

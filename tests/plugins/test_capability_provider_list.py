@@ -319,3 +319,24 @@ def test_config_for_explicit_non_chat_passthrough():
     host = SimpleNamespace(_resolve_model_config_by_query=resolver)
     ui_core._model_config_for(host)("示例图像:dall-e-3", capability_type="image_generation")
     assert seen["capability_type"] == "image_generation"
+
+
+
+def test_directory_uses_public_snapshot_and_batch_members(monkeypatch):
+    host = _widget()
+    calls = []
+    select = model_meta.selection_for
+
+    def track(value):
+        if value is not host:
+            pytest.fail("directory switched model snapshot")
+        calls.append(value)
+        return select(value)
+
+    monkeypatch.setattr(model_meta, "selection_for", track)
+    result = model_meta.directory(host)("cid-2", catalog=True, names_only=True)
+    assert [r["name"] for r in result["models"]] == ["MiniMax-M2.7"]
+    assert [r["name"] for r in result["catalog"]["cid-1"]] == ["MiniMax-M3", "MiniMax-M2.7"]
+    assert "plain-secret-key" not in repr(result)
+    assert "https://api.example.com" not in repr(result)
+    assert all("supports_vision" not in m for ms in result["catalog"].values() for m in ms)

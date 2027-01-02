@@ -31,6 +31,7 @@
     "project.read",
     "session.read",
     "session.send",
+    "model.directory",
     "provider.list",
     "model.enumerate",
     "model.set",

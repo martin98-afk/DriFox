@@ -9,3 +9,4 @@ def register(services):
     services.register("model.metadata", factory("model.ui_model_metadata"), surface="ui")
     services.register("provider.list", factory("model.ui_provider_list"), surface="ui")
     services.register("model.enumerate", factory("model.ui_model_enumerate"), surface="ui")
+    services.register("model.directory", factory("model.ui_model_directory"), surface="ui")
