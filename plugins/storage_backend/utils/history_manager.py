@@ -3314,6 +3314,27 @@ class HistoryManager:
         sessions = self.get_history_list(with_messages=False)
         return [s for s in sessions if (s.get("team_run_id") or "").strip() == run_id]
 
+    def frontend_team_restore_snapshot(self, run_id):
+        """One authoritative cold-team query; discard stale members that left."""
+        members = self.get_team_sessions_by_run_id(run_id) or []
+        current_ids = {str(row.get("session_id") or "") for row in members}
+        checked_headers = {}
+        snapshots = {}
+        for session in members:
+            for record in parse_team_members_snapshot((session.get("team_members") or "").strip()):
+                key = (record.get("agent_name") or "", record.get("window_id") or "")
+                old_sid = key[1]
+                if old_sid and old_sid not in current_ids:
+                    if old_sid not in checked_headers:
+                        checked_headers[old_sid] = self.get_session_header(old_sid, allow_full_read=False)
+                    header = checked_headers[old_sid]
+                    if isinstance(header, dict) and header.get("session_id") == old_sid and header.get("team_run_id") != run_id:
+                        continue
+                existing = snapshots.setdefault(key, dict(record))
+                if not existing.get("model_profile") and record.get("model_profile"):
+                    existing["model_profile"] = record["model_profile"]
+        return {"members": members, "snapshots": list(snapshots.values())}
+
     def _lookup_team_first_question(self, run_id: str, max_len: int = 50) -> Optional[str]:
         """从落库列 first_user_msg / first_user_ts 直接求团队首问（零反序列化）。
 

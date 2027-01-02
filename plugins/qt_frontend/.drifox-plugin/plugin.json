@@ -123,7 +123,6 @@
     "service.qt_frontend:modules",
     "service.session_storage:queries",
     "service.session_storage:history",
-    "service.session_storage:history_manager",
     "service.session_storage:image_utils",
     "service.session_storage:project_transfer",
     "service.session_storage:session_auto_archive",

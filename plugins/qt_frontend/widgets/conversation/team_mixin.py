@@ -2096,8 +2096,14 @@ class TeamConversationMixin(ConversationHost):
         # 用轻量权威团队记录补齐缺失的既有会话，不从旧快照复活已离队成员，
         # 不重新 join 活跃成员，避免重置其任务/忙碌状态。
         member_sessions = []
+        snapshot_members = []
         try:
-            member_sessions = self.history_manager.get_team_sessions_by_run_id(run_id)
+            if live_members:
+                member_sessions = self.history_manager.get_team_sessions_by_run_id(run_id)
+            else:
+                projection = self.history_manager.frontend_team_restore_snapshot(run_id)
+                member_sessions = projection["members"]
+                snapshot_members = projection["snapshots"]
         except Exception:
             member_sessions = []
         if live_members:
@@ -2140,8 +2146,6 @@ class TeamConversationMixin(ConversationHost):
             _bottom_notice(self, InfoBar.warning, "恢复失败", "未找到该团队的会话记录", duration=3000)
             return
 
-        from ...dependencies import history_manager as _history_manager_service
-
         team_label = next(
             (str(s.get("team_name") or "").strip() for s in member_sessions if str(s.get("team_name") or "").strip()),
             "",
@@ -2153,33 +2157,7 @@ class TeamConversationMixin(ConversationHost):
                 team_label = ""
         team_label = team_label or "团队对话"
 
-        # 2) 合并全部成员会话的 team_members 快照（同一批成员同秒落库时，
-        #    单条快照常只含创建当时已 join 的部分成员，按单条读取会漏人）
-        snapshot_members: List[Dict[str, Any]] = []
-        current_ids = {str(s.get("session_id") or "") for s in member_sessions}
-        checked_headers = {}
-        for session in member_sessions:
-            for rec in _history_manager_service.parse_team_members_snapshot(
-                (session.get("team_members") or "").strip()
-            ):
-                key = (rec.get("agent_name") or "", rec.get("window_id") or "")
-                old_sid = key[1]
-                if old_sid and old_sid not in current_ids:
-                    if old_sid not in checked_headers:
-                        checked_headers[old_sid] = self.history_manager.get_session_header(old_sid, allow_full_read=False)
-                    header = checked_headers[old_sid]
-                    if isinstance(header, dict) and header.get("session_id") == old_sid and header.get("team_run_id") != run_id:
-                        # 原会话已离队/加入另一团队；过期快照不能重建该成员。
-                        continue
-                existing = next(
-                    (r for r in snapshot_members if (r.get("agent_name"), r.get("window_id")) == key),
-                    None,
-                )
-                if existing is None:
-                    snapshot_members.append(dict(rec))
-                elif not existing.get("model_profile") and rec.get("model_profile"):
-                    existing["model_profile"] = rec["model_profile"]
-
+        # 2) 权威存储端已合并成员快照并排除离队记录。
         sessions_by_agent: Dict[str, List[Dict[str, Any]]] = {}
         for session in member_sessions:
             agent_name = str(session.get("agent_name") or "").strip()

@@ -18,6 +18,16 @@ from tests.main_window_source import method_module
 from tests.widgets.history_web_harness import history as history
 
 
+
+def _mock_history():
+    from unittest.mock import MagicMock
+    from plugins.storage_backend.utils.history_manager import HistoryManager
+
+    manager = MagicMock()
+    manager.frontend_team_restore_snapshot.side_effect = lambda run_id: HistoryManager.frontend_team_restore_snapshot(manager, run_id)
+    return manager
+
+
 def _ensure_qapp():
     """确保 QApplication 可用"""
     return QApplication.instance() or QApplication(sys.argv)
@@ -241,7 +251,7 @@ class TestTeamRestoreLogic:
 
         win = MagicMock()
         win._is_destroyed = False
-        win.history_manager = MagicMock()
+        win.history_manager = _mock_history()
         win.history_manager.get_team_sessions_by_run_id.return_value = [
             s for s in _history_samples() if s["team_run_id"] == "run-1"
         ]
@@ -278,7 +288,7 @@ class TestTeamRestoreLogic:
 
         win = MagicMock()
         win._is_destroyed = False
-        win.history_manager = MagicMock()
+        win.history_manager = _mock_history()
         win.history_manager.get_team_sessions_by_run_id.return_value = [
             s for s in _history_samples() if s["team_run_id"] == "run-1"
         ]
@@ -307,7 +317,7 @@ class TestTeamRestoreLogic:
 
         win = MagicMock()
         win._is_destroyed = False
-        win.history_manager = MagicMock()
+        win.history_manager = _mock_history()
         win.history_manager.get_team_sessions_by_run_id.return_value = [
             {
                 "session_id": "s-build-old", "title": "build 旧", "last_time": "2026-01-01 10:00:00",
@@ -357,7 +367,7 @@ class TestTeamRestoreLogic:
 
         win = MagicMock()
         win._is_destroyed = False
-        win.history_manager = MagicMock()
+        win.history_manager = _mock_history()
         win.history_manager.get_team_sessions_by_run_id.return_value = [
             {
                 "session_id": "s1", "title": "团队会话1", "last_time": "2026-01-01 10:00:00",
@@ -551,7 +561,7 @@ class TestTeamRestoreLogic:
         )
         win = MagicMock()
         win._is_destroyed = False
-        win.history_manager = MagicMock()
+        win.history_manager = _mock_history()
         win.history_manager.get_team_sessions_by_run_id.return_value = [
             {
                 "session_id": "s-build-old", "title": "build 旧", "last_time": "2026-01-01 10:00:00",
@@ -602,7 +612,7 @@ class TestTeamRestoreLogic:
         )
         win = MagicMock()
         win._is_destroyed = False
-        win.history_manager = MagicMock()
+        win.history_manager = _mock_history()
         win.history_manager.get_team_sessions_by_run_id.return_value = [
             {
                 "session_id": "s-build-old", "title": "build 首轮", "last_time": "2026-01-01 10:00:00",
@@ -655,7 +665,7 @@ class TestTeamRestoreLogic:
         )
         win = MagicMock()
         win._is_destroyed = False
-        win.history_manager = MagicMock()
+        win.history_manager = _mock_history()
         win.history_manager.get_team_sessions_by_run_id.return_value = [
             {
                 "session_id": "s-build", "title": "build 会话", "last_time": "2026-01-02 10:00:00",
@@ -708,7 +718,7 @@ class TestTeamRestoreLogic:
         )
         win = MagicMock()
         win._is_destroyed = False
-        win.history_manager = MagicMock()
+        win.history_manager = _mock_history()
         win.history_manager.get_team_sessions_by_run_id.return_value = [
             {
                 "session_id": "s-build", "title": "build 会话", "last_time": "2026-01-02 10:00:00",
@@ -764,7 +774,7 @@ class TestTeamRestoreLogic:
         def _run_restore(sessions_snap_members):
             win = MagicMock()
             win._is_destroyed = False
-            win.history_manager = MagicMock()
+            win.history_manager = _mock_history()
             win.history_manager.get_team_sessions_by_run_id.return_value = _build_sessions(
                 sessions_snap_members
             )
@@ -814,7 +824,7 @@ class TestTeamRestoreLogic:
 
         win = MagicMock()
         win._is_destroyed = False
-        win.history_manager = MagicMock()
+        win.history_manager = _mock_history()
         win._get_team_manager = MagicMock()
 
         with patch.object(method_module("_on_team_restore_requested"), "InfoBar"):
@@ -846,7 +856,7 @@ class TestTeamRestoreIndependence:
 
         win = MagicMock()
         win._is_destroyed = False
-        win.history_manager = MagicMock()
+        win.history_manager = _mock_history()
         win.history_manager.get_team_sessions_by_run_id.return_value = [
             {
                 "session_id": "s1",
@@ -886,7 +896,7 @@ class TestTeamRestoreIndependence:
 
         win = MagicMock()
         win._is_destroyed = False
-        win.history_manager = MagicMock()
+        win.history_manager = _mock_history()
         win.history_manager.get_team_sessions_by_run_id.return_value = [
             {
                 "session_id": "s1", "title": "t", "last_time": "2026-01-01 10:00:00",
@@ -1052,7 +1062,7 @@ class TestTeamMergedCard:
 
         win = MagicMock()
         win._is_destroyed = False
-        win.history_manager = MagicMock()
+        win.history_manager = _mock_history()
         win.history_manager.get_team_sessions_by_run_id.return_value = [
             {"session_id": "s1", "agent_name": "build"},
             {"session_id": "s2", "agent_name": "plan"},
@@ -1076,7 +1086,7 @@ class TestTeamMergedCard:
         from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         win = MagicMock()
-        win.history_manager = MagicMock()
+        win.history_manager = _mock_history()
         win.history_manager.get_session_by_session_id.return_value = {
             "session_id": "s1",
             "title": "build 会话",
@@ -1125,7 +1135,7 @@ class TestTeamMergedCard:
 
         win = MagicMock()
         win._is_destroyed = False
-        win.history_manager = MagicMock()
+        win.history_manager = _mock_history()
         snap = _json.dumps(
             [
                 {"agent_name": "leader", "window_id": "win_1"},
@@ -1269,7 +1279,7 @@ class TestTeamRestoreReuseOriginalRun:
         win._is_destroyed = False
         win._current_session_id = "normal-sid"
         win._team_run_id = ""
-        win.history_manager = MagicMock()
+        win.history_manager = _mock_history()
         # 真实库形态：同秒 last_time + 每条快照都只含部分成员（缺 leader）
         win.history_manager.get_team_sessions_by_run_id.return_value = [
             {

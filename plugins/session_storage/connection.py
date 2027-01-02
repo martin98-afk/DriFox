@@ -19,6 +19,7 @@ _HISTORY_READS = frozenset(
         "frontend_history_page",
         "frontend_project_map",
         "frontend_project_directory",
+        "frontend_team_restore_snapshot",
         "get_recent_lightweight",
         "get_projects",
         "get_project_list",
