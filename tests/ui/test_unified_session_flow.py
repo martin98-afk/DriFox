@@ -2447,3 +2447,89 @@ def test_queue_rejection_retains_only_unstored_edit(flow, monkeypatch, stored, b
             mw._switch_to_session_by_id(sid)
         mw._on_queue_remove_requested(entry["id"])
         assert not mw._pending_entries_for(sid)
+
+
+def test_manual_interaction_client_delivery(flow, monkeypatch):
+    """真实窗口和后端，只有模型引擎为本地合成事件源。"""
+    from plugins.qt_frontend.capabilities import ui_core
+    from plugins.qt_frontend.capabilities.active_session import session_approval
+
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    session, engine = _start_first_turn(flow, monkeypatch)
+    sid = session.session_id
+    received = []
+    monkeypatch.setattr(engine, "provide_question_answer", received.append)
+    try:
+        engine.emit("question_asked", "ask", [{"question": "测试", "options": []}])
+        qtbot.waitUntil(lambda: mw._question_tool_call_id == "ask")
+        control = ui_core._question_control(mw, None)
+        approval = session_approval(mw, None)
+        request = approval("pending", session_id=sid)
+        assert request["call_id"] == "ask"
+        target = dict(session_id=sid, call_id="ask", request_id=request["request_id"])
+        assert control["snapshot"](session_id=sid)["request_id"] == target["request_id"]
+        with pytest.raises(PermissionError):
+            approval("respond", **dict(target, session_id="unrelated"), decision="answer", text="误投")
+        for field in target:
+            assert not control["answer"]("过期", **dict(target, **{field: "expired"}))
+        assert not control["answer"]("过期", **target, interaction_seq=-1)
+        assert not received
+        assert approval("respond", **target, decision="answer", text="人工回复")["accepted"]
+        assert not control["answer"]("重复", **target)
+        assert received == ["人工回复"]
+        qtbot.waitUntil(lambda: not mw._question_tool_call_id)
+    finally:
+        engine.emit("stream_finished", "完成")
+
+
+@pytest.mark.parametrize("confirm", [False, True])
+def test_manual_permission_requires_confirmation(flow, monkeypatch, confirm):
+    from PyQt5.QtCore import QTimer
+    from PyQt5.QtWidgets import QApplication, QMessageBox
+    from plugins.approval_backend import review
+    from plugins.qt_frontend.capabilities import ui_core
+    from plugins.qt_frontend.capabilities.active_session import session_approval
+
+    mw, qtbot = flow["mw"], flow["qtbot"]
+    session, engine = _start_first_turn(flow, monkeypatch)
+    sid = session.session_id
+    delivered = []
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(review, "sandbox", SimpleNamespace(read_approval_policy=lambda: dict(mode="manual", timeout_sec=0)))
+    monkeypatch.setattr(engine, "decide_tool_permission", lambda *args: delivered.append(args), raising=False)
+    try:
+        engine.emit("permission_approval_requested", "edit-test", "edit", {"path": "synthetic.txt"})
+        qtbot.waitUntil(lambda: getattr(mw, "_manual_permission_id", "") == "edit-test")
+        approval = session_approval(mw, None)
+        control = ui_core._permission_control(mw)
+        request = control["snapshot"](mw._window_id, sid, "edit-test")
+        target = dict(session_id=sid, call_id="edit-test", request_id=request["request_id"])
+        assert approval("pending", session_id=sid)["tool_name"] == "edit"
+        assert not control["answer"](mw._window_id, sid, "edit-test", "allow", request_id="old")
+        qtbot.waitUntil(lambda: mw._permission_floating_widget._allow_btn.isEnabled())
+        import time
+
+        since = flow["backend"].approval_state(sid, "edit-test")["since"]
+        qtbot.waitUntil(lambda: time.monotonic() - since >= 0.5)
+        confirmations = []
+
+        def choose():
+            dialog = QApplication.activeModalWidget()
+            if isinstance(dialog, QMessageBox):
+                confirmations.append(dialog.defaultButton() == dialog.button(QMessageBox.No))
+                dialog.button(QMessageBox.Yes if confirm else QMessageBox.No).click()
+
+        QTimer.singleShot(0, choose)
+        assert approval("respond", **target, decision="allow")["accepted"] is confirm
+        assert confirmations == [True]
+        if confirm:
+            assert delivered == [("edit-test", "allow", "", "")]
+        else:
+            assert not delivered
+            assert approval("respond", **target, decision="deny", text="人工拒绝")["accepted"]
+            assert delivered == [("edit-test", "deny", "", "人工拒绝")]
+        assert not approval("respond", **target, decision="allow")["accepted"]
+        qtbot.waitUntil(lambda: not mw._pending_permission_id)
+    finally:
+        engine.emit("stream_finished", "完成")

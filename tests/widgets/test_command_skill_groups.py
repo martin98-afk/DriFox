@@ -38,8 +38,10 @@ def menu(qtbot, monkeypatch):
         ]
     )
     monkeypatch.setattr(cards, "UIPluginRegistry", SimpleNamespace(get_instance=lambda: registry))
+    from plugins.session_backend.core.commands.builtin_commands import label_catalog
+
     monkeypatch.setattr(
-        cards, "command_parser", SimpleNamespace(CommandManager=SimpleNamespace(get_instance=lambda: manager))
+        cards, "builtin_commands", SimpleNamespace(command_directory=manager.get_all_commands, label_catalog=label_catalog)
     )
     monkeypatch.setattr(cards, "base_resources", SimpleNamespace(get_local_skills=lambda **kw: entries))
     card = cards.CommandCard()

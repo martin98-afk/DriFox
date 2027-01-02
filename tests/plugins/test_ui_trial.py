@@ -61,6 +61,16 @@ def project(tmp_path, monkeypatch, fresh_registry, qtbot):
         fresh_registry.unload_plugin(NAME)
 
 
+def _confirm_install(session):
+    from types import SimpleNamespace
+
+    from plugins.qt_frontend.capabilities.ui_core import _plugin_trial
+
+    factory = _plugin_trial(None, SimpleNamespace(plugin="plugin-hub", check_access=None))
+    confirm = factory(review=session)
+    confirm(session)
+
+
 def test_scoped_live_ui_then_install_and_update(project, fresh_registry):
     trial, host, work, live = project
     widget = trial.load(host)
@@ -69,7 +79,7 @@ def test_scoped_live_ui_then_install_and_update(project, fresh_registry):
     assert widget.text() == "试用" and widget.writer is None
     assert module in sys.modules
     assert not live.exists() and not fresh_registry.is_loaded(NAME)
-    trial.install()
+    _confirm_install(trial)
     assert live.is_dir() and fresh_registry.is_loaded(NAME)
     assert fresh_registry.get_floating_cards()[NAME].widget_class is not type(widget)
     trial.close()
@@ -83,7 +93,7 @@ def test_scoped_live_ui_then_install_and_update(project, fresh_registry):
     assert (live / "ui/__init__.py").read_text() == ENTRY
     try:
         edit.load(host)
-        edit.install()
+        _confirm_install(edit)
         assert (live / "ui/__init__.py").read_text() == new_code
         assert (live / "config.json").read_text() == '{"pref":"keep"}'
         assert fresh_registry.get_floating_cards()[NAME].title == "改进版"
@@ -98,12 +108,12 @@ def test_refuse_changed_code_existing_destination_and_links(project, tmp_path):
     path = work / "ui/__init__.py"
     write(path, ENTRY + "# changed\n")
     with pytest.raises(ValueError, match="源码已改变"):
-        trial.install()
+        _confirm_install(trial)
     assert not live.exists()
     write(path, ENTRY)
     live.mkdir(parents=True)
     with pytest.raises(ValueError, match="同名"):
-        trial.install()
+        _confirm_install(trial)
     (work / "redirect").symlink_to(tmp_path, target_is_directory=True)
     with pytest.raises(ValueError, match="链接"):
         trial.load(host)
@@ -113,7 +123,7 @@ def test_refuse_changed_code_existing_destination_and_links(project, tmp_path):
 def test_install_failure_restores_old_files(project, monkeypatch):
     trial, host, work, live = project
     trial.load(host)
-    trial.install()
+    _confirm_install(trial)
     edit = UITrial(NAME)
     write(edit.work / NAME / "ui/__init__.py", ENTRY + "# trial\n")
     edit.load(host)
@@ -121,7 +131,7 @@ def test_install_failure_restores_old_files(project, monkeypatch):
     monkeypatch.setattr(service, "reload_plugin_targeted", lambda *a, **k: {"ui": False})
     try:
         with pytest.raises(RuntimeError, match="注册失败"):
-            edit.install()
+            _confirm_install(edit)
         assert (live / "ui/__init__.py").read_text() == ENTRY
     finally:
         edit.close()
@@ -152,7 +162,10 @@ class PluginPage(QLineEdit):
     card = trial.load(parent)
     assert trial.ready and trial.ready.placement == position and card.placeholderText() == "暖阳"
     card.setText("试用")
+    confirm = trial._prepare_install(lambda: None)
     trial.choose(card, "星夜")
+    with pytest.raises(ValueError, match="改变"):
+        confirm(trial)
     assert card.placeholderText() == "星夜" and card.text() == "试用"
     assert choice.read_text() == initial and not live.exists()
     with pytest.raises(ValueError):
@@ -160,9 +173,9 @@ class PluginPage(QLineEdit):
     assert trial.load(parent).placeholderText() == "星夜"
     write(choice, initial + " ")
     with pytest.raises(ValueError, match="源码已改变"):
-        trial.install()
+        _confirm_install(trial)
     write(choice, initial)
-    trial.install()
+    _confirm_install(trial)
     assert fresh_registry.is_loaded(NAME) and choice.read_text() == initial
     entry = fresh_registry.get_window_info(NAME) if position == "window" else fresh_registry.get_floating_cards()[NAME]
     opened = entry.widget_class(parent=parent)
@@ -235,7 +248,7 @@ def test_live_snapshots_do_not_replace_liked_versions_or_overwrite_user_changes(
     trial.close()
     assert not scratch.exists() and original.exists()
     trial.load(host, live=True)
-    trial.install()
+    _confirm_install(trial)
     assert trial.installed and len(trial.revisions) == 2 and trial.liked == 1
     trial.remember({"brief": "测试更新"})
     trial.close()
@@ -246,7 +259,8 @@ def test_live_snapshots_do_not_replace_liked_versions_or_overwrite_user_changes(
         restored.load(host, reuse_previous=True)
         assert len(restored.revisions) == 2
         with pytest.raises(ValueError, match="原插件已改变"):
-            restored.install()
+            # 已安装版本不能再次进入确认流程；单独覆盖事务层的来源校验。
+            restored._install()
     finally:
         restored.close()
 
@@ -293,7 +307,7 @@ def test_restore_delete_and_erase_do_not_touch_live_plugin(project):
     )
     restored_state = UITrial(_resume=key).take_play()
     assert restored_state and json.loads(restored_state[2]) == {"count": 5, "bubbles": [[8, 12, 4]]}
-    trial.install()
+    _confirm_install(trial)
     trial.remember(trial.record)
     trial.close()
     original = (live / "ui/__init__.py").read_bytes()
@@ -354,3 +368,117 @@ def test_create_web_list_in_studio(project, qtbot):
         assert trial.ready and not trial.installed
     finally:
         trial.close()
+
+
+def test_trial_confirm_bound_to_authorization_and_revision(project):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from plugins.qt_frontend.capabilities.ui_core import _plugin_trial
+
+    trial, host, _, live = project
+    check = Mock()
+    ctx = SimpleNamespace(plugin="plugin-hub", check_access=check)
+    factory = _plugin_trial(host, ctx)
+    with pytest.raises(ValueError):
+        factory(review=trial)
+    trial.load(host)
+    with pytest.raises(ValueError):
+        factory(review=trial, restore=True)
+    confirm = factory(review=trial)
+    assert not hasattr(trial, "install")
+    trial.ready.capabilities.append("storage.data_dir")
+    with pytest.raises(ValueError, match="改变"):
+        confirm(trial)
+    trial.ready.capabilities.pop()
+    with pytest.raises(ValueError, match="重新确认"):
+        confirm(trial)
+    confirm = factory(review=trial)
+    trial.load(host)
+    with pytest.raises(ValueError, match="改变"):
+        confirm(trial)
+    confirm = factory(review=trial)
+    check.side_effect = PermissionError("撤回")
+    with pytest.raises(PermissionError, match="撤回"):
+        confirm(trial)
+    ctx.plugin = "studio-scratchpad"
+    with pytest.raises(PermissionError, match="只有插件扩展"):
+        factory(review=trial)
+    assert not live.exists()
+
+
+def test_native_trial_review_and_entry_rpc(project, monkeypatch, qtbot, fresh_registry):
+    from importlib import import_module
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from plugins.qt_frontend.capabilities.ui_core import _plugin_trial
+
+    web = import_module("plugins.plugin-hub.ui.page")
+    trial, host, _, live = project
+    check = Mock()
+    factory = _plugin_trial(host, SimpleNamespace(plugin="plugin-hub", check_access=check))
+    item = {
+        "name": "local-layout",
+        "enabled": True,
+        "layout_commands": ["show"],
+        "direct_ui": True,
+        "places": [{"kind": "command", "key": "show"}],
+    }
+    activate = Mock(return_value=True)
+    api = {"catalog": lambda: {"plugins": [item]}, "grouped": lambda: {}, "activate": activate}
+    caps = {"plugin.entries": lambda: api, "plugin.trial": factory}
+    monkeypatch.setattr(web, "caps_for", lambda name, **_: caps.get(name))
+    monkeypatch.setattr(web.PluginHubPage, "_create_view", lambda self: None)
+    monkeypatch.setattr(web.PluginHubPage, "load", lambda self: None)
+    monkeypatch.setattr(web.PluginHubPage, "_subscribe_events", lambda self: None)
+    page = web.PluginHubPage()
+    qtbot.addWidget(page)
+    monkeypatch.setattr(page, "rpc_close", lambda: {"ok": True})
+    assert page.rpc_entries()["entries"][0]["key"] == "show"
+    assert not page.rpc_activate("show", "layout", "other")["ok"]
+    assert not page.rpc_activate("old", "layout", "local-layout")["ok"]
+    item["blocked"] = True
+    assert not page.rpc_activate("show", "layout", "local-layout")["ok"]
+    activate.assert_not_called()
+    item["blocked"] = False
+    assert page.rpc_activate("show", "layout", "local-layout")["ok"]
+    activate.assert_called_once_with("layout", "show")
+
+    panel = page.trial
+    page._track = web.PreviewTrack(trial)
+    panel.load(page._track)
+    assert panel.widget and not panel.error, panel.error
+    panel.install.click()
+    assert panel.reviewing and not live.exists()
+    panel.edit.click()
+    assert not panel.reviewing and not live.exists()
+    panel.install.click()
+    check.side_effect = PermissionError("撤回")
+    panel.install.click()
+    assert "撤回" in panel.notice.text() and not live.exists()
+    check.side_effect = None
+    panel.install.click()
+    assert not live.exists()
+    panel.install.click()
+    assert live.is_dir() and trial.installed and fresh_registry.is_loaded(NAME)
+    panel.reset()
+
+
+def test_trial_real_pool_unregistration_cancels_pending_install(project):
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from plugins.qt_frontend.capabilities.ui_core import _plugin_trial
+
+    trial, host, _, live = project
+    trial.load(host)
+    registry = CapabilityRegistry()
+    try:
+        registry.register("plugin.trial", _plugin_trial, surface="ui", owner="qt_frontend")
+        pool = registry.build_pool(host=host, surface="ui", plugin="plugin-hub", declared={"plugin.trial"})
+        confirm = pool["plugin.trial"](review=trial)
+        registry.unregister("plugin.trial", surface="ui")
+        with pytest.raises(PermissionError):
+            confirm(trial)
+        assert not live.exists()
+    finally:
+        registry.clear()

@@ -264,6 +264,8 @@ class MobileRemoteSettingsPage(QScrollArea, DeviceActions, ShareActions):
 
     def _install_help(self):
         if self._action_url and self._service.tunnel.action_url == self._action_url:
+            if self._action_url == DOWNLOAD:
+                return self._tailscale()
             if not QDesktopServices.openUrl(QUrl(self._action_url)):
                 self._error = "无法打开默认浏览器，请检查浏览器设置后重试。"
                 self._status.setText(self._error)
@@ -275,8 +277,6 @@ class MobileRemoteSettingsPage(QScrollArea, DeviceActions, ShareActions):
         route = caps_for("ui.url.open", surface="ui")
         if route:
             route(DOWNLOAD)
-        else:
-            QDesktopServices.openUrl(QUrl(DOWNLOAD))
 
     def _close_tunnel(self):
         self._allow_browser = False

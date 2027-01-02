@@ -54,6 +54,7 @@ def register(services):
         "public_value", "save_public_fields", "pipeline_groups", "pipeline_values", "save_pipeline_fields",
         "plugin_label", "manifest_label", "skill_display", "catalogue", "icon_paths",
         "runtime_overview", "runtime_detail",
+        "preferences", "assistant_keys", "assistant_row", "save_assistant",
     )
     publish_module(
         "component_switches",

@@ -51,7 +51,7 @@ def env(tmp_path, monkeypatch, qapp):
         )
     )
     bus = Mock()
-    monkeypatch.setattr(service, "event_bus", lambda: bus)
+    monkeypatch.setattr("plugins.extension_host.services.preferences.event_bus", lambda: bus)
     yield cfg, bus
     reg.unregister_plugin("demo-p4")
 

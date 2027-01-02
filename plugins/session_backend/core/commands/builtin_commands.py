@@ -36,6 +36,42 @@ from loguru import logger
 from ...dependencies import event_bus
 from .command_manager import CommandManager, CommandParameter, CommandType
 from ...dependencies import tool_names
+from .shortcuts import (
+    load_ui_command_shortcuts as load_ui_command_shortcuts,
+    save_ui_command_shortcut as save_ui_command_shortcut,
+    update_ui_command_shortcuts as update_ui_command_shortcuts,
+)
+
+
+def command_directory():
+    """Only display records, including distinct commands with the same name."""
+    return CommandManager.get_instance().get_all_commands()
+
+
+def label_catalog(items):
+    """Disambiguate display names with the same suffixes accepted by the parser."""
+    first = {}
+    conflicts = set()
+    for item in items:
+        name, kind = item["name"], item["type"]
+        if first.setdefault(name, kind) != kind:
+            conflicts.add(name)
+    suffixes = {kind: suffix for suffix, kind in CommandManager._SUFFIX_TO_TYPE.items()}
+    for item in items:
+        name = item["name"]
+        suffix = suffixes.get(item["type"], "") if name in conflicts else ""
+        item["display_name"] = name + suffix
+
+
+def shortcut_directory(ui_names):
+    """Only bindable commands, with UI-owned entries grouped after builtins."""
+    rows = []
+    for row in command_directory():
+        if row.get("type") == "command":
+            rows.append(dict(row, subtype="ui_plugin") if row["name"] in ui_names else row)
+    return sorted(rows, key=lambda row: (row.get("subtype") == "ui_plugin", row["name"]))
+
+
 
 # ============================================================
 # function 命令的处理器注册表

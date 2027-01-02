@@ -99,10 +99,11 @@ def test_envelope_excludes_body_and_local_fields():
 
 
 def test_open_member_checks_active_recipient_run_and_ambiguous_historical_labels(monkeypatch):
-    from plugins.qt_frontend import dependencies
+    from plugins.session_backend import dependencies
     from plugins.qt_frontend.capabilities import history_core
 
     manager = Mock()
+    manager.get_member_run_id.return_value = ""
     manager.get_members.return_value = [
         {"window_id": SENDER, "agent_name": "plan", "run_id": "team-A"},
         {"window_id": "other-team-0001", "agent_name": "plan", "run_id": "team-B"},
@@ -190,7 +191,7 @@ def test_retry_reuses_only_an_unanswered_standalone_letter_at_the_tail():
 
 @pytest.mark.parametrize("injected", [False, True])
 def test_open_after_leaving_requires_the_original_letter_and_both_history_records(monkeypatch, injected):
-    from plugins.qt_frontend import dependencies
+    from plugins.session_backend import dependencies
     from plugins.qt_frontend.capabilities import history_core
 
     manager, history, host = Mock(), Mock(), Mock()

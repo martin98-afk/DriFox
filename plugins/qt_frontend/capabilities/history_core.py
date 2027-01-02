@@ -90,68 +90,7 @@ def _section_draft(host: Any) -> dict[str, str]:
 
 
 def _session_history(host: Any):
-    """历史会话只读面。
-
-    返回 dict of 闭包，字段取值走 HistoryManager 的公开方法（白名单即边界）。
-    """
-
-    def list_sessions(project: str = None, merge_team: bool = False) -> list:
-        return list(_history().get_history_list(project, merge_team=merge_team) or [])
-
-    def sidebar():
-        history = _history()
-        if callable(getattr(type(history), "sidebar", None)):
-            return history.sidebar()
-        return list_sessions(None, True), list_projects()
-
-    def list_archived() -> list:
-        return list(_history().get_archived_sessions() or [])
-
-    def list_archived_with_metadata() -> list:
-        return list(_history().get_archived_sessions(include_metadata=True) or [])
-
-    def list_projects() -> list:
-        return list(_history().get_project_list() or [])
-
-    def find_index(session_id: str) -> Any:
-        return _history().find_index_by_session_id(session_id)
-
-    def get_session(session_id: str) -> Any:
-        """按 session_id 取完整会话记录（含 messages）。"""
-        return _history().get_session_by_session_id(session_id)
-
-    def get_messages(session_id: str) -> Any:
-        return _history().get_session_messages(session_id)
-
-    def get_message_window(
-        session_id: str,
-        *,
-        before_index: int | None = None,
-        limit: int = 60,
-        content_limit: int = 0,
-        message_around_id: str = "",
-    ) -> dict:
-        return _history().get_session_message_window(
-            session_id,
-            before_index=before_index,
-            limit=limit,
-            content_limit=content_limit,
-            message_around_id=message_around_id,
-        )
-
-    def search_content(
-        query: str,
-        *,
-        session_ids: list[str] | None = None,
-        limit: int = 100,
-        is_cancelled=None,
-    ) -> list[dict]:
-        return _history().search_session_content(
-            query, session_ids=session_ids, limit=limit, is_cancelled=is_cancelled
-        )
-
-    def team_sessions(run_id: str) -> list:
-        return list(_history().get_team_sessions_by_run_id(run_id) or [])
+    from ..dependencies import history_edits
 
     def temp_sessions() -> list:
         """当前窗口内存里的临时会话（不落盘、不属于任何项目，供「最近」分组显示）。"""
@@ -165,19 +104,7 @@ def _session_history(host: Any):
             return []
 
     return {
-        "list": list_sessions,
-        "page": lambda **kwargs: _history().frontend_history_page(**kwargs),
-        "project_map": lambda session_ids: _history().frontend_project_map(session_ids),
-        "sidebar": sidebar,
-        "archived": list_archived,
-        "archived_with_metadata": list_archived_with_metadata,
-        "projects": list_projects,
-        "find_index": find_index,
-        "session": get_session,
-        "messages": get_messages,
-        "message_window": get_message_window,
-        "search_content": search_content,
-        "team_sessions": team_sessions,
+        **history_edits("history_reads", _history),
         "temp_sessions": temp_sessions,
         "pinned_draft": lambda: _pinned_draft_id(host),
         "section_draft": lambda: _section_draft(host),
@@ -194,8 +121,10 @@ def _session_history_write(host: Any):
     返回值统一 bool 或导入结果 dict / None，与 HistoryManager 契约一致。
     """
 
+    from ..dependencies import history_edits
+
     def set_pinned(session_id: str, pinned: bool) -> bool:
-        ok = bool(_history().set_session_pinned(session_id, bool(pinned)))
+        ok = history_edits("history_set_pinned", _history(), session_id, pinned)
         if ok:
             _notify(host)
         return ok
@@ -206,10 +135,7 @@ def _session_history_write(host: Any):
 
     def move_to_project(session_id: str, project: str) -> bool:
         """按 session_id 移动会话到项目（按 id 定位，避免 index 竞态）。"""
-        if not session_id or not project:
-            return False
-        hm = _history()
-        ok = bool(hm.move_to_project_by_id(session_id, project))
+        ok = history_edits("history_move", _history(), session_id, project)
         if ok:
             _notify(host)
         return ok
@@ -220,7 +146,7 @@ def _session_history_write(host: Any):
         ★ 按 session_id 直达宿主 ``_archive_session_by_id``：历史卡片列表
         （项目筛选 / 团队合并 / 置顶重排）与 HistoryManager 全量列表不同源，
         传 index 会让宿主再按卡片列表解析一次 → 归档错位（2026-11-28 修复）。
-        旧宿主无该方法时回退旧入口（其语义即卡片列表 index）。
+        缺失稳定 ID 入口时拒绝操作。
         """
         if not session_id:
             return False
@@ -231,18 +157,7 @@ def _session_history_write(host: Any):
             except Exception as e:
                 logger.warning(f"[Capability] 归档会话失败 session={session_id}: {e}")
                 return False
-        fn = getattr(host, "_archive_history_session", None)
-        if not callable(fn):
-            return False
-        idx = _history().find_index_by_session_id(session_id)
-        if idx is None:
-            return False
-        try:
-            fn(idx)
-        except Exception as e:
-            logger.warning(f"[Capability] 归档会话失败 session={session_id}: {e}")
-            return False
-        return True
+        return False
 
     def restore(file_path: str, *, notify: bool = True) -> bool:
         """恢复到历史。自行提供操作反馈的界面可关闭宿主提示。"""
@@ -262,11 +177,10 @@ def _session_history_write(host: Any):
         if not callable(fn) or not file_path:
             return False
         try:
-            fn(file_path)
+            return bool(fn(file_path))
         except Exception as e:
             logger.warning(f"[Capability] 删除归档会话失败: {e}")
             return False
-        return True
 
     def import_file(file_path: str) -> Any:
         """导入会话 JSON 文件（宿主负责提示 + 通知）。"""
@@ -274,11 +188,10 @@ def _session_history_write(host: Any):
         if not callable(fn) or not file_path:
             return None
         try:
-            fn({"file_path": file_path})
+            return True if fn({"file_path": file_path}) else None
         except Exception as e:
             logger.warning(f"[Capability] 导入会话失败: {e}")
             return None
-        return True
 
     return {
         "set_pinned": set_pinned,
@@ -305,6 +218,8 @@ def _session_manage(host: Any):
 
     def request_select(session_id: str, message_id: str = "") -> bool:
         """用户点击时允许后台准备。返回已受理，当前会话仍以宿主绑定通知为准。"""
+        if not isinstance(session_id, str) or not session_id.strip():
+            return False
         from ..widgets.tab_manager_window import TabManagerWindow
 
         defer = getattr(TabManagerWindow.get_instance(), "defer_session_activation", None)
@@ -313,29 +228,27 @@ def _session_manage(host: Any):
         return select(session_id, message_id)
 
     def select(session_id: str, message_id: str = "") -> bool:
-        if not session_id:
+        if not isinstance(session_id, str) or not session_id.strip():
             return False
-        # 不允许重复加载同一会话：已有标签页承载该会话（含正在流式输出）时
-        # 直接切过去，不再新开标签页或重新加载（避免同一会话多标签/多份状态）。
-        try:
-            from ..widgets.tab_manager_window import TabManagerWindow
+        from ..dependencies import history_edits
+        from ..widgets.tab_manager_window import TabManagerWindow
 
-            tm = TabManagerWindow.get_instance()
-        except Exception:
-            tm = None
+        tm = TabManagerWindow.get_instance()
         activate = getattr(tm, "activate_session_window", None)
         if callable(activate):
+            # 单视图绑定失败也可能意味着正在提交。禁止再经旧 loader 强制覆盖。
             try:
-                if activate(session_id):
-                    if message_id:
-                        target_host = tm._single_view() if tm is not None else host
-                        target = getattr(target_host, "_jump_to_history_message", None)
-                        if callable(target):
-                            target(message_id)
-                    return True
+                if not activate(session_id):
+                    return False
+                if message_id:
+                    target = getattr(tm._single_view(), "_jump_to_history_message", None)
+                    if callable(target):
+                        target(message_id)
+                return True
             except Exception as e:
                 logger.warning(f"[Capability] 跳转已打开会话失败 session={session_id}: {e}")
-        record = _history().get_session_by_session_id(session_id)
+                return False
+        record = history_edits("navigation_record", session_id, mode="select")
         if record is None:
             return False
         # 流式保护：当前标签页正在输出时开新标签页加载该会话，不打断对话
@@ -343,9 +256,6 @@ def _session_manage(host: Any):
         # 直接调 loader 会在 _load_session_from_record 里把当前对话停掉）。
         if getattr(host, "_is_streaming", False):
             try:
-                from ..widgets.tab_manager_window import TabManagerWindow
-
-                tm = TabManagerWindow.get_instance()
                 if tm is not None:
                     target_host = tm.spawn_tab(host, session_record=record)
                     if target_host is not None:
@@ -356,6 +266,7 @@ def _session_manage(host: Any):
                         return True
             except Exception as e:
                 logger.warning(f"[Capability] 流式保护开新标签页失败: {e}")
+            return False
         loader = getattr(host, "_load_session_from_record", None)
         if not callable(loader):
             return False
@@ -483,23 +394,15 @@ def _project_read(host: Any):
         return list(_history().get_project_list() or [])
 
     def meta(projects=None) -> dict:
-        names = list(projects) if projects else list_projects()
-        builder = getattr(host, "_build_project_meta_map", None)
-        if not callable(builder):
-            return {}
         try:
-            return dict(builder(names) or {})
+            return _history().project_metadata(projects or None)
         except Exception as e:
             logger.warning(f"[Capability] 项目元数据构建失败: {e}")
             return {}
 
     def root_dirs(projects=None) -> dict:
-        names = list(projects) if projects else list_projects()
-        builder = getattr(host, "_build_project_root_dir_map", None)
-        if not callable(builder):
-            return {}
         try:
-            return dict(builder(names) or {})
+            return _history().project_root_dirs(projects or list_projects())
         except Exception as e:
             logger.warning(f"[Capability] 项目根目录构建失败: {e}")
             return {}
@@ -539,11 +442,10 @@ def _project_write(host: Any):
         if not callable(fn):
             return False
         try:
-            fn(*args)
+            return fn(*args) is not False
         except Exception as e:
             logger.warning(f"[Capability] 项目操作 {name} 失败: {e}")
             return False
-        return True
 
     def switch(project: str) -> bool:
         """切换当前项目（含新建会话，故标 high）。"""
@@ -552,9 +454,13 @@ def _project_write(host: Any):
         return _call("_on_project_selected", project)
 
     def create(project: str, root_dir: str = "") -> bool:
-        """新建项目（root_dir 非空时绑定该目录为工作目录）。"""
+        """新建项目（root_dir 非空时弹窗确认绑定）。"""
         if not project:
             return False
+        if root_dir:
+            # Paths from plugins are suggestions. Only the dialog can confirm a binding.
+            picker = getattr(host, "_on_project_open_folder_btn", None)
+            return bool(callable(picker) and picker(root_dir, suggested_name=project))
         return _call("_on_new_project_created", project, root_dir)
 
     def submit(name: str) -> bool:
@@ -652,87 +558,22 @@ def _team_member_open(host: Any):
     def open_member(
         session_id: str, *, label: str = "", run_id: str = "", expected_session_id: str = "", mail_id: str = ""
     ) -> bool:
-        from ..dependencies import teams, tools_team_members
+        from ..dependencies import history_edits
 
-        session = host.session_manager.get_current_session()
-        current = getattr(session, "session_id", "")
-        if not current or (expected_session_id and expected_session_id != current):
+        record = history_edits(
+            "team_mail_target", host.session_manager.get_current_session(), _history(), session_id,
+            label=label, run_id=run_id, expected_session_id=expected_session_id, mail_id=mail_id,
+        )
+        if not record:
             return False
-        manager = teams()
-        team = tools_team_members.session_team_meta(session).get("run_id") or manager.get_member_run_id(current)
-        if (not session_id and "@" not in label) or session_id == current:
-            return False
-
-        def verified_letter():
-            # 旧标签只允许在同一活动团队内唯一匹配。离队或跨团队需要原信和双方的完整身份。
-            if not mail_id or not run_id or not session_id or current != expected_session_id:
-                return False
-            former = (getattr(session, "metadata", None) or {}).get("past_team_runs")
-            for msg in reversed(getattr(session, "messages", ()) or ()):
-                if not isinstance(msg, dict) or msg.get("role") != "user" or msg.get("_hook_event") != "TeamMail":
-                    continue
-                route = msg.get("_team_mail")
-                if not isinstance(route, dict) or route.get("id") != mail_id:
-                    continue
-                recipient = route.get("to_run_id")
-                if (
-                    route.get("from_window") == session_id
-                    and route.get("from_run_id") == run_id
-                    and route.get("from_agent") != "user"
-                    and route.get("to_window") == current
-                    and recipient
-                    and (recipient == team if team else isinstance(former, list) and recipient in former)
-                ):
-                    return True
-            return False
-
-        if not team or (run_id and run_id != team):
-            if not verified_letter():
-                return False
-            team = run_id
-
-        def candidates():
-            for member in manager.get_members(run_id=team) or ():
-                if (member.get("run_id") or team) == team:
-                    yield member
-            # 重启后还未绑定的成员可能只在会话历史中。只读元数据，不解压消息。
-            for record in _history().get_team_sessions_by_run_id(team) or ():
-                if (record.get("team_run_id") or team) == team:
-                    yield {"window_id": record.get("session_id"), "agent_name": record.get("agent_name")}
-
-        matches = set()
-        for member in candidates():
-            sid = member.get("window_id")
-            if not sid or sid == current:
-                continue
-            if session_id:
-                if sid == session_id:
-                    matches.add(sid)
-                    break
-            elif tools_team_members.member_ident_matches(member, label):
-                matches.add(sid)
-        if not matches and session_id and verified_letter():
-            # 优先正常成员跳转。只在发件人已离队且记录仍可见时打开原始普通会话。
-            record = _history().peek_session_record(session_id)
-            if not isinstance(record, dict) or record.get("session_id") != session_id or record.get("team_run_id"):
-                return False
-            metadata = record.get("metadata") or {}
-            previous = metadata.get("past_team_runs")
-            if metadata.get("team") or not isinstance(previous, list) or run_id not in previous:
-                return False
-            if manager.get_member_run_id(session_id):
-                return False
+        if not record.get("team_run_id"):
             host._on_team_member_selected(record)
             return True
-        # 旧标识的四位后缀可能重合。绝不能用同名的新会话代替缺失的会话。
-        if len(matches) != 1:
-            return False
-        target = matches.pop()
         select = getattr(host.window(), "_select_team_member", None)
         if callable(select):
-            select(target)
+            select(record["session_id"])
         else:
-            host._on_team_member_selected({"session_id": target, "team_run_id": team})
+            host._on_team_member_selected(record)
         return True
 
     return open_member
@@ -746,11 +587,10 @@ def _team_session(host: Any):
         if not callable(fn) or not run_id:
             return False
         try:
-            fn(run_id)
+            return fn(run_id) is not False
         except Exception as e:
             logger.warning(f"[Capability] 团队会话恢复失败 run={run_id}: {e}")
             return False
-        return True
 
     def archive(run_id: str) -> bool:
         fn = getattr(host, "_on_team_archive_requested", None)
@@ -768,7 +608,12 @@ def _team_session(host: Any):
         if not callable(fn) or not isinstance(member_record, dict):
             return False
         try:
-            fn(member_record, message_id=message_id)
+            from ..dependencies import history_edits
+
+            record = history_edits("team_history_target", _history(), member_record)
+            if not record:
+                return False
+            fn(record, message_id=message_id)
         except Exception as e:
             logger.warning(f"[Capability] 进入团队成员会话失败: {e}")
             return False

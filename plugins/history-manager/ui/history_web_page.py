@@ -1270,7 +1270,7 @@ class HistoryPage(WebUIPage):
         payload = {
             "title": str(row.get("title") or ""),
             "project": project,
-            "state": "streaming" if row.get("state") == "thinking" else row.get("state"),
+            "state": row.get("state"),
             "role": str(row.get("role") or ""),
             "desc": str(row.get("desc") or ""),
             "time": str(row.get("time") or ""),

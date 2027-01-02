@@ -139,6 +139,7 @@ def test_remember_and_list_temp_sessions():
     empty = _temp_chat(name="空草稿", content="")
     widget = SimpleNamespace(
         session_manager=SimpleNamespace(get_current_session=lambda: None),
+        _session_is_running=lambda sid: False,
         _temp_sessions={},
     )
     mw.OpenAIChatToolWindow._remember_temp_session(widget, session)
@@ -209,6 +210,7 @@ def test_load_history_session_keeps_temp_and_exits_temp_scope():
     widget = SimpleNamespace(
         _promote_draft_tab=lambda: None,
         session_manager=SimpleNamespace(get_current_session=lambda: temp),
+        _session_is_running=lambda sid: False,
         _temp_sessions={},
         _pending_history_load=None,
         _loading_session_id="",

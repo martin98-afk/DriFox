@@ -6,6 +6,9 @@ from PyQt5 import sip
 from PyQt5.QtCore import QThread, QTimer
 from PyQt5.QtWidgets import QApplication, QFrame, QScrollArea, QVBoxLayout, QWidget
 
+from .mounts import mount
+from .resources import _main
+
 
 def _pages(reg):
     from ..widgets.cards.settings.llm_settings_card import LLMSettingsCard
@@ -114,113 +117,51 @@ def panels(host, ctx):
         row = _find(reg, panel)
         if not row:
             raise ValueError("找不到已注册的面板")
-        frame = QFrame(parent)
-        frame.setAutoFillBackground(True)
-        frame.setObjectName("drifoxFrontendPanel")
-        frame.setProperty("panel", panel)
-        layout = QVBoxLayout(frame)
-        layout.setContentsMargins(0, 0, 0, 0)
-        try:
+        if ctx.scope is None or ctx.scope.closed:
+            raise PermissionError("创建面板需要有效的插件作用域")
+        frame = None
+
+        def detach():
+            if frame is not None and not sip.isdeleted(frame):
+                frame.hide()
+                frame.deleteLater()
+
+        with mount(ctx.scope, _main, detach) as unmount:
+            frame = QFrame(parent)
+            frame.setAutoFillBackground(True)
+            frame.setObjectName("drifoxFrontendPanel")
+            frame.setProperty("panel", panel)
+            layout = QVBoxLayout(frame)
+            layout.setContentsMargins(0, 0, 0, 0)
+            frame.destroyed.connect(lambda: unmount())
             widget = _content(reg, row, frame)
             layout.addWidget(widget)
             widget.show()
             if hasattr(widget, "closed"):
-                widget.closed.connect(frame.deleteLater)
+                widget.closed.connect(lambda: unmount())
             # 注册项撤销或换代后，旧工厂的视图也要退场。
             if row[-1] is not None:
 
                 def check():
                     live = _find(_registry(), panel)
                     if not live or live[-1] is not row[-1]:
-                        frame.hide()
-                        frame.deleteLater()
+                        unmount()
 
                 timer = QTimer(frame)
                 timer.timeout.connect(check)
                 timer.start(500)
             return frame
-        except BaseException:
-            frame.hide()
-            frame.deleteLater()
-            raise
 
     return invoke
 
 
-def _visible_field(field):
-    if field.env or field.type not in ("bool", "number", "select", "text", "textarea", "model"):
-        return False
-    return not any(
-        word in field.key.lower()
-        for word in ("secret", "password", "token", "key", "credential", "cookie", "authorization")
-    )
-
-
-def _field_value(read, plugin, field):
-    value = read(plugin, field.key)
-    # 插件存储沿用字符串约定。表单协议让数值读回和写入使用同一类型。
-    if field.type == "number" and isinstance(value, str):
-        try:
-            return int(value)
-        except ValueError:
-            pass
-    return value
-
-
-def _validate(field, value):
-    if field.type == "bool":
-        if type(value) is not bool:
-            raise ValueError("开关必须是布尔值")
-    elif field.type == "number":
-        if type(value) is not int or not (field.min if field.min is not None else 0) <= value <= (
-            field.max if field.max is not None else 2147483647
-        ):
-            raise ValueError("数值超出范围")
-    elif not isinstance(value, str) or len(value) > 65536:
-        raise ValueError("需要有效文本")
-    elif field.type == "select" and value not in dict(field.options):
-        raise ValueError("选项不存在")
-    if field.required and value == "":
-        raise ValueError("必填项不能为空")
-
-
 def preferences(host, ctx):
-    """和插件自己的 plugin.config.* 分开，仅显式授权的设置前端可用。"""
-    from ..dependencies import event_bus, ui_settings
+    """仅转发已授权的偏好操作，不接收宿主内部参数。"""
+    from ..dependencies import ui_settings
 
     def invoke(action, *, plugin, key="", expected=None, value=None):
-        schema = ui_settings.schema_for(plugin)
-        if not schema:
-            if action == "list":
-                return []
-            raise ValueError("插件没有配置项")
-        fields = {f.key: f for f in schema.form_fields if _visible_field(f)}
-        if action == "list":
-            return [
-                dict(
-                    key=f.key,
-                    title=f.label,
-                    type=f.type,
-                    description=f.description,
-                    options=list(f.options),
-                    min=f.min,
-                    max=f.max,
-                    step=f.step,
-                    required=f.required,
-                    value=_field_value(ui_settings.public_value, plugin, f),
-                )
-                for f in fields.values()
-            ]
-        if action != "set" or key not in fields:
-            raise ValueError("未知的可编辑设置")
-        _validate(fields[key], value)
-        raw = ui_settings.public_value(plugin, key)
-        current = _field_value(lambda *_: raw, plugin, fields[key])
-        if type(current) is not type(expected) or current != expected:
-            raise ValueError("插件配置已变化，请重新加载")
-        if not ui_settings.save_public_fields(plugin, {key: value}, expected={key: raw}, expected_schema=schema):
-            raise RuntimeError("未保存插件配置")
-        event_bus().publish("plugin.config.changed", plugin_name=plugin, key=key, keys=(key,))
-        return _field_value(ui_settings.public_value, plugin, fields[key])
+        if getattr(ctx, "check_access", None):
+            ctx.check_access()
+        return ui_settings.preferences(action, plugin=plugin, key=key, expected=expected, value=value)
 
     return invoke

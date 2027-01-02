@@ -8,7 +8,7 @@ from PyQt5 import sip
 from PyQt5.QtCore import QObject, QTimer, pyqtSlot
 from PyQt5.QtWebChannel import QWebChannel
 
-from .active_session import decision_payload, manual_request
+from .active_session import decision_payload, manual_request, respond_manual
 from .web_markdown import markdown_html, math_assets
 
 _WEB = Path(__file__).resolve().parents[1] / "resources/web"
@@ -182,8 +182,7 @@ class WebChat(QObject):
                 session=key[0][-8:],
             )
             if owner and key[3] == "permission_requested":
-                tool = getattr(owner, "_pending_permission_tool", None) or {}
-                display.update(workdir=tool.get("workdir", ""), arguments=tool.get("arguments", display["arguments"]))
+                display["workdir"] = pending.get("workdir", "")
             doc = doc.replace("<!--REQUEST-->", html.escape(json.dumps(display, ensure_ascii=False)))
             panel.setHtml(doc)
         panel = self.panel
@@ -204,7 +203,11 @@ class WebChat(QObject):
         owner = current[2]
         if kind == "permission_requested" and decision in ("allow", "deny"):
             if owner and not self.renderer:
-                owner._on_permission_decided(decision, "", text)
+                if not respond_manual(
+                    owner, current[1], decision, text,
+                    lambda: self.key == key and not self.api._closed and _active_owner(sid) is owner,
+                ):
+                    return False
             else:
                 result = self.api.command(
                     "permission", session_id=sid, request_id=rid, call_id=cid, decision=decision, reason=text
@@ -213,7 +216,8 @@ class WebChat(QObject):
                     return False
         elif kind == "question_requested" and decision == "answer":
             if owner and not self.renderer:
-                owner.question_control_answer(text, sid)
+                if not respond_manual(owner, current[1], decision, text, lambda: _active_owner(sid) is owner):
+                    return False
             else:
                 result = self.api.command("answer", session_id=sid, request_id=rid, call_id=cid, answer=text)
                 if isinstance(result, dict) and result.get("accepted") is False:

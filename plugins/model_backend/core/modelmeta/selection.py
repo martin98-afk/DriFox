@@ -7,6 +7,20 @@ from collections import Counter
 
 from ...dependencies import base_settings, constants
 from . import model_capabilities, provider_profile, provider_save_plan
+from .session_effort import (
+    cycle_effort as cycle_effort,
+    describe_effort as describe_effort,
+    effective_session_config as effective_session_config,
+    set_effort as set_effort,
+)
+
+
+def session_target(configs, target, requested_id):
+    """Session writes must never redirect an explicit configuration to another provider."""
+    cid, model = target
+    if requested_id and cid != requested_id:
+        return None
+    return cid, model, str((configs.get(cid) or {}).get("provider_name") or "")
 
 
 def provider_configs(saved: dict) -> dict:

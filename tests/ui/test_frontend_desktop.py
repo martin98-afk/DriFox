@@ -59,15 +59,16 @@ def test_manual_decision_matches_all_identifiers(qapp, monkeypatch):
         _manual_permission_id="c",
         _pending_permission_id="c",
         backend=SimpleNamespace(
-            selected_session_id="s", session_snapshot=lambda _: dict(request_id="r", pending=pending)
+            selected_session_id="s", pending_interaction=lambda **kw: dict(pending, request_id="r", **kw)
         ),
     )
 
-    def decide(*args):
-        decisions.append(args)
+    def decide(**params):
+        decisions.append(params)
         owner._manual_permission_id = ""
+        return {"accepted": True}
 
-    owner._on_permission_decided = decide
+    owner.backend.respond_interaction = decide
     monkeypatch.setattr(ui_core, "_window_active", lambda host: lambda: owner)
     ready = {"session.active": lambda *a, **kw: {"session_id": "s"}, "session.approval": session_approval(None, None)}
     link: Any = _Connection(ready, None, True, features=["session.approval"])
@@ -82,43 +83,81 @@ def test_manual_decision_matches_all_identifiers(qapp, monkeypatch):
     args = dict(session_id="s", request_id="r", call_id="c", decision="deny", reason="不要改")
     assert link.command("permission", **args)["accepted"]
     assert not link.command("permission", **args)["accepted"]
-    assert decisions == [("deny", "", "不要改")]
+    assert decisions == [dict(session_id="s", request_id="r", call_id="c", decision="deny", text="不要改", interaction_seq=None)]
     owner._question_tool_call_id = "q"
-    owner.question_control_answer = lambda answer, sid: answer == "继续" and sid == "s"
     pending.update(type="question_requested", call_id="q")
     assert link.command("answer", session_id="s", request_id="r", call_id="q", answer="继续")["accepted"]
 
 
-def test_frontend_plugin_preferences(monkeypatch):
-    from plugins.qt_frontend import dependencies
-    from plugins.qt_frontend.capabilities.frontend_panels import preferences
+def test_frontend_plugin_preferences(monkeypatch, tmp_path):
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
     from plugins.extension_host.contracts.plugin_config import PluginConfigField, PluginConfigSchema
+    from plugins.extension_host.managers.plugin_config_store import PluginConfigStore
+    from plugins.extension_host.registries.plugin_config_registry import PluginConfigRegistry
+    from plugins.qt_frontend.capabilities.frontend_binding import _Connection
 
     fields = [
-        PluginConfigField("enabled", "启用", type="bool"),
+        PluginConfigField("enabled", "启用", type="bool", default=False),
+        PluginConfigField("fps", "帧率", type="number", default="12", min=1, max=60),
         PluginConfigField("user", "隐藏", hidden=True),
         PluginConfigField("credential", "凭据", type="password"),
         PluginConfigField("source", "环境", env="ENV"),
+        PluginConfigField("access", "访问令牌"),
+        PluginConfigField("api_key", "标识"),
+        PluginConfigField("duplicate", "隐藏", hidden=True),
+        PluginConfigField("duplicate", "同名"),
     ]
     config = PluginConfigSchema("weather", "天气", fields)
-    data = {"enabled": False}
+    monkeypatch.setattr(PluginConfigRegistry.get_instance(), "_schemas", {"weather": config})
+    monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     events = []
-    from plugins.extension_host.services import settings_ui
-    monkeypatch.setattr(settings_ui, "schema_for", lambda name: config)
-    store = SimpleNamespace(get=lambda name, key: data[key], set_values=lambda name, fields, **kw: not data.update(fields))
-    monkeypatch.setattr(settings_ui.plugin_config_store, "PluginConfigStore", lambda: store)
     monkeypatch.setattr(
-        dependencies, "event_bus", lambda: SimpleNamespace(publish=lambda name, **kw: events.append(kw))
+        "plugins.extension_host.services.preferences.event_bus",
+        lambda: SimpleNamespace(publish=lambda name, **kw: events.append(kw)),
     )
-    action = preferences(None, None)
-    listed = action("list", plugin="weather")
-    assert isinstance(listed, list) and [field["key"] for field in listed] == ["enabled"]
-    assert action("set", plugin="weather", key="enabled", expected=False, value=True)
+    ensure_registered("ui")
+    caps = {"plugin.preferences"}
+    pool = CapabilityRegistry.get_instance().build_pool(surface="ui", host=None, plugin="desk", declared=caps)
+    link = _Connection(pool, None, False, features=caps)
+    action = link.desktop
+    listed = action("preferences.list", plugin="weather")
+    assert [(row["key"], row["value"]) for row in listed] == [("enabled", False), ("fps", 12)]
+    assert action("preferences.set", plugin="weather", key="enabled", expected=False, value=True)
     assert events[0]["key"] == "enabled"
-    for key in ("user", "credential", "source", "missing", "enabled"):
+    for key in ("user", "credential", "source", "access", "api_key", "duplicate", "missing", "enabled"):
         with pytest.raises(ValueError):
-            action("set", plugin="weather", key=key, expected=False, value=True)
+            action("preferences.set", plugin="weather", key=key, expected=False, value=True)
     assert len(events) == 1
+    params = dict(plugin="weather", key="fps")
+    assert action("preferences.set", **params, expected=12, value=24) == 24
+    for old, new in [(24, 61), ("24", 25), (24, True)]:
+        with pytest.raises(ValueError):
+            action("preferences.set", **params, expected=old, value=new)
+    # 另一写入者恰好在读取与事务之间提交，不能被旧表单覆盖。
+    save = PluginConfigStore.set_values
+
+    def race(store, plugin, values, **kwargs):
+        assert save(store, plugin, {"fps": 30})
+        return save(store, plugin, values, **kwargs)
+
+    monkeypatch.setattr(PluginConfigStore, "set_values", race)
+    with pytest.raises(ValueError, match="已变化"):
+        action("preferences.set", **params, expected=24, value=25)
+    assert action("preferences.list", plugin="weather")[1]["value"] == 30
+    assert len(events) == 2
+
+    def reload_schema(store, plugin, values, **kwargs):
+        hidden = PluginConfigField("fps", "隐藏", type="number", hidden=True)
+        PluginConfigRegistry.get_instance().register(PluginConfigSchema(plugin, "天气", [hidden]))
+        return save(store, plugin, values, **kwargs)
+
+    monkeypatch.setattr(PluginConfigStore, "set_values", reload_schema)
+    with pytest.raises(ValueError, match="声明已变化"):
+        action("preferences.set", **params, expected=30, value=31)
+    assert action("preferences.list", plugin="weather") == []
+    assert PluginConfigStore().get("weather", "fps") == "30"
+    assert len(events) == 2
 
 
 def test_real_web_desktop_settings_and_native_panels(tmp_path, monkeypatch):

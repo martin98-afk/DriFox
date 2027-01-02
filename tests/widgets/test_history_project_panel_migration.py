@@ -456,11 +456,11 @@ def test_project_row_buttons_real_widget(tree, monkeypatch, tmp_path):
 
     monkeypatch.setattr(menus.QMenu, "exec_", choose)
     for roots in ({}, {_PROJECT: str(tmp_path)}):
-        host._build_project_root_dir_map.return_value = roots
+        host.history_manager.openable_project_root.return_value = roots.get(_PROJECT, "")
         menu = _menu(tree, "button(project,'更多项目操作').click()")
         tree.page.rpc_menu(**menu)
-        assert tree.dispatch("void 0")["ok"]
-        host._build_project_root_dir_map.assert_called_with([_PROJECT])
+        assert tree.dispatch("void 0")["ok"] == bool(roots)
+        host.history_manager.openable_project_root.assert_called_with(_PROJECT)
         if not roots:
             warning.assert_called_once()
             assert warning.call_args.kwargs["title"] == "未设置项目目录"

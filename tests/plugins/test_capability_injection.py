@@ -333,3 +333,29 @@ def test_optional_overlap_reconfiguration():
         assert not reg._effects
     finally:
         reg.clear()
+
+
+def test_history_read_snapshots_and_write_rejections(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from plugins.qt_frontend.capabilities import history_core
+
+    record = {"session_id": "s", "messages": [{"content": "original"}]}
+    history = SimpleNamespace(
+        get_session_by_session_id=lambda sid: record,
+        get_session_messages=lambda sid: record["messages"],
+    )
+    monkeypatch.setattr(history_core, "_history", lambda: history)
+    host = SimpleNamespace(_archive_history_session=Mock(), _on_archived_session_deleted=lambda path: False)
+    reads = history_core._session_history(host)
+    writes = history_core._session_history_write(host)
+    assert not reads.keys() & writes.keys()
+    reads["session"]("s")["messages"].clear()
+    reads["messages"]("s")[0]["content"] = "changed"
+    assert record["messages"] == [{"content": "original"}]
+    assert reads["session"]("other") is None
+    assert not writes["archive"]("s")
+    host._archive_history_session.assert_not_called()
+    assert not writes["delete_archived"]("x.json")
+    assert not writes["set_pinned"]("s", "false")

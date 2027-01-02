@@ -751,11 +751,9 @@ def test_effort_route_preserves_model_identity_and_default(remote, monkeypatch):
 def test_effort_host_applies_only_to_next_config_and_target_session(monkeypatch):
     from types import SimpleNamespace
 
-    from plugins.model_backend.core.modelmeta import model_capabilities
-    from plugins.qt_frontend import session_effort
+    from plugins.model_backend.core.modelmeta import session_effort
     from plugins.qt_frontend.capabilities import conversation
 
-    monkeypatch.setattr(session_effort, "model_metadata", model_capabilities)
     front, background = (SimpleNamespace(metadata={}) for _ in range(2))
     sessions = {"front": front, "background": background}
     config = {
@@ -764,7 +762,7 @@ def test_effort_host_applies_only_to_next_config_and_target_session(monkeypatch)
     }
     backend = SimpleNamespace(owns_session=sessions.__contains__, session_by_id=sessions.get,
                               get_current_session=lambda: front)
-    host = SimpleNamespace(backend=backend, _get_session_model_config=lambda sid: session_effort.effective_config(
+    host = SimpleNamespace(backend=backend, _get_session_model_config=lambda sid: session_effort.effective_session_config(
         sessions[sid], config
     ))
     monkeypatch.setattr(conversation.ui_core, "_live_session", lambda wid, sid: host if wid == "w" else None)
@@ -776,7 +774,7 @@ def test_effort_host_applies_only_to_next_config_and_target_session(monkeypatch)
     assert host._get_session_model_config("background")["思考等级"] == "high"
     assert not set_model(**dict(keys, model="stale"), effort="low")["ok"]
     assert not set_model(**keys, effort="unknown")["ok"]
-    assert session_effort.effective_config(background, dict(config, config_id="other"))["思考等级"] == "low"
+    assert session_effort.effective_session_config(background, dict(config, config_id="other"))["思考等级"] == "low"
     assert set_model(**keys, effort="")["effort"]["value"] == "low"
     assert not background.metadata and not front.metadata
 

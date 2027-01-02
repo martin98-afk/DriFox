@@ -5,14 +5,14 @@
 
 1. ``window.host`` → 宿主窗口 → ``input_area.insert_file_mention()``：
    插原生 @ 文件胶囊（与用户手打 @ 的呈现完全一致）
-2. ``input.write`` / ``input.read``：写纯文本（胶囊不可用，或引用要带
+2. ``input.write``：写纯文本（胶囊不可用，或引用要带
    选中内容与行号时走这里）
 
 能力缺失一律返回 False，由调用方决定提示文案，不静默吞掉。
 """
 
 import os
-from typing import Optional, Tuple
+from typing import Tuple
 
 from loguru import logger
 
@@ -34,12 +34,7 @@ def _cap(cap_id: str):
 
 
 def _resolve_input_area():
-    """解析当前活跃窗口的输入框控件（SendableTextEdit）
-
-    解析链与宿主 ``input.write`` 同口径：host.input_area → Tab 模式下活跃
-    子窗口的 input_area → 任一登记窗口的 input_area。插件只读这些公开属性，
-    不导入宿主模块。
-    """
+    """仅供用户点选的原生文件胶囊使用，不扫描其他窗口。"""
     cap = _cap("window.host")
     if cap is None:
         return None
@@ -48,55 +43,22 @@ def _resolve_input_area():
     except Exception as e:  # noqa: BLE001
         logger.debug(f"[file-tree] window.host 解析失败: {e}")
         return None
-    if host is None:
+    if host is None or getattr(host, "_is_destroyed", False):
         return None
-
+    if getattr(host, "input_area", None) is None:
+        getter = getattr(host, "get_current_window", None)
+        if callable(getter):
+            host = getter()
+        else:
+            wins = getattr(host, "_windows", None) or []
+            idx = getattr(getattr(host, "_tab_panel", None), "_active_index", -1)
+            host = wins[idx] if isinstance(idx, int) and 0 <= idx < len(wins) else None
+    if getattr(host, "_is_destroyed", False) or getattr(host, "_restoring_input_draft", False):
+        return None
     area = getattr(host, "input_area", None)
-    if area is not None:
-        return area
-
-    # Tab 模式：host 是 TabManagerWindow，输入区在活跃对话子窗口上
-    try:
-        wins = getattr(host, "_windows", None) or []
-        panel = getattr(host, "_tab_panel", None)
-        idx = getattr(panel, "_active_index", 0) if panel is not None else 0
-        if 0 <= idx < len(wins):
-            area = getattr(wins[idx], "input_area", None)
-            if area is not None:
-                return area
-        for win in wins:
-            area = getattr(win, "input_area", None)
-            if area is not None:
-                return area
-    except Exception:
-        pass
-    return None
-
-
-def _current_input_text() -> Optional[str]:
-    """读输入框现有文本；拿不到时返回 None（区别于「空输入框」）
-
-    优先用自己解析到的 input_area 读取：宿主 ``input.read`` 只认
-    ``host.input_area``，Tab 模式下 host 是 TabManagerWindow，会返回空串，
-    把「读不到」误当成「输入框是空的」→ 追加变覆盖，用户已敲的内容被清掉。
-    """
-    area = _resolve_input_area()
-    reader = getattr(area, "toPlainText", None) if area is not None else None
-    if callable(reader):
-        try:
-            return reader() or ""
-        except Exception:
-            pass
-    cap = _cap("input.read")
-    if cap is None:
+    if area is None or area.isReadOnly() or not area.isEnabled() or getattr(area, "_history_index", -1) >= 0:
         return None
-    try:
-        data = cap()
-    except Exception:
-        return None
-    if isinstance(data, dict):
-        return data.get("text", "") or ""
-    return None
+    return area
 
 
 def write_input_text(text: str, append: bool = True) -> bool:
@@ -107,12 +69,9 @@ def write_input_text(text: str, append: bool = True) -> bool:
     if writer is None:
         logger.warning("[file-tree] input.write 不可用，引用失败")
         return False
-    existing = _current_input_text() if append else None
-    # 读不到现有文本（input.read 不可用）时保守追加：宁可多一个空行，
-    # 也不能用 append=False 把用户已经敲进去的内容覆盖掉
-    append_flag = True if existing is None else bool(append and existing)
+    # 分隔符由写入端在当前草稿上决定，避免先读后写期间切换标签导致覆盖。
     try:
-        writer(text, append=append_flag)
+        writer(text, append=append)
         return True
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[file-tree] 写输入框失败: {e}")
@@ -121,7 +80,10 @@ def write_input_text(text: str, append: bool = True) -> bool:
 
 def insert_file_chip(path: str) -> bool:
     """插一枚原生 @ 文件胶囊（输入框 / 能力不可用时返回 False）"""
-    area = _resolve_input_area()
+    try:
+        area = _resolve_input_area()
+    except RuntimeError:
+        return False
     insert = getattr(area, "insert_file_mention", None) if area is not None else None
     if not callable(insert):
         return False

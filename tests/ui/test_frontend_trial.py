@@ -300,7 +300,7 @@ def test_active_picker_and_attention(monkeypatch, qapp):
         sent.append(params)
         win._reply_token = object()
 
-    backend = SimpleNamespace(selected_session_id="s", session_removal_busy=lambda sid: False)
+    backend = SimpleNamespace(active_allowed=lambda sid, action, **kwargs: sid == "s")
     win = SimpleNamespace(
         _is_destroyed=False,
         _current_session_id="s",

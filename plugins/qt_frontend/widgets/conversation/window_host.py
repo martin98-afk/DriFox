@@ -313,6 +313,7 @@ if TYPE_CHECKING:
         _on_project_selected = _Window._on_project_selected
         _push_workbench_updates = _Window._push_workbench_updates
         _refresh_project_branch_style = _Window._refresh_project_branch_style
+        _display_project_workdir = _Window._display_project_workdir
         _resolve_project_workdir = _Window._resolve_project_workdir
         _sync_artifact_panel = _Window._sync_artifact_panel
         _sync_working_directory = _Window._sync_working_directory

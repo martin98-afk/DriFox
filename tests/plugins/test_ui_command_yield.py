@@ -14,18 +14,19 @@ from pathlib import Path
 
 import pytest
 
+from plugins.session_backend.core.commands import shortcuts as shortcut_store
+
 
 @pytest.fixture()
 def isolated_app_data(monkeypatch):
     tmp = Path(tempfile.mkdtemp())
-    import plugins.foundation.utils.utils as U
+    import plugins.foundation.utils.app_paths as U
 
     monkeypatch.setattr(U, "get_app_data_dir", lambda: tmp)
-    from plugins.qt_frontend import ui_plugin_registry as R
 
-    R._shortcuts_cache = None
+    shortcut_store._shortcuts_cache = None
     yield tmp
-    R._shortcuts_cache = None
+    shortcut_store._shortcuts_cache = None
 
 
 @pytest.fixture()

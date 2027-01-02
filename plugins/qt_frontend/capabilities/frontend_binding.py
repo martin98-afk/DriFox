@@ -53,6 +53,7 @@ class _Connection:
         self.current = self._active("open")["session_id"] if self._active else ""
         self.exit = close
         self._subscriptions = set()
+        self._window_poll = None
         self._closed = False
         self.web = None
         self.design_name = ""
@@ -166,6 +167,7 @@ class _Connection:
                 frame.hide()
                 frame.deleteLater()
         self._panels.clear()
+        self._window_poll = None
         for release in tuple(self._subscriptions):
             release()
 

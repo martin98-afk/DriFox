@@ -285,11 +285,11 @@ def test_session_interaction_without_window_or_card(monkeypatch):
     assert not control("respond", **target, decision="answer", text="yes").get("accepted")
     backend.decide_tool_permission.assert_not_called()
     assert control("respond", **target, decision="deny", text="不需要")["accepted"]
-    backend.decide_tool_permission.assert_called_once_with("same", "deny", reason="不需要", session_id="s")
+    backend.decide_tool_permission.assert_called_once_with("same", "deny", reason="不需要", session_id="s", request_id="r")
     state["pending"] = dict(type="question_requested", call_id="same", question="继续吗")
     assert control("pending", **target)["question"] == "继续吗"
     assert not control("respond", **target, decision="allow").get("accepted")
     assert control("respond", **target, decision="answer", text="继续")["accepted"]
-    backend.provide_question_answer.assert_called_once_with("继续", session_id="s")
+    backend.provide_question_answer.assert_called_once_with("继续", session_id="s", call_id="same", request_id="r")
     state["pending"] = None
     assert not control("respond", **target, decision="answer", text="重复").get("accepted")

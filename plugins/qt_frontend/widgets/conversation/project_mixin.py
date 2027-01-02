@@ -415,8 +415,8 @@ class ProjectMixin(ConversationHost):
                     return str(wd)
             return None
         workdir = self._current_workdir.get(self._current_project)
-        if not workdir and self.backend and self.backend.memory_manager:
-            workdir = self.backend.memory_manager.get_working_directory(self._current_project)
+        if not workdir and self.history_manager:
+            workdir = self._build_project_root_dir_map([self._current_project]).get(self._current_project)
         if not workdir and self.backend and self.backend.tool_resources:
             workdir = self.backend.tool_resources.get_workdir()
         return str(workdir) if workdir else None
@@ -463,59 +463,12 @@ class ProjectMixin(ConversationHost):
         if page is not None and hasattr(page, "follow_window_project"):
             page.follow_window_project()
 
-    def _build_project_meta_map(self, projects: List[str]) -> Dict[str, Dict[str, int]]:
-        """构建项目元数据映射 {项目名: {"sessions": N, "worktrees": N}}
-
-        会话数使用 session_store.get_session_counts()（COUNT DISTINCT session_id 去重）；
-        worktrees 为「该项目 workspace 下登记的 git worktree 数」（0 或 1 表示是否已设工作目录）。
-        """
-        meta_map: Dict[str, Dict[str, int]] = {p: {"sessions": 0, "worktrees": 0} for p in projects}
-        try:
-            directory = getattr(self.backend, "project_directory", None)
-            if callable(directory):
-                return {name: {"sessions": row["sessions"], "worktrees": row["worktrees"]}
-                        for name, row in directory(projects).items()}
-            # 会话数（SQL COUNT DISTINCT session_id 去重统计）
-            store = getattr(self.backend, "session_store", None)
-            if store:
-                session_counts = store.get_session_counts()
-                for p, c in session_counts.items():
-                    if p in meta_map:
-                        meta_map[p]["sessions"] = c
-            # 工作目录：有工作目录即记 1
-            if self.backend and self.backend.memory_manager:
-                for p in projects:
-                    if self.backend.memory_manager.get_working_directory(p):
-                        meta_map[p]["worktrees"] = 1
-        except Exception as e:
-            logger.warning(f"[MainWidget] 获取项目元数据异常: {e}")
-        return meta_map
-
     def _build_project_root_dir_map(self, projects: List[str]) -> Dict[str, str]:
-        """构建项目根目录映射 {项目名: 根目录路径}（未设置的项目不会出现）
-
-        根目录取 project_workdir 表记录的主工作区。
-        若 DB 中无根目录但实例缓存有临时工作目录，也一并返回。
-        """
-        root_dir_map: Dict[str, str] = {}
         try:
-            directory = getattr(self.backend, "project_directory", None)
-            if callable(directory):
-                root_dir_map.update({name: row["root_dir"] for name, row in directory(projects).items()
-                                     if row["root_dir"]})
-            elif self.backend and self.backend.memory_manager:
-                for p in projects:
-                    wd = self.backend.memory_manager.get_working_directory(p)
-                    if wd:
-                        root_dir_map[p] = wd
-            # 补充实例缓存中的临时工作目录（未持久化到 DB）
-            if hasattr(self, "_current_workdir") and self._current_workdir:
-                for p, wd in self._current_workdir.items():
-                    if wd and p not in root_dir_map:
-                        root_dir_map[p] = wd
+            return self.history_manager.project_root_dirs(projects)
         except Exception as e:
             logger.warning(f"[MainWidget] 获取项目根目录异常: {e}")
-        return root_dir_map
+            return {}
 
     def _notify_shared_project_receivers(self, previous, project, group):
         for view in window_registry.alive_window_instances():
@@ -578,12 +531,7 @@ class ProjectMixin(ConversationHost):
             self._project_label.setText(project)
         self._refresh_project_branch_style()
         self._update_branch()
-        # 刷新记忆卡片（与 _on_project_selected 一致的 workdir 预计算）
-        workdir = self._current_workdir.get(project)
-        if workdir is None and self.backend and self.backend.memory_manager:
-            workdir = self.backend.memory_manager.get_working_directory(project)
-            if workdir:
-                self._current_workdir[project] = workdir
+        # 统一由同步入口读取后端项目绑定，保留窗口独立工作树。
         self._sync_working_directory()
         # 刷新历史面板（切换项目过滤）
         if getattr(self, "_history_popup_card", None):
@@ -786,18 +734,15 @@ class ProjectMixin(ConversationHost):
         if not name:
             return
 
-        # 检查是否完全匹配某个已有项目
-        projects = self.history_manager.get_projects() if self.history_manager else []
-        matching = [p for p in projects if p.lower() == name.lower()]
+        matching = self.history_manager.match_project(name)
         if matching:
-            # 匹配到已有项目 → 直接切换
-            self._on_project_selected(matching[0])
+            self._on_project_selected(matching)
             return
 
         # 无匹配 → 创建新项目
         self._on_new_project_created(name)
 
-    def _on_new_project_created(self, project: str, root_dir: str = ""):
+    def _on_new_project_created(self, project: str, root_dir: str = "", *, workspaces=None):
         """新建项目后
 
         Args:
@@ -806,6 +751,12 @@ class ProjectMixin(ConversationHost):
                       （~/.drifox/workspaces/<project>/），AGENTS.md 等文件
                       写入指定路径而非默认路径。
         """
+        if root_dir or workspaces:
+            try:
+                root_dir = self.history_manager.bind_new_project(project, workspaces or [root_dir])
+            except Exception as e:
+                InfoBar.error(title="创建失败", content=str(e), parent=self.window())
+                return False
         # 新建项目 = 普通项目会话：先退出临时态（对齐 _on_project_selected）
         if getattr(self, "_is_temp_scope", False):
             self.set_temp_scope(False)
@@ -827,8 +778,6 @@ class ProjectMixin(ConversationHost):
                     try:
                         if root_dir:
                             new._current_workdir[project] = root_dir
-                            if new.backend and new.backend.memory_manager:
-                                new.backend.memory_manager.set_working_directory(project, root_dir)
                         new._sync_working_directory()
                         self._broadcast_team_project(project, self._current_project)
                     except Exception as e:
@@ -857,8 +806,6 @@ class ProjectMixin(ConversationHost):
         # 同时确保团队广播时其他窗口从 DB 也能读到正确路径（不会回退默认目录）。
         if root_dir:
             self._current_workdir[project] = root_dir
-            if self.backend and self.backend.memory_manager:
-                self.backend.memory_manager.set_working_directory(project, root_dir)
         self._welcome_project_switch_pending = True
         try:
             self._sync_working_directory()
@@ -1359,16 +1306,11 @@ class ProjectMixin(ConversationHost):
 
     def _update_project_root_dir(self, project_name: str, restore_path: str):
         """导入后更新项目的根目录指向恢复路径"""
-        try:
-            if self.backend and self.backend.memory_manager:
-                self.backend.memory_manager.set_working_directory(project_name, restore_path)
-                # 同时更新实例缓存
-                if not hasattr(self, "_current_workdir"):
-                    self._current_workdir = {}
-                self._current_workdir[project_name] = restore_path
-                logger.info(f"[MainWidget] 已更新项目「{project_name}」根目录为: {restore_path}")
-        except Exception as e:
-            logger.warning(f"[MainWidget] 更新项目根目录失败: {e}")
+        # restore_files 仅在成功恢复至原绑定目录时返回 original。
+        # 导入期间其他窗口可能已更换绑定，不能凭旧路径反写数据库。
+        current = self._build_project_root_dir_map([project_name]).get(project_name)
+        if current and Path(current) == Path(restore_path):
+            self._current_workdir[project_name] = current
 
     def _on_project_file_dropped(self, file_path: str):
         """拖拽 .drifox_project 文件到项目选择卡片的处理"""
@@ -1386,21 +1328,22 @@ class ProjectMixin(ConversationHost):
 
     def _on_open_project_folder(self, project_name: str, root_dir: str):
         """打开项目根目录（在文件管理器中打开）"""
-        # 历史会话 Web 菜单只传项目名，所选项目可能与当前标签页不同。
-        if not root_dir:
-            root_dir = self._build_project_root_dir_map([project_name]).get(project_name, "")
-        if not root_dir:
-            title = "未设置项目目录"
-            content = f"项目「{project_name}」尚未设置工作目录"
-        elif not Path(root_dir).is_dir():
-            logger.warning(f"[MainWidget] 项目根目录不可用: {root_dir}")
+        # 兼容旧签名，插件提供的路径不能授权打开目录。
+        try:
+            root_dir = self.history_manager.openable_project_root(project_name)
+        except Exception as e:
+            logger.warning(f"[MainWidget] 项目根目录不可用: {e}")
             title = "路径不存在"
             content = f"项目「{project_name}」的根目录已被移动或删除"
-        elif not QDesktopServices.openUrl(QUrl.fromLocalFile(str(root_dir))):
-            title = "无法打开项目目录"
-            content = f"请检查目录是否可访问：{root_dir}"
         else:
-            return
+            if not root_dir:
+                title = "未设置项目目录"
+                content = f"项目「{project_name}」尚未设置工作目录"
+            elif QDesktopServices.openUrl(QUrl.fromLocalFile(str(root_dir))):
+                return True
+            else:
+                title = "无法打开项目目录"
+                content = f"请检查目录是否可访问：{root_dir}"
 
         InfoBar.warning(
             title=title,
@@ -1410,6 +1353,8 @@ class ProjectMixin(ConversationHost):
             duration=3000,
             parent=TabManagerWindow.get_instance() or self.window(),
         )
+
+        return False
 
     def _on_project_folder_dropped(self, folder_path: str):
         """拖入文件夹时也可继续添加其他工作区。"""
@@ -1430,22 +1375,17 @@ class ProjectMixin(ConversationHost):
             dialog.suggest_name(suggested_name)
         if folder_path:
             dialog.add_workspaces([folder_path] if isinstance(folder_path, str) else folder_path)
-        dialog.created.connect(self._on_project_created_from_dialog)
-        dialog.exec_()
+        accepted = dialog.exec_()
+        name, paths = dialog.project_name, dialog.workspaces
         dialog.deleteLater()
+        return bool(accepted and self._on_project_created_from_dialog(name, paths) is not False)
 
     def _on_project_created_from_dialog(self, project_name: str, workspaces: list[str]):
         """先保存完整绑定，再切换项目。流式期间由新标签页接管工作目录。"""
         if not workspaces:
-            self._on_new_project_created(project_name)
-            return
-        if self.backend.memory_manager is None:
-            self.backend.prepare_memory()
-        memory = self.backend.memory_manager
-        if not memory or not memory.set_project_workspaces(project_name, workspaces):
-            InfoBar.error(title="创建失败", content="无法保存项目工作区", parent=self.window())
-            return
-        self._on_new_project_created(project_name, root_dir=workspaces[0])
+            return self._on_new_project_created(project_name)
+        if self._on_new_project_created(project_name, workspaces=workspaces) is False:
+            return False
         self._refresh_project_selector()
         InfoBar.success(
             title="项目已创建",
@@ -1458,12 +1398,7 @@ class ProjectMixin(ConversationHost):
         from ..new_project_dialog import NewProjectDialog
 
         try:
-            if self.backend.memory_manager is None:
-                self.backend.prepare_memory()
-            memory = self.backend.memory_manager
-            if memory is None:
-                raise RuntimeError("工作区存储暂不可用，请稍后重试")
-            original = memory.get_project_workspaces(project)
+            original = self.history_manager.project_workspaces(project)
             dialog = NewProjectDialog(
                 parent=self.window(),
                 existing_projects=self.history_manager.get_projects(),
@@ -1479,30 +1414,20 @@ class ProjectMixin(ConversationHost):
             if not accepted or (name == project and paths == original):
                 return project
 
-            changed = paths != original
-            if changed and not paths:
-                base = self._default_workspaces_dir()
-                default = base / name
-                if default.parent != base or name in {".", ".."}:
-                    raise ValueError("请使用有效的目录名，或选择工作区")
-                default.mkdir(parents=True, exist_ok=True)
-                paths = [str(default)]
-            if name == project:
-                saved = memory.set_project_workspaces(project, paths)
-            else:
-                saved = self.history_manager.rename_project(project, name, workspaces=paths if changed else None)
-            if not saved:
-                raise RuntimeError("项目名称已被占用或无法写入项目设置")
+            if workspaces_only and (project != self._current_project or self._is_temp_scope):
+                return None
+            root = self.history_manager.edit_project_settings(
+                project, name, original, paths, workspaces_only=workspaces_only
+            )
         except Exception as e:
             logger.warning(f"[MainWidget] 编辑项目失败: {e}")
             InfoBar.error(title="编辑项目失败", content=str(e), parent=self.window())
             return None
 
         # 仅改变附加目录时无需重置各窗口的独立工作树。
-        root = paths[0] if paths[:1] != original[:1] else ""
         if name != project or root:
             self._on_project_renamed(project, name, root)
-        elif changed:
+        elif paths != original:
             self._notify_project_workspaces_changed(project)
         self._refresh_project_selector()
         self._notify_history_data_changed()
@@ -1523,17 +1448,7 @@ class ProjectMixin(ConversationHost):
         """按原路径更新一项。异步建树期间绑定可能被删除或排序，不按旧索引写回。"""
 
         try:
-            memory = self.backend.memory_manager
-            roots = memory.get_project_workspaces(project)
-            key = os.path.normcase(os.path.normpath(source))
-            index = next((i for i, p in enumerate(roots) if os.path.normcase(os.path.normpath(p)) == key), None)
-            if not index or not os.path.isdir(target):
-                raise ValueError("原工作区已变更或目标目录不存在")
-            roots[index] = target
-            if len(base_paths.normalize_workspace_paths(roots)) != len(roots):
-                raise ValueError("目标目录已绑定到其他工作区")
-            if not memory.set_project_workspaces(project, roots):
-                raise RuntimeError("无法保存工作区")
+            self.history_manager.replace_additional_workspace(project, source, target)
         except Exception as e:
             logger.warning(f"[MainWidget] 更换附加工作区失败: {e}")
             InfoBar.error(title="更换附加工作区失败", content=str(e), parent=self.window())
@@ -1688,8 +1603,11 @@ class ProjectMixin(ConversationHost):
         # 回落到主树：同步实例缓存与持久层，避免下次启动又读到死路径
         self._current_workdir[project] = recovered
         try:
-            if self.backend and self.backend.memory_manager:
-                self.backend.memory_manager.set_working_directory(project, recovered)
+            original = self.history_manager.project_workspaces(project)
+            if original and Path(original[0]) == Path(workdir):
+                self.history_manager.edit_project_settings(
+                    project, project, original, [recovered, *original[1:]], workspaces_only=True
+                )
         except Exception as e:
             logger.warning(f"[MainWidget] 回落主树后写回工作目录失败: {e}")
 
@@ -1770,8 +1688,8 @@ class ProjectMixin(ConversationHost):
             workdir = self._current_workdir.get(project)
             if workdir is None:
                 # 首次启动或项目首次切换，从 DB 读取默认值（新窗口恢复用）
-                if self.backend.memory_manager:
-                    workdir = self.backend.memory_manager.get_working_directory(project)
+                if self.history_manager:
+                    workdir = self._build_project_root_dir_map([project]).get(project)
                 if workdir:
                     self._current_workdir[project] = workdir
 

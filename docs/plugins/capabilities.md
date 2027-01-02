@@ -540,9 +540,12 @@ handle["close"]()
 | `input.subscribe` | medium | 订阅当前输入框的编辑和补全事件 |
 | `input.suggest` | medium | 在空输入框显示可采纳的影子推荐 |
 
-- `read()` 保留 `text` 和 `attachments`。`read(with_scope=True)` 额外返回 `available`、`window_id` 和 `session_id`，异步写回前应重新读取，核对原会话和草稿。
+五项能力仅在 UI 入口分别授权。读、订阅或推荐权限都不授予写入、添加本地附件或发送权限。插件应在 UI 线程操作，在用户选定文件或已有文件授权范围内使用附件，失败时向用户说明原因。
+
+- `read()` 返回绑定草稿的 `text` 和附件路径列表副本 `attachments`，输入框不可用时两者为空。`read(with_scope=True)` 额外返回 `available`、`window_id`、`session_id` 和 `draft_key`，异步写回前应重新读取，核对原会话和草稿。
+- `pool["input.suggest"](window_id=wid, session_id=sid, check_only=True)` 只判断绑定会话是否无需等待草稿清空，返回布尔值，不创建推荐或返回正文和路径。传入 `allow_draft=True` 时忽略已有文字，仍要求没有附件。真正展示时另行检查输入法、忙碌状态等条件。
 - `pool["input.attach"]([absolute_path, ...], expected_session_id=sid)` 在 UI 线程批量添加已有本地文件，返回实际新增的路径（保留顺序，跳过已存在的附件）。不下载 URL、不发送，也不切换窗口。异步准备文件时，开始前记录 `input.read(with_scope=True)`，完成后再次核对窗口和会话，并传入原 `session_id`（包括空字符串）；不传时直接操作绑定草稿。路径无效则整批拒绝。插件需确保文件在草稿使用期间仍然可读。
-- `write(text, append=False, focus=True, preserve_mentions=True)` 把替换或追加合并为一次可撤销操作，保留原始附件引用。仅在附件栏的文件不会被额外插入正文，撤销后仍留在附件栏。`write("", focus_only=True)` 只恢复焦点。两种写法都只操作绑定的输入框，缺失时抛出 `RuntimeError`。原有的普通写入行为保持不变。
+- `write(text, append=False, focus=True, preserve_mentions=True)` 把替换或追加合并为一次可撤销操作，保留原始附件引用。仅在附件栏的文件不会被额外插入正文，撤销后仍留在附件栏。`write("", focus_only=True)` 只恢复焦点。两种写法都只操作绑定的输入框，缺失时抛出 `RuntimeError`。普通写入在标签管理器上仅定位当前对话，成功后切回聊天，追加时保留撤销记录。没有目标、只读、浏览历史或恢复草稿时拒绝写入。
 - `sub = pool["input.subscribe"](changed=on_edit, completion=on_hint)` 的两个回调都不带参数。内容由单独的 `input.read` 获取。面板隐藏时调用 `sub.close()`，卸载或撤权时宿主也会解绑。
 - 工具栏按钮的左右键回调都能从 `ctx["capabilities"]` 取当前窗口的授权能力。没有上下文的 UI 命令可用 SDK `pool_for(plugin=PLUGIN_NAME, surface="ui", active=True)` 在调用时绑定当前对话窗口。没有可用窗口时返回 `None`。此选项不能与显式 `host` 同用。
 
@@ -829,14 +832,28 @@ registry["ui.slots"]("register", slot='workbench:tab', entry_id='my-badge', prio
 > bus["subscribe"]("conversation_error", lambda p: handle(p["window_id"], p["error_type"]))
 > ```
 
-> **选哪个**：只想要字段 → `window.current`（拿不到窗口对象，无从摸私有状态）；
-> 需要**调窗口的方法**（如 `win._on_history_session_selected(...)`）→ `window.active`。
-> 两者混用会出 `AttributeError: 'dict' object has no attribute '_xxx'`。
-> 已有回归守卫：`tests/plugins/test_capability_window_current_guard.py`。
+### 跨前端窗口操作
+
+Qt 与 Web 前端按需在清单和 `register_chat_frontend` 的 `features` 中声明各自的能力。
+用 `api.desktop("describe")` 查询当前连接的动作。窗口动作均通过 `api.desktop` 或 Web 桥同名动作调用。
+
+| 所需能力 | 动作与结果 |
+| --- | --- |
+| `window.active` | 同名动作返回选中窗口的 `{window_id}`，无窗口返回 null |
+| `window.current` | 同名动作优先读取绑定宿主，否则读取选中窗口。返回 `{window_id, session_id, project, workdir}` 字符串字段或 null |
+| `window.list` | 同名动作返回排序、去重的非空窗口 ID 数组 |
+| `window.events` | 同名动作首次调用开始监听并返回 `{revision: 0, index: null}`。再次读取返回本连接累计切换次数和最近一次标签索引。退出或撤权时断开 |
+| `window.focus_main` | 同名动作尝试恢复主窗口并返回布尔值，保留选中标签 |
+| `window.workbench` | `window.workbench.open(key)`、`.refresh()`、`.collapse_if_auto()`、`.close_tab(tab_id)`、`.update_tab(tab_id, title)` 返回布尔值。参数均为具名字符串，更新和关闭限本插件 |
+
+### 本地 Qt 窗口接口
+
+只有本地 Qt 能力池提供 `window.host`、默认 `window.active()` 窗口对象、默认
+`window.current()` 的 backend、`window.events(callback)` 回调和工作台的 `page`、`open_tab` 组件接口。
+仅读字段时使用 `view=True`。
 
 ```python
-# 语义快照：只给字段，不给对象
-snap = caps["window.current"]()
+snap = caps["window.current"](view=True)
 snap["project"], snap["workdir"], snap["session_id"]
 
 # 窗口对象：需要调方法时用

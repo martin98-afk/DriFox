@@ -14,6 +14,7 @@ from uuid import uuid4
 from ..core.conversation.backend import ChatBackend, _put_hook_message
 from ..core.conversation.service import ConversationService
 from ..dependencies import selection_api
+from . import session_access
 ModelSelection = selection_api.ModelSelection
 
 _COMMANDS = {
@@ -58,6 +59,8 @@ _COMMANDS = {
     "warm_lsp": ChatBackend._prewarm_lsp_imports,
 }
 _READS = {
+    "active_allowed": session_access.active_allowed,
+    "lifecycle_status": session_access.lifecycle_status,
     "owns_session": ChatBackend.owns_session,
     "get_current_session": ChatBackend.get_current_session,
     "get_primary_agents": ChatBackend.get_primary_agents,
@@ -492,6 +495,10 @@ class Client:
 
     def command(self, name, *args, **kwargs):
         backend = self.backend
+        if name == "respond_interaction":
+            from ..capabilities.ui_core import _session_interaction
+
+            return _session_interaction(self, bound=True)("respond", window_id=self._window_id, **kwargs)
         if name == "record_composer_history":
             text, attachments = args
             store = backend.session_store
@@ -521,17 +528,12 @@ class Client:
 
             return leave(backend, *args, **kwargs)
         if name == "commit_generated_title":
-            from .session_actions import rename
+            from .history_contracts import generated_title
 
             sid, title = args
-            session = backend._session_by_id(sid)
-            if not session or session.user_edited_title or not backend.owns_session(sid):
-                return False
-            if not isinstance(title, str) or not title.strip() or len(title) > 50:
-                return False
-            if not session.is_temp and not backend.history_manager.rename_session(sid, title, manual=False):
-                return False
-            return rename(session, title)
+            return generated_title(
+                backend.history_manager, backend._session_by_id(sid), sid, title, owns=backend.owns_session
+            )
         if name == "submit_api_turn":
             return self._submit_api_turn(*args, **kwargs)
         if name == "cancel_api_turn":
@@ -1071,6 +1073,10 @@ class Client:
 
     def state(self, name, *args, **kwargs):
         backend = self.backend
+        if name == "pending_interaction":
+            from ..capabilities.ui_core import _session_interaction
+
+            return _session_interaction(self, bound=True)("pending", window_id=self._window_id, **kwargs)
         if name in _READS:
             return _READS[name](backend, *args, **kwargs)
         if name == "composer_history":
@@ -1091,7 +1097,7 @@ class Client:
 
             sid, = args
             session = backend.session_manager.get_current_session()
-            if session is None or not sid or sid != session.session_id or sid != backend._ui_session_id:
+            if session is None or session.session_id != sid or not session_access.is_current(backend, sid):
                 raise PermissionError("会话已切换")
             return frontend_view(backend, session, {"agent": backend._ui_agent, "project": backend.current_project})
         if name == "selected":

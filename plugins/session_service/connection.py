@@ -54,7 +54,110 @@ def _schedule_sweep():
     submit(_activity, bound, "sweep")
 
 
+def _public_state(row):
+    """活动表是运行状态的唯一来源。空值通知消费者移除标记。"""
+    state = getattr(row, "state", None)
+    return {
+        "running": "streaming",
+        "waiting_answer": "question",
+        "error": "error",
+    }.get(getattr(state, "value", state), "")
+
+
+def _public_states():
+    return {
+        row.session_id: state
+        for row in activity("list_active")()
+        if row.session_id and (state := _public_state(row))
+    }
+
+
+def _subscribe_states(deliver):
+    def forward(sid, row):
+        if sid:
+            deliver({"session_id": sid, "state": _public_state(row)})
+
+    activity("add_activity_listener")(forward)
+    return lambda: activity("remove_activity_listener")(forward)
+
+
+# 仅公开现有客户端通知的安全子集。工具事件保持参数个数，不传参数、结果或内部消息。
+_STREAM_TYPES = {
+    "stream_started": (),
+    "stream_chunk": (str,),
+    "stream_finished": (str,),
+    "messages_updated": (),
+    "context_updated": (int, int),
+    "session_created": (str,),
+    "session_changed": (str,),
+    "session_deleted": (int,),
+    "error_occurred": (str,),
+    "tool_call_started": (str, str, dict),
+    "tool_result_received": (str, str, dict, object),
+    "session_event": (str, str, dict),
+}
+_ERROR_FIELDS = ("window_id", "session_id", "provider", "model", "message", "error_type")
+
+
+def _stream_projection(name, *, errors=False):
+    """一次绑定只解析一次事件类型。None 表示丢弃事件，() 是合法的无参通知。"""
+    if errors:
+        if name != "conversation_error":
+            return None
+        types = (dict,)
+    else:
+        types = _STREAM_TYPES.get(name)
+        if types is None:
+            return None
+
+    def project(values, window_id, owns):
+        if len(values) != len(types) or any(
+            expected is not object and type(value) is not expected for value, expected in zip(values, types)
+        ):
+            return None
+        if errors:
+            row = values[0]
+            if any(key in row and type(row[key]) is not str for key in _ERROR_FIELDS):
+                return None
+            if window_id and row.get("window_id") != window_id:
+                return None
+            sid = row.get("session_id")
+            if sid and not owns(sid):
+                return None
+            data = {key: row[key] for key in _ERROR_FIELDS if key in row}
+            if type(row.get("timestamp")) in (float, int):
+                data["timestamp"] = row["timestamp"]
+            return (data,)
+        if name == "session_event":
+            sid, event, row = values
+            if event not in ("stream_started", "messages_updated", "stream_finished", "error_occurred"):
+                return None
+            if not sid or row.get("session_id", sid) != sid or row.get("dropped") or not owns(sid):
+                return None
+            data = {"session_id": sid} if "session_id" in row else {}
+            if event == "stream_finished" and type(row.get("response")) is str:
+                data["response"] = row["response"]
+            if event == "error_occurred" and type(row.get("error")) is str:
+                data["error"] = row["error"]
+            return sid, event, data
+        if name in ("session_created", "session_changed") and not owns(values[0]):
+            return None
+        if name == "tool_call_started":
+            return values[0], values[1], {}
+        if name == "tool_result_received":
+            return values[0], values[1], {}, {}
+        return values
+
+    return project
+
+
 def activity(name):
+    if name == "stream_projection":
+        return _stream_projection
+    if name == "public_states":
+        return _public_states
+    if name == "subscribe_states":
+        return _subscribe_states
     if name == "schedule_sweep":
         return _schedule_sweep
 

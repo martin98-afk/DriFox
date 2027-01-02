@@ -29,20 +29,15 @@ def _status(session_id: str, window_id: str = "") -> dict:
         if window_id and wid != window_id:
             continue
         try:
-            current = getattr(widget.session_manager.get_current_session(), "session_id", "") == session_id
-            backend = getattr(widget, "backend", None)
-            if not current:
-                owns = getattr(widget, "_session_in_window", None) or getattr(backend, "owns_session", None)
-                if not callable(owns) or not owns(session_id):
-                    continue
-            busy = getattr(backend, "internal_delivery_is_busy", None)
-            active = callable(busy) and busy(session_id) is True
-            if current:
-                engine = getattr(backend, "engine_state", None)
+            if getattr(widget, "_is_destroyed", False):
+                continue
+            status = widget.backend.lifecycle_status(session_id)
+            if status is None:
+                continue
+            active = status["busy"]
+            if status["current"] and getattr(widget, "_current_session_id", "") == session_id:
                 active = active or bool(
-                    getattr(engine, "is_streaming", False)
-                    or getattr(widget, "_is_streaming", False)
-                    or getattr(widget, "_deferred_send_pending", 0)
+                    getattr(widget, "_is_streaming", False) or getattr(widget, "_deferred_send_pending", 0)
                 )
             return {"window_id": str(wid), "busy": active}
         except Exception as exc:

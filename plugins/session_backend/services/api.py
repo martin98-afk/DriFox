@@ -20,9 +20,26 @@ def _memory(*args, **kwargs):
 
 
 def _history_edits(action, *args, **kwargs):
-    from . import history_edits, team_history
+    from . import history_contracts, history_edits, session_access, team_access, team_history, team_restore
 
     return {
+        "history_set_pinned": history_contracts.set_pinned,
+        "history_move": history_contracts.move,
+        "history_archive": history_contracts.archive,
+        "history_manual_title": history_contracts.manual_title,
+        "history_generated_title": history_contracts.generated_title,
+        "history_archive_version": history_contracts.archive_version,
+        "history_delete_archive": history_contracts.delete_archive,
+        "history_import": history_contracts.import_history,
+        "history_restore_archive": history_contracts.restore_archive,
+        "history_rename_legacy_archive": history_contracts.rename_legacy_archive,
+        "history_reads": history_contracts.history_reads,
+        "navigation_record": session_access.navigation_record,
+        "team_successor": team_restore.successor,
+        "team_restore": team_restore.restore,
+        "team_mail_target": team_access.mail_target,
+        "team_history_target": team_access.history_target,
+        "team_origin": team_access.origin,
         "persist_member": team_history.persist_member,
         "label_departing_member": team_history.label_departing_member,
         "clear_member": team_history.clear_member,
@@ -72,6 +89,12 @@ def register(services):
         "..core.commands.builtin_commands",
         "FunctionCommandHandlers",
         "commands_registered",
+        "command_directory",
+        "label_catalog",
+        "shortcut_directory",
+        "load_ui_command_shortcuts",
+        "save_ui_command_shortcut",
+        "update_ui_command_shortcuts",
         "register_all_commands",
         "reload_agent_commands",
         "reload_all_commands",

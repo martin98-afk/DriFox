@@ -2,8 +2,8 @@
 
 import re
 
-from ..dependencies import base_settings, ui_settings, event_bus
-from . import assistant_models, frontend_actions, frontend_panels
+from ..dependencies import base_settings, ui_settings
+from . import assistant_models, frontend_actions
 
 _APP = {
     "common": {
@@ -44,12 +44,6 @@ _EFFECT = {
     "ui_compact_tool_area": "新加载的消息",
     "tab_panel_mode": "重新打开会话栏时核对",
 }
-_TEXT = {"title", "subtitle", "label", "display_name", "caption", "placeholder", "greeting", "keywords"}
-_PRIVATE = re.compile(
-    r"password|secret|passwd|cookie|credential|authorization|access.?token|api.?key|private.?key|"
-    r"密码|密钥|令牌|凭证|授权码|口令|webhook|proxy|endpoint|server_url|executable|command|shell|permission",
-    re.I,
-)
 _PAGE = 10
 
 
@@ -65,16 +59,6 @@ def _app_fields(cfg):
             item["hint"] = _HINTS[key]
         item["effect"] = "重启" if item["restart"] else _EFFECT.get(key, "设置已更新，按对应功能核对")
         yield item
-
-
-def _allowed(field):
-    if field.hidden or field.env or _PRIVATE.search(field.key + " " + field.label):
-        return False
-    if field.type in ("number", "bool"):
-        return True
-    if field.type == "select":
-        return len(field.options) <= 64 and frontend_panels._visible_field(field)
-    return field.type == "text" and field.key in _TEXT
 
 
 def _match(query, *parts):
@@ -94,37 +78,14 @@ def _page(items, page, size=_PAGE):
 
 def _plugin_matches(query):
     for schema in sorted(ui_settings.schemas(), key=lambda s: s.plugin_name):
-        fields = [f for f in schema.form_fields if _allowed(f) or assistant_models.readable(f)]
+        allowed = ui_settings.assistant_keys(schema.plugin_name)
+        fields = [f for f in schema.form_fields if f.key in allowed or assistant_models.readable(f)]
         matches = [f for f in fields if _match(query, f.key, f.label, f.description)]
         if matches or _match(query, schema.plugin_name, schema.title):
             row = dict(plugin=schema.plugin_name, title=schema.title, available=len(fields))
             if query:
                 row["matches"] = [{"key": f.key, "title": f.label[:80]} for f in (matches or fields)[:8]]
             yield row
-
-
-def _plugin_field(plugin, f):
-    current = frontend_panels._field_value(ui_settings.public_value, plugin, f)
-    default = f.default
-    if f.type == "number" and isinstance(default, str) and default.lstrip("-").isdigit():
-        default = int(default)
-    if type(current) not in (int, str, bool) or len(str(current)) > 240:
-        raise ValueError("当前值不适合对话展示，请在插件设置页调整")
-    if f.type == "select" and current and current not in dict(f.options):
-        raise ValueError("原选项已失效，请在插件设置页调整")
-    result = dict(key=f.key, title=f.label[:80], type=f.type, value=current, required=f.required)
-    if f.type == "number":
-        result["range"] = [0 if f.min is None else f.min, 2147483647 if f.max is None else f.max]
-        result["step"] = f.step
-    if f.type == "select":
-        result["options"] = dict(f.options)
-    try:
-        frontend_panels._validate(f, default)
-    except ValueError:
-        pass
-    else:
-        result["default"] = default
-    return result
 
 
 def inspect_settings(*, scope="auto", plugin="", query="", page=1):
@@ -158,10 +119,14 @@ def inspect_settings(*, scope="auto", plugin="", query="", page=1):
         schema = ui_settings.schema_for(plugin)
         if not schema:
             raise ValueError("未找到该插件的声明式设置，请核对插件 ID、启用状态或自定义设置页")
-        fields = [f for f in schema.form_fields if _allowed(f) and _match(query, f.key, f.label)]
-        models = [r for r in assistant_models.selections(schema, assistant_models.Snapshot()) if _match(query, r["key"], r["title"])]
+        allowed = ui_settings.assistant_keys(schema.plugin_name)
+        fields = [f for f in schema.form_fields if f.key in allowed and _match(query, f.key, f.label)]
+        store = assistant_models.Snapshot()
+        models = [r for r in assistant_models.selections(schema, store) if _match(query, r["key"], r["title"])]
         data = _page(fields + models, page)
-        data["items"] = [f if isinstance(f, dict) else _plugin_field(plugin, f) for f in data["items"]]
+        data["items"] = [
+            f if isinstance(f, dict) else ui_settings.assistant_row(plugin, f.key) for f in data["items"]
+        ]
         data.update(plugin=plugin, title=schema.title, scope="plugins")
     elif scope == "plugins":
         data = dict(_page(list(_plugin_matches(query)), page, 40), scope=scope)
@@ -213,28 +178,14 @@ def _save_app(cfg, key, expected, value):
 
 
 def _save_plugin(plugin, key, expected, value):
-    schema = ui_settings.schema_for(plugin)
-    f = schema.get_field(key) if schema else None
-    if not f or not _allowed(f):
-        raise ValueError("未开放该插件字段，请在插件设置页核对")
-    raw = ui_settings.public_value(plugin, key)
-    before = _plugin_field(plugin, f)["value"]
-    if f.type == "number":
-        expected, value = _integer(expected), _integer(value)
-    _check(before, expected, value)
-    frontend_panels._validate(f, value)
-    if f.type == "text" and (len(value) > 240 or value != value.strip()):
-        raise ValueError("文本须在 240 字内且首尾不留空格")
-    if value == before:
-        return before, expected, value
-    if not ui_settings.save_public_fields(plugin, {key: value}, expected={key: raw}, expected_schema=schema):
-        raise RuntimeError("未能保存插件配置，请检查插件数据目录")
-    actual = _plugin_field(plugin, f)["value"]
-    from ..widgets.cards.settings.plugin_config_form import refresh_config_field
+    actual, before, requested = ui_settings.save_assistant(plugin, key, expected, value)
+    if requested != before:
+        from ..widgets.cards.settings.plugin_config_form import refresh_config_field
 
-    refresh_config_field(plugin, f, actual)
-    event_bus().publish("plugin.config.changed", plugin_name=plugin, key=key, keys=(key,), source="assistant")
-    return actual, expected, value
+        schema = ui_settings.schema_for(plugin)
+        if schema and (field := schema.get_field(key)):
+            refresh_config_field(plugin, field, actual)
+    return actual, before, requested
 
 
 def _integer(value):

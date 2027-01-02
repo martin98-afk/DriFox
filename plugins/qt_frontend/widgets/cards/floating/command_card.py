@@ -26,7 +26,7 @@ from PyQt5.QtWidgets import (
 )
 
 from ....qt.controls import ScrollArea, TransparentToolButton
-from ....dependencies import command_parser
+from ....dependencies import builtin_commands, command_parser
 from ....ui_plugin_registry import UIPluginRegistry
 from ....dependencies import base_state
 from ....utils.design_tokens import Colors, font_size_css, make_scroll_content_opaque
@@ -2308,34 +2308,12 @@ class CommandCard(CompletionPanel):
             # 缓存不完整，丢弃并重新加载
             self._cache_dirty = True
 
-        cmd_mgr = command_parser.CommandManager.get_instance()
-        commands = cmd_mgr.get_all_commands()
+        commands = builtin_commands.command_directory()
 
         skills = base_resources.get_local_skills(project_dir=_cur_wd or None)
         self._all_items = command_catalog(commands, skills, UIPluginRegistry.get_instance())
 
-        # 检测跨类型重名，添加 display_name 后缀以区分
-        # 同名不同类型的项（如 "tdd" 同时是技能和提示词）各自加后缀
-        # 同一名称只需记住首个类型和是否重名，无需给每条候选分配集合。
-        first_type = {}
-        conflicts = set()
-        for item in self._all_items:
-            name, kind = item["name"], item["type"]
-            if first_type.setdefault(name, kind) != kind:
-                conflicts.add(name)
-
-        suffix_map = {
-            "skill": "-skill",
-            "prompt": "-prompt",
-            "command": "-cmd",
-            "agent": "-agent",
-        }
-        for item in self._all_items:
-            if item["name"] in conflicts:
-                suffix = suffix_map.get(item["type"], "")
-                item["display_name"] = f"{item['name']}{suffix}"
-            else:
-                item["display_name"] = item["name"]
+        builtin_commands.label_catalog(self._all_items)
 
         # 插件重载、工作目录切换都可能带来同一查询的新结果。
         self._last_query = ""

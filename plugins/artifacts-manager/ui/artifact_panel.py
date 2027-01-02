@@ -48,7 +48,7 @@ from PyQt5.QtCore import (
     QSize, Qt, QUrl, pyqtSignal,
 )
 from PyQt5.QtGui import (
-    QColor, QDesktopServices, QFontMetrics, QImageReader, QMouseEvent, QMovie, QPainter,
+    QColor, QFontMetrics, QImageReader, QMouseEvent, QMovie, QPainter,
     QPainterPath, QPen, QPixmap, QTextLayout,
 )
 from PyQt5.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton, QSizePolicy, QVBoxLayout, QWidget
@@ -1507,21 +1507,15 @@ class InlineArtifactPanel(QWidget):
 
     @staticmethod
     def _open_with_opener_chain(path: str) -> None:
-        """经能力池 file.open 打开：插件接管优先，无人接管自动降级系统程序
+        """仅由已授权的 file.open 决定接管和系统降级。"""
+        from drifox_zero.sdk import caps_for
 
-        ⚠️ 不直接 import 宿主注册表：插件与主程序之间的唯一调用入口是能力池。
-        能力不可用（未声明 / 未注册）时才用本机兜底，保证点得动。
-        """
-        try:
-            from drifox_zero.sdk import caps_for
-
-            api = caps_for("file.open", plugin="artifacts-manager", surface="ui")
-            if api is not None:
+        api = caps_for("file.open", plugin="artifacts-manager", surface="ui")
+        if api is not None:
+            try:
                 api["open"](path)
+            except PermissionError:
                 return
-        except Exception:
-            pass
-        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
     def _show_context_menu(self, global_pos, path: str, kind: str) -> None:
         """右键菜单（主题样式与 TabPanel._build_context_menu 同款：运行时插值 QSS，
@@ -1560,8 +1554,17 @@ class InlineArtifactPanel(QWidget):
         act_open.triggered.connect(lambda: self._open_with_opener_chain(path))
         act_folder = menu.addAction("打开所在文件夹")
         act_folder.triggered.connect(lambda: self._reveal_in_folder(path))
-        act_copy = menu.addAction("复制路径")
-        act_copy.triggered.connect(lambda: self._copy_path(path))
+        from drifox_zero.sdk import caps_for
+
+        copy = caps_for("ui.clipboard.write", plugin="artifacts-manager", surface="ui")
+        if copy is not None:
+            def copy_path():
+                try:
+                    copy(path)
+                except PermissionError:
+                    return
+
+            menu.addAction("复制路径").triggered.connect(copy_path)
         if self._tabbed and len(self._items) > 1:
             menu.addSeparator()
             self._add_sort_actions(menu)
@@ -1569,23 +1572,9 @@ class InlineArtifactPanel(QWidget):
         menu.deleteLater()
 
     def _reveal_in_folder(self, path: str) -> None:
-        """资源管理器定位文件（Windows explorer /select；其余平台打开父目录）"""
-        if not path or not os.path.exists(path):
-            return
-        import subprocess
-        import sys
-
-        if sys.platform == "win32":
-            subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
-        else:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.dirname(path) or "/"))
-
-    def _copy_path(self, path: str) -> None:
-        from PyQt5.QtWidgets import QApplication
-
-        cb = QApplication.clipboard()
-        if cb is not None:
-            cb.setText(path)
+        """打开父目录也走同一文件能力。"""
+        if path and os.path.isabs(path):
+            self._open_with_opener_chain(os.path.dirname(path))
 
     def _style_row(self, row: QFrame) -> None:
         glyph = row.findChild(QLabel, "artifactFileIcon")

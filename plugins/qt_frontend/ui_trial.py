@@ -944,7 +944,44 @@ class UITrial:
             if key == name or key.startswith(name + "."):
                 sys.modules.pop(key, None)
 
-    def install(self) -> None:
+    def _prepare_install(self, check_access):
+        """审核只绑定当前试用快照。确认动作由插件扩展的原生按钮独占，不写入草稿。"""
+        revision = self.ready
+        if not revision or self.installed or not self.has_update():
+            raise ValueError("请先试用待安装的版本")
+
+        def details():
+            return (
+                self.plugin,
+                self.folder,
+                self.work,
+                self.base,
+                None if self.baseline is None else self.baseline.copy(),
+                revision.root,
+                revision.entry,
+                revision.title,
+                revision.placement,
+                tuple(revision.capabilities),
+                revision.choice.selected if revision.choice else None,
+                _fingerprint(revision.files),
+            )
+
+        reviewed = details()
+        used = False
+
+        def confirm(session):
+            nonlocal used
+            if used:
+                raise ValueError("请重新确认安装")
+            used = True
+            check_access()
+            if session is not self or self.installed or self.ready is not revision or details() != reviewed:
+                raise ValueError("试用版本已改变，请重新确认安装")
+            self._install()
+
+        return confirm
+
+    def _install(self) -> None:
         """只安装用户正在试用的快照。安装时重新检查两边有无外部改动。"""
         from .dependencies import ui_control
 

@@ -1006,9 +1006,9 @@ class ModelSelectionMixin(ConversationHost):
         effort = ""
         values = []
         if self._current_model_name:
-            from ...session_effort import describe
+            from ...dependencies import model_selection
 
-            data = describe(None, self._get_session_model_config(self._displayed_session_id))
+            data = model_selection.describe_effort(None, self._get_session_model_config(self._displayed_session_id))
             effort, values = data["value"], data["values"]
         self.effort_btn.set_level(effort, values)
         self.effort_btn.setVisible(bool(effort))
@@ -1028,22 +1028,14 @@ class ModelSelectionMixin(ConversationHost):
         """
         if not self._current_model_name:
             return
-        from ...session_effort import describe, set_effort
+        from ...dependencies import model_selection
 
         config = self._get_session_model_config(self._displayed_session_id)
-        data = describe(None, config)
-        values, current = data["values"], data["value"]
-        if not values:
-            return
-        lowers = [v.lower() for v in values]
-        try:
-            idx = lowers.index(current.lower())
-        except ValueError:
-            idx = (len(values) - 1) // 2  # 保存值无效 → 从中间等级开始轮换
-        next_effort = values[(idx + 1) % len(values)]
         session = self.backend.session_by_id(self._displayed_session_id) if self.backend else None
-        if session is None or set_effort(session, config, data["provider"], data["model"], next_effort):
+        change = model_selection.cycle_effort(session, config) if session is not None else None
+        if not change:
             return
+        current, next_effort = change
         self._session_dirty = True
         self._update_settings_effort_btn()
         logger.info(f"[EffortCycle] {self._current_model_name}: {current or '?'} -> {next_effort}")

@@ -22,7 +22,7 @@ def active_session(host, ctx):
         if win is None or not sid or getattr(win, "_is_destroyed", False) or (action != "open" and session_id != sid):
             raise PermissionError("活动会话已变化，请重新打开")
         backend = win.backend
-        if backend.selected_session_id != sid:
+        if action not in ("open", "state", "send", "stop") and not backend.active_allowed(sid, "current"):
             raise PermissionError("正在切换会话")
         if action == "attention":
             return bool(getattr(win, "_pending_permission_id", None) or getattr(win, "_question_tool_call_id", None))
@@ -39,7 +39,19 @@ def active_session(host, ctx):
 
             def connect(deliver):
                 def notice(source, event):
-                    if source == sid and resolve() is win and win._current_session_id == sid:
+                    if (
+                        source != sid
+                        or resolve() is not win
+                        or getattr(win, "_is_destroyed", False)
+                        or win._current_session_id != sid
+                        or win.backend is not backend
+                    ):
+                        return
+                    try:
+                        current = backend.active_allowed(sid, "current")
+                    except (PermissionError, RuntimeError):
+                        return
+                    if current:
                         # 原始事件可能带有内部对象，只发送重新读取快照所需的标识。
                         deliver({"session_id": sid, "type": event.get("type"), "seq": event.get("seq")})
 
@@ -56,8 +68,7 @@ def active_session(host, ctx):
 
             return listen(ctx, "session.active", callback, connect)
         if action == "stop":
-            snap = backend.session_snapshot(sid)
-            if not request_id or request_id != snap.get("request_id") or not snap.get("running"):
+            if not backend.active_allowed(sid, "stop", request_id):
                 return {"accepted": False}
             win._on_stop_clicked()
             return {"accepted": True}
@@ -68,10 +79,12 @@ def active_session(host, ctx):
                 raise ValueError("原草稿已变化，请重新读取")
             win.input_area.setPlainText(text)
             return {"accepted": True}
-        if not text.strip() or text.lstrip().startswith("/"):
-            raise ValueError("仅支持普通聊天正文")
-        if win._is_streaming or win._deferred_send_pending or backend.session_removal_busy(sid):
-            raise BlockingIOError("会话正在生成或保存")
+
+        def check_send():
+            if not backend.active_allowed(sid, "send", text=text) or win._is_streaming or win._deferred_send_pending:
+                raise BlockingIOError("会话正在生成或保存")
+
+        check_send()
         paths = []
         if with_attachments:
             paths, _ = QFileDialog.getOpenFileNames(win, "选择要随本条消息发送的附件")
@@ -83,11 +96,9 @@ def active_session(host, ctx):
                 or win._is_destroyed
                 or win._current_session_id != sid
                 or win.backend is not backend
-                or backend.selected_session_id != sid
             ):
                 raise PermissionError("活动会话已切换，未发送附件")
-            if win._is_streaming or win._deferred_send_pending or backend.session_removal_busy(sid):
-                raise BlockingIOError("会话正在生成或保存")
+            check_send()
         # 复用桌面发送链，保留原输入、附件和授权交互，不在隐藏的输入区模拟按键。
         token = getattr(win, "_reply_token", None)
         win._on_send_clicked(user_text=text, preserve_input=True, attachment_paths=paths)
@@ -147,26 +158,57 @@ def manual_request(owner, sid):
         getattr(owner, "_manual_permission_id", None) or getattr(owner, "_question_tool_call_id", None)
     ):
         return None
-    snap = owner.backend.session_snapshot(sid)
-    pending = snap.get("pending") or {}
-    rid = snap.get("request_id")
+    pending = owner.backend.pending_interaction(session_id=sid) or {}
     cid = pending.get("call_id")
-    kind = pending.get("type")
-    if not rid or not cid:
+    if not cid:
         return None
-    if kind == "permission_requested":
-        if (
-            getattr(owner, "_manual_permission_id", None) != cid
-            or getattr(owner, "_pending_permission_id", None) != cid
-        ):
-            return None
-        tool = getattr(owner, "_pending_permission_tool", None) or {}
-        pending = dict(
-            pending, workdir=tool.get("workdir", ""), arguments=tool.get("arguments", pending.get("arguments", {}))
-        )
-    elif kind != "question_requested" or getattr(owner, "_question_tool_call_id", None) != cid:
-        return None
-    return dict(pending, session_id=sid, request_id=rid)
+    if pending.get("type") == "permission_requested":
+        if getattr(owner, "_manual_permission_id", None) == cid and owner._pending_permission_id == cid:
+            return pending
+    elif pending.get("type") == "question_requested" and getattr(owner, "_question_tool_call_id", None) == cid:
+        return pending
+    return None
+
+
+def confirm_allow(owner, pending):
+    """第三方界面只能提议允许。用户须在宿主中明确确认，默认拒绝。"""
+    from PyQt5.QtCore import Qt
+    from PyQt5.QtWidgets import QMessageBox, QWidget
+    from ..widgets.cards.floating.permission_approval_widget import RISK_DANGER
+
+    widget = getattr(owner, "_permission_floating_widget", None)
+    if widget is None or widget._decided or (widget._risk == RISK_DANGER and not widget._allow_btn.isEnabled()):
+        return False
+    dialog = QMessageBox(owner if isinstance(owner, QWidget) else None)
+    dialog.setWindowTitle("确认本次工具调用")
+    dialog.setTextFormat(Qt.PlainText)
+    dialog.setText(f"是否允许执行 {pending['tool_name']}？\n工作目录：{pending['workdir']}")
+    dialog.setDetailedText(str(pending["arguments"]))
+    dialog.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+    dialog.setDefaultButton(QMessageBox.No)
+    try:
+        return dialog.exec_() == QMessageBox.Yes
+    finally:
+        from PyQt5 import sip
+
+        if not sip.isdeleted(dialog):
+            dialog.deleteLater()
+
+
+def respond_manual(owner, pending, decision, text, current):
+    sid = pending["session_id"]
+    backend = owner.backend
+    if decision == "allow":
+        if not confirm_allow(owner, pending):
+            return False
+        # 确认框的嵌套事件循环中，窗口、活动会话和待审批工具均可能变化。
+        if not current() or owner.backend is not backend or manual_request(owner, sid) != pending:
+            return False
+    result = backend.respond_interaction(
+        session_id=sid, request_id=pending["request_id"], call_id=pending["call_id"], decision=decision, text=text,
+        interaction_seq=pending.get("interaction_seq"),
+    )
+    return bool(result and result.get("accepted"))
 
 
 def session_approval(host, ctx):
@@ -194,12 +236,19 @@ def session_approval(host, ctx):
             raise ValueError("无效的审批响应")
         if not pending or pending["call_id"] != call_id or pending["request_id"] != request_id:
             return {"accepted": False}
-        if pending["type"] == "permission_requested" and decision in ("allow", "deny"):
-            owner._on_permission_decided(decision, "", text if decision == "deny" else "")
-        elif pending["type"] == "question_requested" and decision == "answer":
-            return {"accepted": bool(owner.question_control_answer(text, session_id))}
-        else:
+        if (pending["type"] == "permission_requested" and decision not in ("allow", "deny")) or (
+            pending["type"] == "question_requested" and decision != "answer"
+        ):
             raise ValueError("决定与请求不匹配")
-        return {"accepted": True}
+
+        def current():
+            if getattr(ctx, "check_access", None):
+                ctx.check_access()
+            return (
+                resolve() is owner and not getattr(owner, "_is_destroyed", False)
+                and owner._current_session_id == session_id and owner.backend.selected_session_id == session_id
+            )
+
+        return {"accepted": respond_manual(owner, pending, decision, text, current)}
 
     return invoke

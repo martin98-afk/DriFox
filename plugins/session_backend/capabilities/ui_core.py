@@ -196,19 +196,19 @@ def _session_persist(host: Any):
     return persist
 
 
-def _session_interaction(host: Any):
+def _session_interaction(host: Any, *, bound=False):
     """已连接客户端的待处理请求。读取和提交均按会话寻址，不借用显示中的卡片。"""
     import time
 
     from ..dependencies import sandbox
     from .session import public_data
 
-    def invoke(action, *, window_id, session_id, request_id="", call_id="", decision="", text=""):
+    def invoke(action, *, window_id, session_id, request_id="", call_id="", decision="", text="", interaction_seq=None):
         if action not in ("pending", "respond"):
             raise ValueError("未知的交互操作")
         rejected = {"accepted": False} if action == "respond" else {}
         target = _live_session(window_id, session_id)
-        if target is None:
+        if target is None or (bound and target is not host):
             return rejected
         backend = target.backend
         state = backend.session_snapshot(session_id)
@@ -217,6 +217,8 @@ def _session_interaction(host: Any):
         if not state.get("running") or state.get("session_id") != session_id or not rid or not cid:
             return rejected
         if (request_id and request_id != rid) or (call_id and call_id != cid):
+            return rejected
+        if interaction_seq is not None and interaction_seq != pending.get("seq"):
             return rejected
         kind = pending.get("type")
         question = kind == "question_requested"
@@ -247,10 +249,13 @@ def _session_interaction(host: Any):
                 return {"accepted": False}
         if action == "pending":
             data: dict[str, Any] = dict(session_id=session_id, request_id=rid, call_id=cid, type=kind)
+            if bound:
+                data["interaction_seq"] = pending.get("seq")
             if question:
                 data.update(question=pending.get("question", ""), questions=pending.get("questions") or [])
             else:
                 data.update(
+                    name=pending["name"],
                     tool_name=pending["name"],
                     review_note=review.get("note", "") if isinstance(review, dict) else "",
                     arguments=pending.get("arguments") or {},
@@ -260,10 +265,10 @@ def _session_interaction(host: Any):
         if request_id != rid or call_id != cid or not isinstance(text, str):
             return {"accepted": False}
         if question and decision == "answer" and text.strip():
-            accepted = backend.provide_question_answer(text, session_id=session_id)
+            accepted = backend.provide_question_answer(text, session_id=session_id, call_id=cid, request_id=rid)
         elif not question and decision in ("allow", "deny"):
             accepted = backend.decide_tool_permission(
-                cid, decision, reason=text if decision == "deny" else "", session_id=session_id
+                cid, decision, reason=text if decision == "deny" else "", session_id=session_id, request_id=rid
             )
         else:
             accepted = False

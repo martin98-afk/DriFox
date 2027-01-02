@@ -507,7 +507,9 @@ def test_team_restore_reuses_original_run_and_members(ui_app, qtbot, tmp_path, m
         assert mw._team_run_id == ""
 
         with patch.object(method_module("_on_team_restore_requested"), "InfoBar"):
-            mw._on_team_restore_requested(run_id)
+            from plugins.qt_frontend.capabilities.history_core import _team_session
+
+            assert _team_session(mw)["restore"](run_id)
         qtbot.wait(250)
 
         after_rows = sorted(

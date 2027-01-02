@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 
-def _artifacts_show(host: Any):
+def _artifacts_show(host: Any, ctx: Any = None):
     """tool surface 的成果推送：host 是 ToolResources，无窗口引用。
 
     经 UIPluginRegistry 解析活跃 MainWidget 后复用 ui_core 同名实现；
@@ -24,7 +24,7 @@ def _artifacts_show(host: Any):
         return lambda items, target="latest", call_id="": 0
     from .ui_core import _ui_artifacts_show
 
-    return _ui_artifacts_show(real)
+    return _ui_artifacts_show(real, ctx)
 
 
 def _inspect(host):

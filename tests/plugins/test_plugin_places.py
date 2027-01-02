@@ -187,6 +187,7 @@ def test_catalog_lists_only_ui_plugins_and_their_places(places_env):
     labels = [place["label"] for place in event["places"]]
     assert labels == ["聊天区浮层", "桌面覆盖", "命令 /orion"]
     assert event["direct_ui"] is True
+    assert event["layout_commands"] == ["orion"]
 
     panel = items["panel-plugin"]
     assert [place["label"] for place in panel["places"]] == ["右侧工作台"]
@@ -216,6 +217,12 @@ def test_layout_activate_runs_plugin_ui_command(places_env):
     assert api["activate"]("layout", "orion") is True
     assert called == [""]
     assert api["activate"]("layout", "missing-command") is False
+    _pm.enabled.remove("event-deck")
+    assert not api["activate"]("layout", "orion")
+    _pm.enabled.add("event-deck")
+    _pm.items[0].load_blocked = True
+    assert not api["activate"]("layout", "orion")
+    assert called == [""]
 
 
 def test_catalog_removes_unmounted_layout_places(places_env):
@@ -226,3 +233,14 @@ def test_catalog_removes_unmounted_layout_places(places_env):
     labels = [place["label"] for place in event["places"]]
     assert "聊天区浮层" not in labels and "桌面覆盖" not in labels
     assert "命令 /orion" in labels
+
+
+def test_layout_mounts_cannot_supply_command_ownership(fresh_registry, monkeypatch):
+    from plugins.qt_frontend.plugin_places import collect_plugin_places
+
+    mount = {"plugin_name": "display", "places": [{"kind": "command", "key": "open", "label": "位置"}]}
+    monkeypatch.setattr(fresh_registry, "get_layout_mounts", lambda: [mount])
+    monkeypatch.setattr(fresh_registry, "get_ui_commands", lambda: {"open": ("说明", lambda _: None, "owner")})
+    places = collect_plugin_places(fresh_registry)
+    assert not any(p["kind"] == "command" for p in places.get("display", []))
+    assert any(p["key"] == "open" for p in places["owner"])

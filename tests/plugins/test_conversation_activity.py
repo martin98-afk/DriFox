@@ -195,16 +195,32 @@ def test_request_identity_and_native_cooldown(desktop, qtbot, monkeypatch):
 
     pool, windows, _, _queue = desktop
     b = windows["wb"]
+    b._current_session_id = b.backend.selected_session_id = "b"
+    pending = dict(session_id="b", request_id="r", call_id="q", type="question_requested")
+    b.backend.pending_interaction = lambda **kw: dict(pending) if kw["session_id"] == "b" else {}
+    b.backend.respond_interaction = Mock(return_value={"accepted": True})
     questions = pool["question.control"]
     assert not questions["answer"]("回答", window_id="wb", session_id="a", call_id="q")
     assert not questions["answer"]("回答", window_id="wb", session_id="b", call_id="old")
     assert questions["answer"]("回答", window_id="wb", session_id="b", call_id="q")
-    b.question_control_answer.assert_called_once_with("回答")
+    b.backend.respond_interaction.assert_called_once_with(
+        session_id="b", request_id="r", call_id="q", decision="answer", text="回答", interaction_seq=None
+    )
+    pending.update(call_id="p", type="permission_requested", tool_name="test", arguments={}, workdir="/test")
     windows["wa"].question_control_answer.assert_not_called()
     widget = PermissionApprovalWidget()
     qtbot.addWidget(widget)
     b._permission_floating_widget = widget
-    widget.answered.connect(lambda *_: setattr(b, "_pending_permission_id", None))
+    from PyQt5.QtWidgets import QMessageBox
+
+    confirmations = []
+    monkeypatch.setattr(QMessageBox, "exec_", lambda dialog: confirmations.append(dialog) or QMessageBox.Yes)
+
+    def respond(**kwargs):
+        b._pending_permission_id = None
+        return {"accepted": True}
+
+    b.backend.respond_interaction.side_effect = respond
     widget._risk = RISK_DANGER
     widget._allow_btn.setEnabled(False)
     permissions = pool["permission.control"]
@@ -212,9 +228,11 @@ def test_request_identity_and_native_cooldown(desktop, qtbot, monkeypatch):
     assert not permissions["answer"]("wb", "b", "old", "allow")
     assert not permissions["answer"]("wb", "b", "p", "allow")
     assert b._pending_permission_id == "p"
+    assert not confirmations
     widget._allow_btn.setEnabled(True)
     assert permissions["answer"]("wb", "b", "p", "allow")
     assert not permissions["answer"]("wb", "b", "p", "allow")
+    assert len(confirmations) == 1
     from plugins.session_backend.core.conversation.service import ConversationService
 
     service = Mock()
@@ -249,7 +267,7 @@ def test_focus_recovers_the_requested_session_from_history(desktop, monkeypatch)
     from plugins.storage_backend.utils.history_manager import HistoryManager
 
     pool, windows, *_ = desktop
-    tabs = Mock()
+    tabs = Mock(activate_session_window=None)  # 旧版多窗口宿主
     tabs.get_current_window.return_value = windows["wa"]
     reopened = tabs.spawn_tab.return_value
     tabs._window_to_index = {id(reopened): 2}

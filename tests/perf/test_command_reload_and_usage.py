@@ -97,7 +97,7 @@ def test_shared_window_replay(qapp, qtbot, monkeypatch):
     monkeypatch.setattr(
         tray_manager.TrayManager, "get_instance", lambda: SimpleNamespace(_setup_global_hotkey=lambda: None)
     )
-    monkeypatch.setattr(ui_plugin_registry, "_shortcuts_cache", keys)
+    monkeypatch.setattr(ui_plugin_registry, "load_ui_command_shortcuts", lambda: keys)
     monkeypatch.setattr(window_registry, "alive_window_instances", lambda: tabs)
     monkeypatch.setattr(OpenAIChatToolWindow, "_window_shortcut_cache", {})
     ui._ui_commands = {name: (name, lambda args: None, "sample", True) for name in keys}
@@ -159,9 +159,7 @@ def test_command_catalog(qapp, qtbot, monkeypatch):
     for kind in (CommandType.FUNCTION, CommandType.PROMPT, CommandType.AGENT):
         for i in range(count):
             manager.register(f"entry-{i}", kind, description="查询历史")
-    monkeypatch.setattr(
-        cards, "command_parser", SimpleNamespace(CommandManager=SimpleNamespace(get_instance=lambda: manager))
-    )
+    monkeypatch.setattr(CommandManager, "_instance", manager)
     monkeypatch.setattr(cards, "base_resources", SimpleNamespace(get_local_skills=lambda **kw: skills))
     monkeypatch.setattr(cards, "get_pinned_keys", set)
     registry = SimpleNamespace(get_ui_commands_version=lambda: 1, get_ui_command_names=lambda: names)

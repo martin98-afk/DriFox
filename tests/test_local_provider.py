@@ -104,3 +104,25 @@ def test_local_provider_ui_only_refreshes_on_changed_status(monkeypatch):
     assert window._load_model_configs.call_count == 2
     assert access.call_count == 4
     command.assert_called_with("demo", "demo", ["model"])
+
+
+def test_connection_checks_access_before_backend(monkeypatch, qapp):
+    from plugins.qt_frontend import dependencies
+    from plugins.qt_frontend.capabilities.local_provider import connect_local
+    from plugins.qt_frontend.widgets.cards import global_card_controller
+
+    window = Mock()
+    ctl = SimpleNamespace(_all_windows=lambda: [window])
+    monkeypatch.setattr(global_card_controller, "get_global_card_controller", lambda: ctl)
+    backend = Mock(return_value="created")
+    monkeypatch.setattr(dependencies, "editor_settings", SimpleNamespace(sync_local_provider=backend))
+    ctx = SimpleNamespace(plugin="demo", check_access=Mock(side_effect=PermissionError))
+    sync = connect_local(None, ctx)
+    with pytest.raises(PermissionError):
+        sync("demo", ["synthetic"])
+    backend.assert_not_called()
+    window._load_model_configs.assert_not_called()
+    ctx.check_access.side_effect = None
+    assert sync("demo", ["synthetic"]) == "created"
+    backend.assert_called_once_with("demo", "demo", ["synthetic"])
+    window._load_model_configs.assert_called_once_with()

@@ -34,6 +34,11 @@ def test_diff_review_pool(qapp, monkeypatch):
     assert "&lt;img&gt;" in args[2] and "a.txt" in args[2] and "diff-split" in args[2]
     owner._current_session_id = "another"
     assert not present() and len(shown) == 1
+    owner._current_session_id = "s"
+    with ThreadPoolExecutor(1) as jobs:
+        assert not jobs.submit(present).result()
+    reg.release_plugin("sample", surface="ui")
+    assert not present() and len(shown) == 1
 
 
 def test_preview_slot_isolation():

@@ -131,7 +131,14 @@ class TabHoverCard(QWidget):
         if row.isEmpty() or not view.isVisible():
             self.hide_card()
             return
-        data = dict(payload)
+        # 只接收展示字段，不保留会话记录或消息，不从预览回写活动状态。
+        data = {
+            key: value
+            for key in ("title", "project", "state", "role", "desc", "time", "branch", "worktree", "branch_label", "color")
+            if isinstance((value := payload.get(key)), str)
+        }
+        if data.get("state") == "thinking":
+            data["state"] = "streaming"
         project = data.get("project")
         if project:
             data["color"] = project_meta.get_project_color(project, alpha=255)

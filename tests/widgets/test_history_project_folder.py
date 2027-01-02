@@ -19,8 +19,13 @@ def folder_action(monkeypatch):
         _on_open_project_folder = main_widget.OpenAIChatToolWindow._on_open_project_folder
 
     host = Host()
-    host.backend = SimpleNamespace(memory_manager=Mock())
-    host.backend.memory_manager.get_working_directory.return_value = None
+    from plugins.storage_backend.utils import project_operations
+
+    repo = Mock()
+    repo.get.return_value = None
+    monkeypatch.setattr(project_operations, "active", lambda: SimpleNamespace(project_workdir=repo))
+    host.history_manager = project_operations.ProjectOperations()
+    host.repo = repo
     host._current_workdir = {}
     host.window = Mock()
     desktop = Mock()
@@ -36,32 +41,33 @@ def test_history_menu_opens_selected_project_by_name(folder_action, tmp_path, mo
     host._current_workdir["当前项目"] = str(tmp_path)
     target = tmp_path / "选中项目 #1"
     target.mkdir()
-    host.backend.memory_manager.get_working_directory.return_value = str(target)
+    host.repo.get.return_value = str(target)
     web = import_module("plugins.history-manager.ui.history_web_page")
     monkeypatch.setattr(web, "_api", {"project.write": {"open_folder": open_folder}}.get)
     page = SimpleNamespace(_result=web.HistoryPage._result)
 
     web.HistoryPage.rpc_project(page, action="open_folder", project="选中项目")
 
-    host.backend.memory_manager.get_working_directory.assert_called_once_with("选中项目")
+    host.repo.get.assert_called_once_with("选中项目")
     open_url.assert_called_once()
     assert open_url.call_args.args[0].toLocalFile() == str(target)
     warning.assert_not_called()
 
 
-def test_history_menu_uses_cached_directory(folder_action, tmp_path):
-    host, open_folder, open_url, _ = folder_action
-    host._current_workdir["项目"] = str(tmp_path)
-    open_folder("项目")
-    assert open_url.call_args.args[0].toLocalFile() == str(tmp_path)
-
-
-def test_explicit_directory_skips_lookup_and_reports_open_failure(folder_action, tmp_path):
+def test_cache_and_plugin_path_cannot_authorize_open(folder_action, tmp_path):
     host, open_folder, open_url, warning = folder_action
+    host._current_workdir["项目"] = str(tmp_path)
+    assert not open_folder("项目", str(tmp_path))
+    open_url.assert_not_called()
+    warning.assert_called_once()
+
+
+def test_explicit_directory_cannot_override_binding(folder_action, tmp_path):
+    host, open_folder, open_url, warning = folder_action
+    host.repo.get.return_value = str(tmp_path)
     open_url.return_value = False
-    open_folder("项目", str(tmp_path))
-    host.backend.memory_manager.get_working_directory.assert_not_called()
-    open_url.assert_called_once()
+    assert not open_folder("项目", str(tmp_path.parent))
+    assert open_url.call_args.args[0].toLocalFile() == str(tmp_path)
     warning.assert_called_once()
 
 
@@ -69,7 +75,7 @@ def test_explicit_directory_skips_lookup_and_reports_open_failure(folder_action,
 def test_missing_directory_warns_without_opening(folder_action, tmp_path, directory):
     host, open_folder, open_url, warning = folder_action
     if directory:
-        host._current_workdir["项目"] = str(tmp_path / directory)
+        host.repo.get.return_value = str(tmp_path / directory)
     open_folder("项目")
     open_url.assert_not_called()
     warning.assert_called_once()

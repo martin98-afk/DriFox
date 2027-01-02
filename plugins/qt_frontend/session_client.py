@@ -351,7 +351,7 @@ class SessionClient(QObject):
         return self._send("edit_session", session.session_id, operation, **values)
 
     def commit_generated_title(self, sid, title, done):
-        self._transport.command(self._key, "commit_generated_title", done, sid, title)
+        return self._transport.command(self._key, "commit_generated_title", done, sid, title)
 
     def refresh_management_session(self, sid, settled):
         self._transport.command(self._key, "refresh_management_session", settled, sid)
@@ -420,8 +420,12 @@ class SessionClient(QObject):
     get_primary_agents = partialmethod(_read, "get_primary_agents")
     get_agent = partialmethod(_read, "get_agent")
     create_team_member = partialmethod(_send, "create_team_member")
+    active_allowed = partialmethod(_read, "active_allowed")
+    lifecycle_status = partialmethod(_read, "lifecycle_status")
     active_view = partialmethod(_read, "active_view")
     session_snapshot = partialmethod(_read, "session_snapshot")
+    pending_interaction = partialmethod(_read, "pending_interaction")
+    respond_interaction = partialmethod(_send, "respond_interaction")
     approval_state = partialmethod(_read, "approval_state")
     session_removal_busy = partialmethod(_read, "session_removal_busy")
     get_session_project = partialmethod(_read, "get_session_project")

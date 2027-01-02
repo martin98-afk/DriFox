@@ -105,6 +105,14 @@ try:
     assert draft.messages[0]["content"] == "提问"
     draft.messages[0]["content"] = "界面临时内容"
     assert tuple(desktop.command(first, "persist_session", sid)) == (sid, True)
+    # None 请求同步回执，与 Qt 异步回调共用 Worker 命令。
+    assert not desktop.command(first, "commit_generated_title", None, sid, "自动覆盖")
+    owned = session.session_id
+    desktop.command(second, "edit_session", owned, "replace_messages", messages=[dict(role="user", content="第二窗")])
+    assert tuple(desktop.command(second, "persist_session", owned)) == (owned, True)
+    assert not desktop.command(first, "commit_generated_title", None, owned, "跨窗")
+    assert desktop.command(second, "commit_generated_title", None, owned, "第二窗标题")
+    assert session.topic_summary == "第二窗标题"
     assert not desktop.command(first, "edit_session", sid, "rename", title="迟到自动标题")
     desktop.command(first, "create_session", trigger_hook=False)
     restored = desktop.command(first, "restore_history", sid)

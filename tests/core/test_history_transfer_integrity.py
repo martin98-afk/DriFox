@@ -490,7 +490,7 @@ def test_restore_only_imports_complete_legacy_files(env, problem):
         record["message_count"] = 1
     elif problem == "missing-row":
         record.update(messages=[_msg("user", "仅第一条")], archive_message_rows=2)
-    path = root / "older.json"
+    path = manager.archive_dir / "older.json"
     original = json.dumps(record).encode()
     path.write_bytes(original)
 
@@ -522,7 +522,7 @@ def test_project_import_does_not_count_an_incomplete_record_as_restored(env):
 @pytest.mark.parametrize("replace", [False, True])
 def test_restore_preserves_an_archive_changed_during_import(env, monkeypatch, replace):
     manager, engine, root = env
-    path = root / "old.json"
+    path = manager.archive_dir / "old.json"
     path.write_bytes(json.dumps(_session("read", [_msg("user", "已读")])).encode())
     newer = json.dumps(_session("next", [_msg("user", "另一份归档")])).encode()
     original_import = manager.import_from_json
@@ -721,3 +721,25 @@ def test_incomplete_project_reports_missing_tracked_files(env):
     summaries = []
     assert ui.ProjectMixin._do_import_project_archive(view, str(path), summaries=summaries)
     assert summaries[0].startswith("⚠ ") and "缺少 2 个项目文件" in summaries[0]
+
+
+def test_history_archive_scope_and_confirmation_version(env):
+    from plugins.qt_frontend.dependencies import history_edits
+
+    manager, engine, root = env
+    record = _session("older", [_msg("user", "原始消息")])
+    source = root / "outside.json"
+    source.write_bytes(json.dumps(record).encode())
+    assert not restore(manager, source)
+    assert source.exists() and engine.get_full_session("older") is None
+    path = manager.archive_dir / "inside.json"
+    path.write_bytes(source.read_bytes())
+    version = history_edits("history_archive_version", str(path))
+    assert version
+    assert history_edits("history_rename_legacy_archive", str(path), "已改名")
+    assert not history_edits("history_delete_archive", str(path), version)
+    assert json.loads(path.read_bytes())["title"] == "已改名"
+    current = history_edits("history_archive_version", str(path))
+    assert history_edits("history_delete_archive", str(path), current)
+    assert not path.exists()
+    assert not history_edits("history_delete_archive", str(path), current)

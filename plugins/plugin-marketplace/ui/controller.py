@@ -21,7 +21,6 @@ import sys
 import threading
 import time
 import traceback
-import webbrowser
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
@@ -2578,7 +2577,7 @@ class MarketplaceController(QObject):
             from drifox_zero.sdk import caps_for
 
             route = caps_for("ui.url.open", surface="ui")
-            if not (route(url) if route else webbrowser.open(url)):
+            if not route or not route(url):
                 return {"ok": False}
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[Marketplace] 打开链接失败: {e}")

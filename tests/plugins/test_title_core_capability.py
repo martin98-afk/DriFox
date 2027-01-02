@@ -228,3 +228,20 @@ def test_deferred_title_commit_targets_worker_and_never_reads_other_session(monk
     callback(True, None)
     assert host.title_edit.text == ""
     host._notify_history_data_changed.assert_called_once()
+
+
+def test_generated_title_refuses_mismatched_target_unowned_and_failed_first_save():
+    from plugins.qt_frontend.capabilities.title_core import _session_title_commit
+
+    host = _CommitHost()
+    host.backend.session_by_id = lambda sid: host.backend._session
+    commit = _session_title_commit(host)
+    assert not commit(title="错位", session_id="s-2")
+    host.backend.owns_session = lambda sid: False
+    assert not commit(title="其他窗口", session_id="s-1")
+    host.backend.owns_session = lambda sid: True
+    host._current_session_id = None
+    host.history_manager.save_session = lambda *a, **kw: False
+    assert not commit(title="保存失败")
+    assert host._current_session_id is None and not host.history_manager.updated
+    assert not host.backend._session.topic_summary

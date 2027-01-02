@@ -1720,12 +1720,12 @@ class OpenAIChatToolWindow(
                     if target:
                         cfg = self._resolve_model_config_for(*target)
                         if cfg:
-                            from .session_effort import effective_config
+                            from .dependencies import model_selection
 
-                            return effective_config(session, cfg)
-        from .session_effort import effective_config
+                            return model_selection.effective_session_config(session, cfg)
+        from .dependencies import model_selection
 
-        return effective_config(session, self._get_current_model_config())
+        return model_selection.effective_session_config(session, self._get_current_model_config())
 
     def _model_overrides_for(self, provider_name: str, model_name: str) -> Dict:
         """按「provider_name||模型名」取 llm_model_overrides（兼容旧纯模型名 key）。"""
@@ -6183,25 +6183,8 @@ class OpenAIChatToolWindow(
         指定 DRIFOX_DATA_DIR 时随该实例隔离。
         """
         try:
-            base = self._default_workspaces_dir()
-            directory = base / project
-            if (
-                not project
-                or directory.parent != base
-                or project in {".", ".."}
-                or directory.resolve().parent != base.resolve()
-            ):
-                raise ValueError("请使用有效的项目目录名，或选择工作区")
-            temp_dir = str(directory)
-            os.makedirs(temp_dir, exist_ok=True)
+            temp_dir = self.history_manager.ensure_project_root(project)
             self._current_workdir[project] = temp_dir
-
-            # 设定为项目工作目录
-            try:
-                if self.backend and self.backend.memory_manager:
-                    self.backend.memory_manager.set_working_directory(project, temp_dir)
-            except Exception as e:
-                logger.warning(f"[MainWidget] Failed to persist temp workdir: {e}")
 
             # 刷新右侧工作台「工作树」页，使新增的根目录立即可见
             try:

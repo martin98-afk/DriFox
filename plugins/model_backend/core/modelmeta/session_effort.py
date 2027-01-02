@@ -1,6 +1,6 @@
 """Session-local reasoning effort, scoped to the exact provider configuration and model."""
 
-from .dependencies import model_metadata
+from . import model_capabilities as model_metadata
 
 _KEY = "reasoning_effort_override"
 
@@ -27,14 +27,14 @@ def _override(session, config, values):
     return value if value in values else ""
 
 
-def effective_config(session, config):
+def effective_session_config(session, config):
     if session is None or not session.metadata.get(_KEY):
         return config
     effort = _override(session, config, _values(config))
     return {**config, "思考等级": effort} if effort else config
 
 
-def describe(session, config):
+def describe_effort(session, config):
     provider, model = _identity(config)
     values = _values(config)
     override = _override(session, config, values)
@@ -54,3 +54,19 @@ def set_effort(session, config, provider, model, effort):
             return "该模型不支持这个思考强度"
         session.metadata[_KEY] = dict(config_id=provider, model=model, effort=effort)
     return ""
+
+
+def cycle_effort(session, config):
+    """Advance within the model's declared levels, using the middle level as fallback."""
+    data = describe_effort(session, config)
+    values, current = data["values"], data["value"]
+    if not values:
+        return None
+    try:
+        index = [value.lower() for value in values].index(current.lower())
+    except ValueError:
+        index = (len(values) - 1) // 2
+    following = values[(index + 1) % len(values)]
+    if set_effort(session, config, data["provider"], data["model"], following):
+        return None
+    return current, following

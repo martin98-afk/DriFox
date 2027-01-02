@@ -1,0 +1,999 @@
+{
+  "provider": "qt_frontend",
+  "provides": {
+    "app.restart": {
+      "class": "qt_only",
+      "owner": "qt_frontend",
+      "level": "high",
+      "surfaces": [
+        "ui"
+      ]
+    },
+    "command.read": {
+      "class": "backend",
+      "owner": "session_backend/core/commands/command_manager.py",
+      "level": "low",
+      "surfaces": [
+        "ui"
+      ],
+      "via": "service.session_service:commands"
+    },
+    "command.reload": {
+      "class": "backend",
+      "owner": "session_backend/core/commands/builtin_commands.py",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard"
+      ],
+      "via": "service.session_service:builtin_commands"
+    },
+    "conversation.activity": {
+      "class": "backend",
+      "owner": "session_events/activity_feed.py",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ],
+      "style": "value",
+      "flags": [
+        "guard"
+      ],
+      "via": "service.event_service:activity_feed"
+    },
+    "file.open": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ],
+      "style": "value",
+      "flags": [
+        "guard"
+      ]
+    },
+    "host.raw": {
+      "class": "qt_only",
+      "owner": "qt_frontend",
+      "level": "high",
+      "surfaces": [
+        "ui"
+      ]
+    },
+    "input.attach": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard"
+      ]
+    },
+    "input.read": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ]
+    },
+    "input.subscribe": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard"
+      ]
+    },
+    "input.suggest": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard"
+      ]
+    },
+    "input.write": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard"
+      ]
+    },
+    "model.set": {
+      "class": "backend",
+      "owner": "session_backend/services/clients.py",
+      "level": "high",
+      "surfaces": [
+        "ui"
+      ],
+      "via": "service.session_service:connect"
+    },
+    "permission.control": {
+      "class": "backend",
+      "owner": "session_backend/services/clients.py",
+      "level": "high",
+      "surfaces": [
+        "ui"
+      ],
+      "style": "value",
+      "via": "service.session_service:connect"
+    },
+    "plugin.entries": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "low",
+      "surfaces": [
+        "ui"
+      ]
+    },
+    "plugin.preferences": {
+      "class": "backend",
+      "owner": "extension_host/services/preferences.py",
+      "level": "high",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard",
+        "factory"
+      ],
+      "contract": {
+        "version": 1,
+        "signature": "(action, *, plugin, key='', expected=None, value=None)",
+        "actions": [
+          "list",
+          "set"
+        ]
+      },
+      "via": "service.extension_host:ui_settings"
+    },
+    "plugin.trial": {
+      "class": "qt_only",
+      "owner": "qt_frontend",
+      "level": "high",
+      "surfaces": [
+        "ui"
+      ]
+    },
+    "project.read": {
+      "class": "backend",
+      "owner": "storage_backend/utils/history_manager.py",
+      "level": "low",
+      "surfaces": [
+        "ui"
+      ],
+      "via": "service.session_storage:history"
+    },
+    "project.roots": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard"
+      ]
+    },
+    "project.workspace_dialog": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ]
+    },
+    "project.write": {
+      "class": "backend",
+      "owner": "storage_backend/utils/history_manager.py",
+      "level": "high",
+      "surfaces": [
+        "ui"
+      ],
+      "via": "service.session_storage:history"
+    },
+    "question.control": {
+      "class": "backend",
+      "owner": "session_backend/services/clients.py",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ],
+      "style": "value",
+      "flags": [
+        "guard"
+      ],
+      "via": "service.session_service:connect"
+    },
+    "session.active": {
+      "class": "portable",
+      "owner": "frontend",
+      "contract": {
+        "version": 1,
+        "signature": "(action, *, session_id='', **params)",
+        "thread": "Qt 主线程",
+        "actions": [
+          "open",
+          "state",
+          "attention",
+          "events",
+          "draft",
+          "send",
+          "stop"
+        ]
+      },
+      "level": "high",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard",
+        "factory"
+      ]
+    },
+    "session.approval": {
+      "class": "backend",
+      "owner": "session_backend/services/clients.py",
+      "level": "high",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard",
+        "factory"
+      ],
+      "contract": {
+        "version": 1,
+        "signature": "(action, *, session_id, request_id='', call_id='', decision='', text='')",
+        "actions": [
+          "pending",
+          "respond"
+        ]
+      },
+      "via": "service.session_service:connect"
+    },
+    "session.focus": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard"
+      ]
+    },
+    "session.history": {
+      "class": "backend",
+      "owner": "storage_backend/utils/history_manager.py",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ],
+      "via": "service.session_storage:history"
+    },
+    "session.history.write": {
+      "class": "backend",
+      "owner": "storage_backend/utils/history_manager.py",
+      "level": "high",
+      "surfaces": [
+        "ui"
+      ],
+      "via": "service.session_storage:history"
+    },
+    "session.lifecycle": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard",
+        "factory"
+      ]
+    },
+    "session.manage": {
+      "class": "backend",
+      "owner": "session_backend/services/clients.py",
+      "level": "high",
+      "surfaces": [
+        "ui"
+      ],
+      "via": "service.session_service:connect"
+    },
+    "session.title.commit": {
+      "class": "backend",
+      "owner": "session_backend/services/clients.py",
+      "level": "high",
+      "surfaces": [
+        "ui"
+      ],
+      "via": "service.session_service:connect"
+    },
+    "stream.errors": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard"
+      ]
+    },
+    "stream.subscribe": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard"
+      ]
+    },
+    "team.member.open": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ]
+    },
+    "team.session": {
+      "class": "backend",
+      "owner": "tool_backend/team/team_manager.py",
+      "level": "high",
+      "surfaces": [
+        "ui"
+      ],
+      "via": "service.tool_service:teams"
+    },
+    "theme.read": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "low",
+      "surfaces": [
+        "ui"
+      ]
+    },
+    "ui.artifacts.show": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "medium",
+      "surfaces": [
+        "tool",
+        "ui"
+      ],
+      "flags": [
+        "guard"
+      ]
+    },
+    "ui.card.hide": {
+      "class": "qt_only",
+      "owner": "qt_frontend",
+      "level": "low",
+      "surfaces": [
+        "ui"
+      ],
+      "legacy": [
+        "hide_card"
+      ]
+    },
+    "ui.card.show": {
+      "class": "qt_only",
+      "owner": "qt_frontend",
+      "level": "low",
+      "surfaces": [
+        "tool",
+        "ui"
+      ],
+      "flags": [
+        "guard"
+      ]
+    },
+    "ui.clipboard.write": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard"
+      ]
+    },
+    "ui.dialog": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "low",
+      "surfaces": [
+        "ui"
+      ]
+    },
+    "ui.diff.review": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard"
+      ]
+    },
+    "ui.exclusive": {
+      "class": "qt_only",
+      "owner": "qt_frontend",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ],
+      "legacy": [
+        "enter_exclusive_ui_mode",
+        "exit_exclusive_ui_mode"
+      ],
+      "flags": [
+        "guard"
+      ]
+    },
+    "ui.icons": {
+      "class": "qt_only",
+      "owner": "qt_frontend",
+      "level": "low",
+      "surfaces": [
+        "ui"
+      ]
+    },
+    "ui.notify": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "low",
+      "surfaces": [
+        "ui"
+      ],
+      "legacy": [
+        "notify"
+      ],
+      "flags": [
+        "guard"
+      ]
+    },
+    "ui.panels": {
+      "class": "qt_only",
+      "owner": "qt_frontend",
+      "level": "high",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard",
+        "factory"
+      ],
+      "contract": {
+        "version": 1,
+        "signature": "(action, *, panel='', parent=None)",
+        "actions": [
+          "list",
+          "create"
+        ]
+      }
+    },
+    "ui.post": {
+      "class": "qt_only",
+      "owner": "qt_frontend",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard"
+      ]
+    },
+    "ui.provider.connect_local": {
+      "class": "backend",
+      "owner": "model_backend/core/modelmeta/editor_settings.py",
+      "level": "high",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard"
+      ],
+      "via": "service.model_service:editor_settings"
+    },
+    "ui.session_preview": {
+      "class": "qt_only",
+      "owner": "qt_frontend",
+      "level": "low",
+      "surfaces": [
+        "ui"
+      ]
+    },
+    "ui.settings.close": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "low",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard"
+      ]
+    },
+    "ui.settings.open": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "low",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard"
+      ]
+    },
+    "ui.slots": {
+      "class": "qt_only",
+      "owner": "qt_frontend",
+      "level": "high",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard",
+        "factory"
+      ],
+      "contract": {
+        "version": 1,
+        "signature": "(action, *, slot='', entry_id='', **options)",
+        "actions": [
+          "list",
+          "register",
+          "update",
+          "unregister"
+        ]
+      }
+    },
+    "ui.surfaces": {
+      "class": "qt_only",
+      "owner": "qt_frontend",
+      "level": "high",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard",
+        "factory"
+      ],
+      "contract": {
+        "version": 1,
+        "signature": "(action, *, target='', window_id='', entry_id='', paint=None, layer='overlay', fps=0, pause=True, when='always', rect=None)",
+        "actions": [
+          "list",
+          "snapshot",
+          "resolve",
+          "register",
+          "stats",
+          "update",
+          "unregister"
+        ]
+      }
+    },
+    "ui.tray.notify": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard"
+      ]
+    },
+    "ui.url.open": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard"
+      ]
+    },
+    "ui.welcome.refresh": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "low",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard"
+      ]
+    },
+    "ui.widgets.edge_navigator": {
+      "class": "qt_only",
+      "owner": "qt_frontend",
+      "level": "low",
+      "surfaces": [
+        "ui"
+      ]
+    },
+    "window.active": {
+      "class": "qt_only",
+      "owner": "qt_frontend",
+      "level": "low",
+      "surfaces": [
+        "ui"
+      ]
+    },
+    "window.current": {
+      "class": "qt_only",
+      "owner": "qt_frontend",
+      "level": "low",
+      "surfaces": [
+        "ui"
+      ]
+    },
+    "window.events": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ],
+      "flags": [
+        "guard"
+      ]
+    },
+    "window.focus_main": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "low",
+      "surfaces": [
+        "ui"
+      ]
+    },
+    "window.host": {
+      "class": "qt_only",
+      "owner": "qt_frontend",
+      "level": "low",
+      "surfaces": [
+        "ui"
+      ]
+    },
+    "window.list": {
+      "class": "portable",
+      "owner": "frontend",
+      "level": "low",
+      "surfaces": [
+        "ui"
+      ]
+    },
+    "window.workbench": {
+      "class": "qt_only",
+      "owner": "qt_frontend",
+      "level": "medium",
+      "surfaces": [
+        "ui"
+      ],
+      "style": "value",
+      "flags": [
+        "guard"
+      ]
+    }
+  },
+  "sdk": {
+    "class": "qt_only",
+    "exports": {
+      "Action": "menus.Action",
+      "Animations": "design_tokens.Animations",
+      "AppIcon": "app_icons.AppIcon",
+      "BaseSettingsCard": "base_settings_card.BaseSettingsCard",
+      "BodyLabel": "controls.BodyLabel",
+      "BorderRadius": "design_tokens.BorderRadius",
+      "BoundedLRUCache": "bounded_caches.BoundedLRUCache",
+      "CHAT_TAB_ID": "tabs.CHAT_TAB_ID",
+      "CapabilityActions": "llm_settings_card.CapabilityActions",
+      "CaptionLabel": "controls.CaptionLabel",
+      "CardSeparator": "cards.CardSeparator",
+      "CardWidget": "cards.CardWidget",
+      "CheckBox": "controls.CheckBox",
+      "CheckableMenu": "menus.CheckableMenu",
+      "ChoiceList": "choice_list.ChoiceList",
+      "ChoiceSearch": "choice_list.ChoiceSearch",
+      "Colors": "design_tokens.Colors",
+      "ComboBox": "controls.ComboBox",
+      "ConfirmDialog": "common_dialogs.ConfirmDialog",
+      "ContainerType": "card_manager.ContainerType",
+      "ControlMetrics": "design_tokens.ControlMetrics",
+      "CustomTabButton": "custom_title_bar.CustomTabButton",
+      "DiffHtmlGenerator": "diff_html.DiffHtmlGenerator",
+      "DiffReportQueue": "diff_report_task.DiffReportQueue",
+      "DisclosureButton": "inline_disclosure.DisclosureButton",
+      "DisclosureMotion": "inline_disclosure.DisclosureMotion",
+      "EditableComboBox": "controls.EditableComboBox",
+      "ElidedLabel": "elided_label.ElidedLabel",
+      "EmptyHint": "workbench_helpers.EmptyHint",
+      "ExpandSettingCard": "cards.ExpandSettingCard",
+      "FileUndoReview": "file_undo_review.FileUndoReview",
+      "FlowLayout": "flow_layout.FlowLayout",
+      "FormDialog": "dialogs.FormDialog",
+      "HOOK_EVENT_DISPLAY_NAMES": "hook_setting_card.HOOK_EVENT_DISPLAY_NAMES",
+      "HOOK_EVENT_ORDER": "hook_setting_card.HOOK_EVENT_ORDER",
+      "HookListBridge": "llm_settings_card.HookListBridge",
+      "HoverMotion": "composer_buttons.HoverMotion",
+      "HyperlinkButton": "controls.HyperlinkButton",
+      "IconWidget": "icon.IconWidget",
+      "IndeterminateProgressBar": "controls.IndeterminateProgressBar",
+      "IndeterminateProgressRing": "controls.IndeterminateProgressRing",
+      "InfoBar": "info_bar.InfoBar",
+      "InfoBarIcon": "info_bar.InfoBarIcon",
+      "InfoBarPosition": "info_bar.InfoBarPosition",
+      "InlinePanelHeader": "inline_disclosure.InlinePanelHeader",
+      "InlinePanelStyle": "inline_panel_style.InlinePanelStyle",
+      "LineEdit": "controls.LineEdit",
+      "LocalDocumentTransport": "servo_channel.LocalDocumentTransport",
+      "LoopTimer": "motion.LoopTimer",
+      "MaskDialogBase": "dialogs.MaskDialogBase",
+      "McpListBridge": "llm_settings_card.McpListBridge",
+      "Member": "team_widgets.Member",
+      "MessageCard": "message_card.MessageCard",
+      "ModelPickerRow": "model_picker.ModelPickerRow",
+      "PasswordLineEdit": "controls.PasswordLineEdit",
+      "PluginConfigForm": "config_form.PluginConfigForm",
+      "PrimaryPushButton": "controls.PrimaryPushButton",
+      "PushButton": "controls.PushButton",
+      "RadioButton": "controls.RadioButton",
+      "RenderCtx": "blocks.RenderCtx",
+      "RotatingIcon": "sub_agent_compact_widget.RotatingIcon",
+      "ScrollArea": "controls.ScrollArea",
+      "SearchLineEdit": "controls.SearchLineEdit",
+      "SectionHeader": "workbench_helpers.SectionHeader",
+      "SegmentedWidget": "controls.SegmentedWidget",
+      "ServoView": "servo_view.ServoView",
+      "SettingsWebPage": "web_settings_page.SettingsWebPage",
+      "Shadows": "design_tokens.Shadows",
+      "SimpleCardWidget": "cards.SimpleCardWidget",
+      "SingleDirectionScrollArea": "controls.SingleDirectionScrollArea",
+      "SingleInputDialog": "common_dialogs.SingleInputDialog",
+      "SpinBox": "controls.SpinBox",
+      "SquareAvatar": "square_avatar.SquareAvatar",
+      "StatusDot": "status_dot.StatusDot",
+      "StrongBodyLabel": "controls.StrongBodyLabel",
+      "SwitchButton": "controls.SwitchButton",
+      "TabManagerWindow": "tabs.TabManagerWindow",
+      "TeamMemberTray": "team_widgets.TeamMemberTray",
+      "TextEdit": "controls.TextEdit",
+      "TextLabel": "controls.TextLabel",
+      "ThemeIcon": "icon.ThemeIcon",
+      "ToolButton": "controls.ToolButton",
+      "TransparentPushButton": "controls.TransparentPushButton",
+      "TransparentToolButton": "controls.TransparentToolButton",
+      "UIModule": "ui_module.UIModule",
+      "WebView": "plugin_webview.WebView",
+      "WorkspacePageInfo": "ui_page.WorkspacePageInfo",
+      "WorkspaceSelector": "workspace_selector.WorkspaceSelector",
+      "add_tray_actions": "project_tray.add_tray_actions",
+      "alive_window_instances": "windows.alive_window_instances",
+      "apply_font_size_to_widget": "design_tokens.apply_font_size_to_widget",
+      "bind_theme_qss": "theme_style.bind_theme_qss",
+      "browser_servo_owner": "servo_view.browser_servo_owner",
+      "build_model_tree": "model_picker.build_model_tree",
+      "card_container_surface_color": "design_tokens.card_container_surface_color",
+      "chat_font_family": "design_tokens.chat_font_family",
+      "collect_operations_for_round": "ui_helpers.collect_operations_for_round",
+      "collect_tool_call_ids": "ui_helpers.collect_tool_call_ids",
+      "create_input_context": "input_context.create_context",
+      "diff_file_state": "file_undo_review.file_state",
+      "ensure_bubble_contrast": "message_bubble.ensure_bubble_contrast",
+      "font_size_css": "design_tokens.font_size_css",
+      "generate_multi_file_diff_html": "ui_helpers.generate_multi_file_diff_html",
+      "get_family": "provider_ui_meta.get_family",
+      "get_font_family_css": "appearance.get_font_family_css",
+      "get_icon": "appearance.get_icon",
+      "get_pygments_css": "card_render_core.get_pygments_css",
+      "get_round_message_indices": "ui_helpers.get_round_message_indices",
+      "get_ui_font_size": "design_tokens.get_ui_font_size",
+      "get_unified_font": "appearance.get_unified_font",
+      "get_unified_scrollbar_style": "design_tokens.get_unified_scrollbar_style",
+      "global_font_family": "design_tokens.get_global_font",
+      "hook_effective_command": "hook_setting_card.hook_effective_command",
+      "install_fast_wheel": "scroll_tuning.install_fast_wheel",
+      "install_title_drag": "title_drag.install_title_drag",
+      "isDarkTheme": "configuration.isDarkTheme",
+      "is_light_theme": "theme.is_light_theme",
+      "load_icon_resources": "appearance.load_icon_resources",
+      "make_card_content_opaque": "design_tokens.make_card_content_opaque",
+      "normalize_lines": "ui_helpers.normalize_lines",
+      "on_theme_changed": "configuration.on_theme_changed",
+      "opaque_surface_color": "design_tokens.opaque_surface_color",
+      "parse_color": "color_parse.parse_color",
+      "plugin_servo_owner": "servo_view.plugin_servo_owner",
+      "position_tray_menu": "project_tray.position_tray_menu",
+      "qcolor_from_token": "design_tokens.qcolor_from_token",
+      "qrc_icon_data_uri": "render_helpers.qrc_icon_data_uri",
+      "readable_text_on": "design_tokens.readable_text_on",
+      "refresh_field_styles": "controls.refresh_field_styles",
+      "register_chat_frontend": "frontend_binding.register_chat_frontend",
+      "render_agent_quote": "agent_quote.render_agent_quote",
+      "render_diff_preview": "render_helpers.render_diff_preview",
+      "render_message": "message_render.render_message",
+      "replay_theme_qss": "theme_style.replay_theme_qss",
+      "restart_application": "restart.restart_application",
+      "retarget": "motion.retarget",
+      "rgba_to_qcolor": "design_tokens.rgba_to_qcolor",
+      "scale_font_size": "design_tokens.scale_font_size",
+      "scale_icon_size": "design_tokens.scale_icon_size",
+      "settings_document": "web_settings_page.document",
+      "show_diff_viewer": "ui_helpers.show_diff_viewer",
+      "stable_text_hue": "tab_panel.stable_text_hue",
+      "style_if_changed": "hover_style_guard.style_if_changed",
+      "summarize_diff": "render_helpers.summarize_diff",
+      "theme_manager": "theme.theme_manager",
+      "unescape_newlines": "render_helpers.unescape_newlines",
+      "web_channel_script": "web_channel_client.web_channel_script"
+    },
+    "stable": [
+      "Animations",
+      "BorderRadius",
+      "Colors",
+      "ContainerType",
+      "Shadows",
+      "TabManagerWindow",
+      "alive_window_instances",
+      "apply_font_size_to_widget",
+      "bind_theme_qss",
+      "card_container_surface_color",
+      "font_size_css",
+      "get_family",
+      "get_ui_font_size",
+      "get_unified_scrollbar_style",
+      "global_font_family",
+      "make_card_content_opaque",
+      "qcolor_from_token",
+      "readable_text_on",
+      "refresh_field_styles",
+      "render_diff_preview",
+      "replay_theme_qss",
+      "restart_application",
+      "retarget",
+      "scale_font_size",
+      "scale_icon_size",
+      "summarize_diff",
+      "theme_manager",
+      "unescape_newlines"
+    ]
+  },
+  "implements": {
+    "frontend.active_view": {
+      "class": "portable",
+      "target": "active_view"
+    },
+    "frontend.appearance": {
+      "class": "portable",
+      "target": "frontend_appearance"
+    },
+    "frontend.desktop": {
+      "class": "qt_only",
+      "target": "run_desktop"
+    },
+    "frontend.hook_draft": {
+      "class": "portable",
+      "target": "hook_draft"
+    },
+    "frontend.identity": {
+      "class": "portable",
+      "target": "identity"
+    },
+    "frontend.legacy.config_form": {
+      "class": "qt_only",
+      "target": "config_form"
+    },
+    "frontend.legacy.dispatch": {
+      "class": "qt_only",
+      "target": "dispatch"
+    },
+    "frontend.legacy.entries": {
+      "class": "qt_only",
+      "target": "entries"
+    },
+    "frontend.legacy.tray": {
+      "class": "qt_only",
+      "target": "tray"
+    },
+    "frontend.mcp": {
+      "class": "qt_only",
+      "target": "mcp_confirm_bar"
+    },
+    "frontend.mcp_launch_consent": {
+      "class": "portable",
+      "target": "mcp_launch_consent"
+    },
+    "frontend.plugins": {
+      "class": "portable",
+      "target": "frontend_plugins"
+    },
+    "frontend.process_confirmation": {
+      "class": "portable",
+      "target": "confirm_process"
+    },
+    "frontend.subagent": {
+      "class": "portable",
+      "target": "subagent"
+    },
+    "frontend.sync": {
+      "class": "portable",
+      "target": "frontend_sync"
+    },
+    "frontend.theme_mode": {
+      "class": "portable",
+      "target": "theme_mode"
+    },
+    "interaction.entries": {
+      "class": "portable",
+      "target": "register_entries"
+    }
+  },
+  "high": [
+    "app.restart",
+    "host.raw",
+    "model.set",
+    "permission.control",
+    "plugin.preferences",
+    "plugin.trial",
+    "project.write",
+    "session.active",
+    "session.approval",
+    "session.history.write",
+    "session.manage",
+    "session.title.commit",
+    "team.session",
+    "ui.panels",
+    "ui.provider.connect_local",
+    "ui.slots",
+    "ui.surfaces"
+  ],
+  "sensitive": {
+    "provides": [
+      "window.current",
+      "window.active",
+      "window.host",
+      "host.raw",
+      "permission.control",
+      "question.control",
+      "session.approval",
+      "session.active",
+      "app.restart"
+    ],
+    "sdk": [
+      "restart_application",
+      "TabManagerWindow",
+      "alive_window_instances",
+      "register_chat_frontend"
+    ],
+    "implements": [
+      "frontend.process_confirmation",
+      "frontend.mcp_launch_consent",
+      "frontend.mcp"
+    ]
+  }
+}

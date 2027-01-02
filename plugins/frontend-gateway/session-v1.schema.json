@@ -1,0 +1,582 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DriFox session gateway v1",
+  "$ref": "#/$defs/Request",
+  "$defs": {
+    "Identifier": {"type": "string", "pattern": "\\S", "maxLength": 160},
+    "Cursor": {"type": "integer", "minimum": 0},
+    "Feature": {"enum": ["question", "permission"]},
+    "Model": {
+      "type": "object",
+      "properties": {
+        "config_id": {"$ref": "#/$defs/Identifier"},
+        "model_name": {"$ref": "#/$defs/Identifier"},
+        "provider_name": {"$ref": "#/$defs/Identifier"}
+      },
+      "additionalProperties": false
+    },
+    "Attachment": {
+      "type": "object",
+      "properties": {"type": {"enum": ["text", "image/png", "image/jpeg", "image/webp"]}, "data": {"type": "string", "minLength": 1}},
+      "additionalProperties": false,
+      "required": ["type", "data"]
+    },
+    "Command": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "action": {"const": "open"},
+            "session_id": {"oneOf": [{"$ref": "#/$defs/Identifier"}, {"const": ""}]},
+            "model": {"oneOf": [{"$ref": "#/$defs/Model"}, {"const": null}]},
+            "agent": {"$ref": "#/$defs/Identifier"},
+            "title": {"type": "string", "maxLength": 512},
+            "project": {"$ref": "#/$defs/Identifier"}
+          },
+          "additionalProperties": false,
+          "required": ["action"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {"const": "start"},
+            "model": {"oneOf": [{"$ref": "#/$defs/Model"}, {"const": null}]},
+            "agent": {"$ref": "#/$defs/Identifier"},
+            "title": {"type": "string", "maxLength": 512},
+            "project": {"$ref": "#/$defs/Identifier"},
+            "text": {"type": "string"},
+            "request_id": {"oneOf": [{"$ref": "#/$defs/Identifier"}, {"const": ""}]},
+            "features": {"type": "array", "items": {"$ref": "#/$defs/Feature"}},
+            "attachments": {"type": "array", "items": {"$ref": "#/$defs/Attachment"}, "maxItems": 8}
+          },
+          "additionalProperties": false,
+          "required": ["action", "text"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {"const": "send"},
+            "session_id": {"$ref": "#/$defs/Identifier"},
+            "text": {"type": "string"},
+            "request_id": {"oneOf": [{"$ref": "#/$defs/Identifier"}, {"const": ""}]},
+            "features": {"type": "array", "items": {"$ref": "#/$defs/Feature"}},
+            "attachments": {"type": "array", "items": {"$ref": "#/$defs/Attachment"}, "maxItems": 8}
+          },
+          "additionalProperties": false,
+          "required": ["action", "session_id", "text"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {"const": "stop"},
+            "session_id": {"$ref": "#/$defs/Identifier"},
+            "request_id": {"oneOf": [{"$ref": "#/$defs/Identifier"}, {"const": ""}]}
+          },
+          "additionalProperties": false,
+          "required": ["action", "session_id"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {"const": "answer"},
+            "session_id": {"$ref": "#/$defs/Identifier"},
+            "request_id": {"$ref": "#/$defs/Identifier"},
+            "call_id": {"$ref": "#/$defs/Identifier"},
+            "answer": {"type": "string"}
+          },
+          "additionalProperties": false,
+          "required": ["action", "session_id", "request_id", "call_id", "answer"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {"const": "permission"},
+            "session_id": {"$ref": "#/$defs/Identifier"},
+            "request_id": {"$ref": "#/$defs/Identifier"},
+            "call_id": {"$ref": "#/$defs/Identifier"},
+            "decision": {"enum": ["allow", "deny"]},
+            "reason": {"type": "string"}
+          },
+          "additionalProperties": false,
+          "required": ["action", "session_id", "request_id", "call_id", "decision"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {"const": "configure"},
+            "session_id": {"$ref": "#/$defs/Identifier"},
+            "model": {"oneOf": [{"$ref": "#/$defs/Model"}, {"const": null}]},
+            "agent": {"$ref": "#/$defs/Identifier"}
+          },
+          "additionalProperties": false,
+          "required": ["action", "session_id"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {"const": "clear"},
+            "session_id": {"$ref": "#/$defs/Identifier"},
+            "expected_seq": {"$ref": "#/$defs/Cursor"}
+          },
+          "additionalProperties": false,
+          "required": ["action", "session_id"]
+        },
+        {
+          "type": "object",
+          "properties": {"action": {"const": "close"}, "session_id": {"$ref": "#/$defs/Identifier"}},
+          "additionalProperties": false,
+          "required": ["action", "session_id"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {"const": "rename"},
+            "session_id": {"$ref": "#/$defs/Identifier"},
+            "title": {"type": "string", "pattern": "\\S", "maxLength": 512}
+          },
+          "additionalProperties": false,
+          "required": ["action", "session_id", "title"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {"const": "move"},
+            "session_id": {"$ref": "#/$defs/Identifier"},
+            "project": {"$ref": "#/$defs/Identifier"}
+          },
+          "additionalProperties": false,
+          "required": ["action", "session_id", "project"]
+        },
+        {
+          "type": "object",
+          "properties": {"action": {"const": "pin"}, "session_id": {"$ref": "#/$defs/Identifier"}, "pinned": {"type": "boolean"}},
+          "additionalProperties": false,
+          "required": ["action", "session_id", "pinned"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {"const": "branch"},
+            "session_id": {"$ref": "#/$defs/Identifier"},
+            "count": {"type": "integer", "minimum": 0},
+            "expected_seq": {"$ref": "#/$defs/Cursor"},
+            "title": {"type": "string"}
+          },
+          "additionalProperties": false,
+          "required": ["action", "session_id", "count", "expected_seq"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {"const": "truncate"},
+            "session_id": {"$ref": "#/$defs/Identifier"},
+            "count": {"type": "integer", "minimum": 0},
+            "expected_seq": {"$ref": "#/$defs/Cursor"}
+          },
+          "additionalProperties": false,
+          "required": ["action", "session_id", "count", "expected_seq"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {"const": "undo"},
+            "session_id": {"$ref": "#/$defs/Identifier"},
+            "expected_seq": {"$ref": "#/$defs/Cursor"}
+          },
+          "additionalProperties": false,
+          "required": ["action", "session_id", "expected_seq"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {"const": "message_action"},
+            "session_id": {"$ref": "#/$defs/Identifier"},
+            "operation": {"enum": ["delete_round", "rewind_round"]},
+            "index": {"type": "integer", "minimum": 0},
+            "message_version": {"type": "string", "minLength": 1}
+          },
+          "additionalProperties": false,
+          "required": ["action", "session_id", "operation", "index", "message_version"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {"const": "interject"},
+            "session_id": {"$ref": "#/$defs/Identifier"},
+            "request_id": {"$ref": "#/$defs/Identifier"},
+            "turn_id": {"$ref": "#/$defs/Identifier"},
+            "text": {"type": "string"}
+          },
+          "additionalProperties": false,
+          "required": ["action", "session_id", "request_id", "turn_id", "text"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {"const": "withdraw"},
+            "session_id": {"$ref": "#/$defs/Identifier"},
+            "request_id": {"$ref": "#/$defs/Identifier"},
+            "turn_id": {"$ref": "#/$defs/Identifier"},
+            "text": {"type": "string"}
+          },
+          "additionalProperties": false,
+          "required": ["action", "session_id", "request_id", "turn_id", "text"]
+        }
+      ]
+    },
+    "StateQuery": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {"query": {"const": "snapshot"}, "session_id": {"$ref": "#/$defs/Identifier"}},
+          "additionalProperties": false,
+          "required": ["session_id"]
+        },
+        {
+          "type": "object",
+          "properties": {"query": {"enum": ["protocol", "sessions"]}},
+          "additionalProperties": false,
+          "required": ["query"]
+        },
+        {
+          "type": "object",
+          "properties": {"query": {"const": "options"}, "provider": {"type": "string"}},
+          "additionalProperties": false,
+          "required": ["query"]
+        },
+        {
+          "type": "object",
+          "properties": {"query": {"enum": ["status", "excerpt"]}, "session_id": {"$ref": "#/$defs/Identifier"}},
+          "additionalProperties": false,
+          "required": ["query", "session_id"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "query": {"const": "chat"},
+            "session_id": {"$ref": "#/$defs/Identifier"},
+            "chat_tail": {"type": "integer", "minimum": 1, "maximum": 120},
+            "chat_before": {"oneOf": [{"type": "integer", "minimum": 0, "maximum": 999999999}, {"const": null}]},
+            "chat_version": {"type": "string"}
+          },
+          "additionalProperties": false,
+          "required": ["query", "session_id"]
+        }
+      ]
+    },
+    "EventQuery": {
+      "type": "object",
+      "properties": {
+        "session_id": {"$ref": "#/$defs/Identifier"},
+        "after": {"$ref": "#/$defs/Cursor"},
+        "wait_ms": {"type": "integer", "minimum": 0, "maximum": 25000}
+      },
+      "additionalProperties": false,
+      "required": ["session_id"]
+    },
+    "Request": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "id": {"oneOf": [{"type": "integer"}, {"type": "string", "maxLength": 160}]},
+            "method": {"const": "session.command"},
+            "params": {"$ref": "#/$defs/Command"}
+          },
+          "additionalProperties": false,
+          "required": ["id", "method", "params"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {"oneOf": [{"type": "integer"}, {"type": "string", "maxLength": 160}]},
+            "method": {"const": "session.state"},
+            "params": {"$ref": "#/$defs/StateQuery"}
+          },
+          "additionalProperties": false,
+          "required": ["id", "method", "params"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {"oneOf": [{"type": "integer"}, {"type": "string", "maxLength": 160}]},
+            "method": {"const": "session.events"},
+            "params": {"$ref": "#/$defs/EventQuery"}
+          },
+          "additionalProperties": false,
+          "required": ["id", "method", "params"]
+        }
+      ]
+    },
+    "Protocol": {
+      "type": "object",
+      "properties": {
+        "version": {"const": 1},
+        "commands": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "open",
+              "start",
+              "send",
+              "stop",
+              "answer",
+              "permission",
+              "configure",
+              "clear",
+              "close",
+              "rename",
+              "move",
+              "pin",
+              "branch",
+              "truncate",
+              "undo",
+              "message_action",
+              "interject",
+              "withdraw"
+            ]
+          }
+        },
+        "features": {"type": "array", "items": {"$ref": "#/$defs/Feature"}}
+      },
+      "additionalProperties": false,
+      "required": ["version", "commands", "features"]
+    },
+    "Status": {
+      "type": "object",
+      "properties": {
+        "session_id": {"$ref": "#/$defs/Identifier"},
+        "seq": {"$ref": "#/$defs/Cursor"},
+        "busy": {"type": "boolean"},
+        "running": {"type": "boolean"},
+        "queued": {"type": "integer", "minimum": 0},
+        "request_id": {"type": "string"}
+      },
+      "additionalProperties": false,
+      "required": ["session_id", "seq", "busy", "running", "queued", "request_id"]
+    },
+    "Excerpt": {
+      "type": "object",
+      "properties": {
+        "session_id": {"$ref": "#/$defs/Identifier"},
+        "title": {"type": "string"},
+        "content": {"type": "string"},
+        "content_type": {"const": "text/plain"}
+      },
+      "additionalProperties": false,
+      "required": ["session_id", "title", "content", "content_type"]
+    },
+    "Sessions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "session_id": {"$ref": "#/$defs/Identifier"},
+          "title": {"type": ["string", "null"]},
+          "project": {"type": ["string", "null"]},
+          "saved_at": {"type": ["number", "string", "null"]},
+          "message_count": {"type": ["integer", "null"]}
+        },
+        "additionalProperties": false,
+        "required": ["session_id", "title", "project", "saved_at", "message_count"]
+      }
+    },
+    "Options": {
+      "type": "object",
+      "properties": {
+        "agents": {"type": "array", "items": {"type": "string"}},
+        "projects": {"type": "array", "items": {"type": "string"}},
+        "providers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}, "display_name": {"type": "string"}, "provider_name": {"type": "string"}},
+            "additionalProperties": true,
+            "required": ["id", "display_name", "provider_name"]
+          }
+        },
+        "models": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {"name": {"type": "string"}, "is_current": {"type": "boolean"}},
+            "additionalProperties": true,
+            "required": ["name", "is_current"]
+          }
+        }
+      },
+      "additionalProperties": true,
+      "required": ["agents", "projects", "providers", "models"]
+    },
+    "ChatPage": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "chat_page": {"const": true},
+            "session_id": {"$ref": "#/$defs/Identifier"},
+            "name": {"type": "string"},
+            "message_version": {"type": "string"},
+            "messages_unchanged": {"const": true}
+          },
+          "additionalProperties": false,
+          "required": ["chat_page", "session_id", "name", "message_version", "messages_unchanged"]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "chat_page": {"const": true},
+            "session_id": {"$ref": "#/$defs/Identifier"},
+            "name": {"type": "string"},
+            "message_version": {"type": "string"},
+            "total": {"type": "integer", "minimum": 0},
+            "offset": {"type": "integer", "minimum": 0},
+            "messages": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "role": {"enum": ["user", "assistant"]},
+                  "content": {"type": "string"},
+                  "index": {"type": "integer", "minimum": 0}
+                },
+                "additionalProperties": false,
+                "required": ["role", "content", "index"]
+              }
+            }
+          },
+          "additionalProperties": false,
+          "required": ["chat_page", "session_id", "name", "message_version", "total", "offset", "messages"]
+        }
+      ]
+    },
+    "Snapshot": {
+      "type": "object",
+      "properties": {
+        "session_id": {"$ref": "#/$defs/Identifier"},
+        "seq": {"$ref": "#/$defs/Cursor"},
+        "busy": {"type": "boolean"},
+        "running": {"type": "boolean"},
+        "queued": {"type": "integer", "minimum": 0},
+        "request_id": {"type": "string"},
+        "title": {"type": "string"},
+        "project": {"type": "string"},
+        "agent": {"type": "string"},
+        "message_count": {"type": "integer", "minimum": 0},
+        "model_name": {"type": "string"},
+        "config_id": {"type": "string"},
+        "usage": {
+          "type": "object",
+          "properties": {
+            "prompt_tokens": {"type": "integer", "minimum": 0},
+            "used_tokens": {"type": "integer", "minimum": 0},
+            "from_api": {"type": ["boolean", "null"]}
+          },
+          "additionalProperties": true
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {"role": {"type": "string"}, "content": {}, "reasoning_content": {"type": "string"}},
+            "additionalProperties": true,
+            "required": ["role"]
+          }
+        },
+        "stream": {
+          "type": "object",
+          "properties": {"text": {"type": "string"}, "reasoning": {"type": "string"}},
+          "additionalProperties": true
+        },
+        "pending": {
+          "oneOf": [
+            {"const": null},
+            {
+              "type": "object",
+              "properties": {"type": {"type": "string"}, "call_id": {"type": "string"}},
+              "additionalProperties": true,
+              "required": ["type"]
+            }
+          ]
+        },
+        "subagent_mail": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {"before_index": {"type": "integer", "minimum": 0}},
+            "additionalProperties": true,
+            "required": ["before_index"]
+          }
+        }
+      },
+      "additionalProperties": true,
+      "required": [
+        "session_id",
+        "seq",
+        "busy",
+        "running",
+        "queued",
+        "request_id",
+        "title",
+        "project",
+        "agent",
+        "message_count",
+        "model_name",
+        "config_id",
+        "messages",
+        "stream",
+        "pending",
+        "subagent_mail"
+      ]
+    },
+    "Event": {
+      "type": "object",
+      "properties": {
+        "session_id": {"$ref": "#/$defs/Identifier"},
+        "seq": {"$ref": "#/$defs/Cursor"},
+        "type": {"type": "string", "minLength": 1, "not": {"const": "snapshot"}},
+        "ts": {"type": "number"},
+        "request_id": {"type": "string"},
+        "text": {"type": "string"},
+        "call_id": {"type": "string"},
+        "ok": {"type": "boolean"}
+      },
+      "additionalProperties": true,
+      "required": ["session_id", "seq", "type", "ts"],
+      "allOf": [
+        {"if": {"properties": {"type": {"enum": ["stream_chunk", "reasoning"]}}}, "then": {"required": ["text"]}},
+        {
+          "if": {"properties": {"type": {"enum": ["permission_requested", "question_requested"]}}},
+          "then": {"required": ["request_id", "call_id"]}
+        }
+      ]
+    },
+    "EventBatch": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {"events": {"type": "array", "items": {"$ref": "#/$defs/Event"}}, "resync": {"const": false}},
+          "additionalProperties": false,
+          "required": ["events", "resync"]
+        },
+        {
+          "type": "object",
+          "properties": {"events": {"type": "array", "items": {"$ref": "#/$defs/Event"}, "maxItems": 0}, "resync": {"const": true}},
+          "additionalProperties": false,
+          "required": ["events", "resync"]
+        }
+      ]
+    },
+    "SnapshotEvent": {
+      "type": "object",
+      "properties": {
+        "type": {"const": "snapshot"},
+        "session_id": {"$ref": "#/$defs/Identifier"},
+        "seq": {"$ref": "#/$defs/Cursor"},
+        "snapshot": {"$ref": "#/$defs/Snapshot"}
+      },
+      "additionalProperties": false,
+      "required": ["type", "session_id", "seq", "snapshot"]
+    }
+  }
+}

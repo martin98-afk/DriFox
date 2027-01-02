@@ -69,6 +69,7 @@ def _worker():
                     svc.publish(sid, ev.RUN_FINISHED, dict(request_id=rid, ok=False))
                 else:
                     svc.stop(sid)
+            svc.publish(sid, ev.QUESTION_REQUESTED, dict(call_id="ask", question="本地测试", request_id=rid))
             return dict(
                 pid=os.getpid(),
                 turns=turns,
@@ -166,6 +167,7 @@ def _desktop():
         keys = [desktop.command("", "attach", scope_id=scope) for scope in ("A", "B")]
         key = keys[0]
         desktop.command(key, "initialize", workdir=str(Path.home()))
+        desktop.command(keys[1], "initialize", workdir=str(Path.home()))
         session = desktop.command(key, "create_session", trigger_hook=False)
         desktop.command(key, "select", session.session_id, session)
         events = []
@@ -184,6 +186,17 @@ def _desktop():
         assert not teams().is_team_member(session.session_id)
         report_member_activity(session.session_id, "thinking")
         first = step(1)
+        sid = session.session_id
+        request = desktop.state(key, "pending_interaction", session_id=sid)
+        assert request["request_id"] == first["turns"]["completed"][0] and request["call_id"] == "ask"
+        assert not desktop.state(keys[1], "pending_interaction", session_id=sid)
+        target = dict(session_id=sid, call_id="ask", request_id=request["request_id"], text="测试")
+        for token, decision, rid in (
+            (keys[1], "answer", request["request_id"]), (key, "answer", "old"), (key, "allow", request["request_id"])
+        ):
+            result = desktop.command(token, "respond_interaction", decision=decision, **dict(target, request_id=rid))
+            assert result == {"accepted": False}
+        assert desktop.state(key, "pending_interaction", session_id=sid) == request
         assert not teams().get_running_tasks(session.session_id)
         report_member_activity(session.session_id, "idle")
         assert first["pid"] == hub.process.pid != os.getpid()

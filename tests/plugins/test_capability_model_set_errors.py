@@ -90,6 +90,19 @@ def test_model_set_missing_resolver(qapp):
     assert result["error"] == "not_found"
 
 
+def test_model_set_does_not_forward_resolver_exception(qapp):
+    host = _Host()
+
+    def fail(*args):
+        raise ValueError("synthetic-private-config")
+
+    host._resolve_history_model_target = fail
+    result = _pool(host)["model.set"](model="demo")
+    assert result["error"] == "not_found"
+    assert "synthetic-private-config" not in repr(result)
+    assert host.btn_refreshed == 0
+
+
 def test_stream_errors_subscribes_and_receives(qapp):
     be = _Backend()
     host = _Host(backend=be)

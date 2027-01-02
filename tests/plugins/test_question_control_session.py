@@ -12,6 +12,22 @@ from plugins.qt_frontend.capabilities import ui_core
 from drifox_zero.capabilities.registry import CapabilityRegistry
 
 
+def _bind_interactions(win, pending):
+    backend = win.backend
+    backend.selected_session_id = win._current_session_id
+    backend.owns_session = lambda sid: sid in ("sess-a", "sess-bg")
+
+    def read(*, session_id):
+        if session_id == "sess-bg" and pending:
+            return dict(pending, request_id="r", session_id=session_id)
+        if session_id == "sess-a" and getattr(win, "_manual_permission_id", ""):
+            return dict(type="permission_requested", call_id="same", request_id="manual", session_id=session_id)
+        return {}
+
+    backend.pending_interaction = read
+    backend.respond_interaction = Mock(return_value={"accepted": True})
+
+
 def _make_pool(monkeypatch, *, current_session="sess-a", card_id="", pending=None):
     session_a = SimpleNamespace(session_id="sess-a")
     session_bg = SimpleNamespace(session_id="sess-bg")
@@ -37,15 +53,17 @@ def _make_pool(monkeypatch, *, current_session="sess-a", card_id="", pending=Non
     monkeypatch.setattr(ui_core, "_resolve_window_by_id", lambda wid: win if wid == "w1" else None)
     registry = CapabilityRegistry()
     ctx = SimpleNamespace(plugin="system-question", registry=registry)
+    _bind_interactions(win, pending)
     pool = {"question.control": ui_core._question_control(win, ctx)}
     return pool, win
 
 
 def test_background_snapshot_routes_by_session(monkeypatch):
-    pool, win = _make_pool(monkeypatch)
+    pool, win = _make_pool(monkeypatch, pending=dict(type="question_requested", call_id="q-bg"))
     snap = pool["question.control"]["snapshot"](window_id="w1", session_id="sess-bg")
     assert snap["tool_call_id"] == "q-bg"
-    win.question_control_snapshot.assert_called_once_with("sess-bg")
+    win.question_control_snapshot.assert_not_called()
+    assert snap["request_id"] == "r"
 
 
 def test_background_answer_requires_matching_pending_call_id(monkeypatch):
@@ -53,10 +71,12 @@ def test_background_answer_requires_matching_pending_call_id(monkeypatch):
     pool, win = _make_pool(monkeypatch, pending=pending)
     api = pool["question.control"]
     assert api["answer"]("跳过", window_id="w1", session_id="sess-bg", call_id="wrong") is False
-    assert win.question_control_answer.call_count == 0
+    win.backend.respond_interaction.assert_not_called()
 
     assert api["answer"]("跳过", window_id="w1", session_id="sess-bg", call_id="q-bg") is True
-    win.question_control_answer.assert_called_once_with("跳过", session_id="sess-bg")
+    win.backend.respond_interaction.assert_called_once_with(
+        text="跳过", decision="answer", interaction_seq=None, session_id="sess-bg", request_id="r", call_id="q-bg"
+    )
 
 
 def test_countdown_only_drives_visible_card_of_matching_session(monkeypatch):
@@ -66,7 +86,7 @@ def test_countdown_only_drives_visible_card_of_matching_session(monkeypatch):
     win.question_control_countdown.assert_not_called()
 
     win._current_session_id = "sess-bg"
-    win.backend._ui_session_id = "sess-bg"
+    win.backend.selected_session_id = "sess-bg"
     win._question_tool_call_id = "q-bg"
     assert api["countdown"](30, session_id="sess-bg") is True
     win.question_control_countdown.assert_called_once_with(30)
@@ -146,6 +166,10 @@ def test_timeout_controller_fires_for_background_session(monkeypatch):
         "plugin.config.read": lambda key, default=None: values.get(key, default),
     }
 
+    _bind_interactions(win, pending)
+    backend.respond_interaction.side_effect = lambda **kw: {
+        "accepted": _provide_answer(kw["text"], kw["session_id"])
+    }
     ctrl = mod.QuestionTimeoutController.__new__(mod.QuestionTimeoutController)
     ctrl._sessions = {}
     ctrl._subscribed_windows = {"w1": {"pool": pool, "api": pool["question.control"], "callback": lambda *a: None}}
@@ -192,7 +216,9 @@ def test_repeated_call_id_cannot_act_on_another_sessions_card(monkeypatch):
     pending = {"type": "question_requested", "call_id": "same"}
     pool, win = _make_pool(monkeypatch, pending=pending, card_id="same")
     assert pool["question.control"]["answer"]("回复", window_id="w1", session_id="sess-bg", call_id="same")
-    win.question_control_answer.assert_called_once_with("回复", session_id="sess-bg")
+    win.backend.respond_interaction.assert_called_once_with(
+        text="回复", decision="answer", interaction_seq=None, session_id="sess-bg", request_id="r", call_id="same"
+    )
     win._manual_permission_id = win._pending_permission_id = "same"
     win._pending_permission_tool = {"tool_name": "demo"}
     permissions = ui_core._permission_control(win)

@@ -28,6 +28,7 @@ from weakref import WeakValueDictionary
 import orjson as json
 from loguru import logger
 from ..dependencies import dispatch
+from .project_operations import ProjectOperations
 
 from ..dependencies import engine_messages
 from ..dependencies import base_tokens
@@ -505,7 +506,7 @@ def frontend_reference_rows(storage, limit):
     return items
 
 
-class HistoryManager:
+class HistoryManager(ProjectOperations):
     """
     会话历史管理器（全局单例，跨窗口共享）
 

@@ -3142,11 +3142,18 @@ class ChatBackend:
         # 活动流按会话归属发布：后台会话也进全局总线，不依赖 UI 绑定与切会话。
         self._publish_conversation_activity(name, args, sid)
 
-    def _deliver_permission_decision(self, tool_call_id: str, approved: bool, deliver: Callable, session_id="") -> bool:
+    def _deliver_permission_decision(
+        self, tool_call_id: str, approved: bool, deliver: Callable, session_id="", request_id=""
+    ) -> bool:
         """先固定交互归属。引擎被唤醒后，当前窗口、回合和审批计时器都可能已经换代。"""
         sid = session_id or self._ui_session_id or self._service_session_id()
         snapshot = self.session_snapshot(sid)
         pending = snapshot.get("pending") or {}
+        if request_id and (
+            snapshot.get("request_id") != request_id or snapshot.get("session_id") != sid
+            or not snapshot.get("running") or not pending
+        ):
+            return False
         if pending and (pending.get("type") != ev.PERMISSION_REQUESTED or pending.get("call_id") != tool_call_id):
             return False
         approval = getattr(self, "_session_approvals", {}).get(sid)
@@ -3665,7 +3672,8 @@ class ChatBackend:
         )
 
     def decide_tool_permission(
-        self, tool_call_id: str, decision: str, remember: str = "", reason: str = "", *, session_id: str = ""
+        self, tool_call_id: str, decision: str, remember: str = "", reason: str = "", *,
+        session_id: str = "", request_id: str = "",
     ) -> bool:
         """结构化审批决策回传（见 ChatEngine.decide_tool_permission）
 
@@ -3683,6 +3691,7 @@ class ChatBackend:
             decision == "allow",
             lambda: engine.decide_tool_permission(tool_call_id, decision, remember, reason),
             session_id,
+            request_id,
         )
 
     def _engine_for_session(self, session_id: str):
@@ -3693,13 +3702,18 @@ class ChatBackend:
         runner = self._session_runners.get(sid)
         return getattr(runner, "engine", None) if runner is not None else None
 
-    def provide_question_answer(self, answer: str, session_id: str = "", *, call_id: str = ""):
+    def provide_question_answer(self, answer: str, session_id: str = "", *, call_id: str = "", request_id: str = ""):
         """定向回答会话提问，带问题编号的旧卡片不能回答之后的新问题。"""
         sid = str(session_id or "")
         publish_sid = sid or self._ui_session_id or self._service_session_id()
         snapshot = self.session_snapshot(publish_sid)
         pending = snapshot.get("pending") or {}
         question = pending.get("call_id") if pending.get("type") == ev.QUESTION_REQUESTED else None
+        if request_id and (
+            snapshot.get("request_id") != request_id or snapshot.get("session_id") != sid
+            or not snapshot.get("running") or not call_id
+        ):
+            return False
         if call_id and question != call_id:
             return False
         if sid:

@@ -224,7 +224,7 @@ def test_ai_failure_submits_skip_text(monkeypatch):
     # 让后台线程的模型调用直接返回空（模拟失败）
     monkeypatch.setattr(mod.QuestionTimeoutController, "_ask_model", staticmethod(lambda *a, **k: ""))
     # 同步跑：直接调用结果落点，绕过线程调度
-    ctx.ctrl._on_ai_result("w1", "")
+    ctx.ctrl._on_ai_result(("w1", None, "q1", None), "")
     answers = [args[0] for name, args, _kw in api.calls if name == "answer"]
     assert answers and "已跳过" in answers[0]
 
@@ -479,3 +479,12 @@ def test_duplicate_asked_during_pause_keeps_frozen_remaining():
     assert session.deadline is None
     assert session.paused_left == frozen
     assert not any(name == "countdown" for name, _a, _k in api.calls)
+
+
+def test_late_answer_does_not_target_reused_question():
+    ctx = _Controller(_load_timeout_module(), action="ai")
+    session, api = ctx.open_question(snapshot=dict(tool_call_id="q", request_id="new", interaction_seq=7))
+    session.tool_call_id = "q"
+    for old in (("w1", "old", "q", 7), ("w1", "new", "q", 6)):
+        ctx.ctrl._on_ai_result(old, "过期")
+    assert not any(name == "answer" for name, *_ in api.calls)

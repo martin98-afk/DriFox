@@ -199,8 +199,7 @@ class PluginHubPage(WebUIPage):
                 labels.append(label)
         return labels
 
-    def _payload(self) -> dict:
-        api = self._api()
+    def _entry_rows(self, api: dict, grouped: dict | None) -> list[dict]:
         catalog = self._catalog(api)
         descriptions: dict[str, str] = {}
         places_by_plugin: dict[str, list[str]] = {}
@@ -211,7 +210,6 @@ class PluginHubPage(WebUIPage):
                 descriptions[name] = str(item.get("description") or "")
         rows = []
         covered: set[str] = set()
-        grouped = self._grouped(api)
         for entry in self._entries(grouped, include_market=True):
             key = str(entry.get("key") or "")
             if not key or key == _CARD_ID:
@@ -249,14 +247,8 @@ class PluginHubPage(WebUIPage):
             layout = bool(item.get("direct_ui")) or any(
                 isinstance(place, dict) and place.get("kind") == "layout" for place in places
             )
-            command = next(
-                (
-                    str(place.get("key") or "")
-                    for place in places
-                    if isinstance(place, dict) and place.get("kind") == "command"
-                ),
-                "",
-            )
+            commands = item.get("layout_commands") or ()
+            command = commands[0] if commands and not badge_text else ""
             kind = "layout" if layout else "plugin"
             rows.append(
                 {
@@ -273,6 +265,12 @@ class PluginHubPage(WebUIPage):
                     "places": places_by_plugin.get(name, []),
                 }
             )
+        return rows
+
+    def _payload(self) -> dict:
+        api = self._api()
+        grouped = self._grouped(api)
+        rows = self._entry_rows(api, grouped)
         icons = {}
         for row in rows:
             plugin = row["plugin"]
@@ -414,6 +412,14 @@ class PluginHubPage(WebUIPage):
         if track.interruption or track.restored:
             return {"ok": True, "brief": track.brief}
         return {"ok": True, "message": track.progress or "从聊天框发送后，预览会自动打开"}
+
+    @staticmethod
+    def prepare_install(session):
+        # 仅从原生试用面板调用，绝不暴露为 Web RPC。
+        factory = caps_for("plugin.trial", plugin=_PLUGIN, surface="ui")
+        if not callable(factory):
+            raise PermissionError("插件试制能力不可用")
+        return factory(review=session)
 
     def rpc_trial(self, track_id: str, announced: bool = False) -> dict:
         track = self._track
@@ -644,13 +650,6 @@ class PluginHubPage(WebUIPage):
     def _open_entry(self, action: str, key: str, kind: str, *args: str) -> dict:
         api = self._api()
         dispatch = api.get(action)
-        if kind == "layout":
-            # 直接改界面类：key 是插件的显式 UI 命令名，由能力池执行对应动作。
-            if action != "activate" or not key or not callable(dispatch):
-                return {"ok": False}
-            if not dispatch("layout", key):
-                return {"ok": False}
-            return self.rpc_close()
         entry = self._find_entry(api, key, kind, include_market=action == "activate")
         if not entry or not callable(dispatch):
             return {"ok": False}
@@ -668,7 +667,20 @@ class PluginHubPage(WebUIPage):
             return {"ok": False}
         return self.rpc_close()
 
-    def rpc_activate(self, key: str = "", kind: str = "") -> dict:
+    def rpc_activate(self, key: str = "", kind: str = "", plugin: str = "") -> dict:
+        if kind == "layout":
+            # 位置说明不是可执行命令。点击时重新核对当前显示的插件与命令归属。
+            api = self._api()
+            grouped = self._grouped(api)
+            activate = api.get("activate")
+            if not plugin or not key or grouped is None or not callable(activate):
+                return {"ok": False}
+            if not any(
+                row["kind"] == "layout" and row["plugin"] == plugin and row["key"] == key
+                for row in self._entry_rows(api, grouped)
+            ):
+                return {"ok": False}
+            return self.rpc_close() if activate(kind, key) else {"ok": False}
         return self._open_entry("activate", key, kind)
 
     def rpc_popout(self, key: str = "", kind: str = "") -> dict:

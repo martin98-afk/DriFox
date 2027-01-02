@@ -94,7 +94,7 @@ def leave(backend, sid, expected, *, disband=False, dirty=False, worktree_path="
     if sid in latest["busy"] or (disband and latest["busy"]):
         raise ValueError("仍有成员在处理任务，请稍后重试。")
     if disband and any(expected.get(k) is not None and latest[k] != expected[k] for k in ("task_version", "retry")):
-        raise ValueError("团队任务已变化，请重新确认。")
+        raise ValueError("任务或待处理来信已变化，请重新确认。")
     history = backend.history_manager
     if dirty and not current.is_temp and current.messages:
         header = history.get_session_header(sid) or {}
@@ -123,11 +123,12 @@ def leave(backend, sid, expected, *, disband=False, dirty=False, worktree_path="
         backend.switch_agent(agent)
     backend.set_current_agent(agent)
     members = manager.get_members(run_id=run)
-    leader = manager.get_leader_window_id(run_id=run)
+    from .team_restore import successor
+
     remaining = [m["window_id"] for m in members if m.get("window_id") != sid]
     return {
         "agent": agent,
         "members": remaining,
-        "target": leader if leader in remaining else (remaining[0] if remaining else ""),
+        "target": successor(manager, run, sid),
         "left": targets,
     }

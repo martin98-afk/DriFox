@@ -435,7 +435,7 @@ class TrialPanel(QWidget):
         self.edit.clicked.connect(self.revise)
         self.like.clicked.connect(self.favorite)
         self.install.clicked.connect(self.review)
-        self.reviewing = False
+        self._confirm_install = None
         self.refresh_style()
         self.hide()
 
@@ -657,7 +657,7 @@ class TrialPanel(QWidget):
         track.waiting = pending
         track.failed = False
         self.error = ""
-        self.reviewing = False
+        self._confirm_install = None
         self.retry.setText("重载")
         self.retry.hide()
         self.toolbar.hide()
@@ -984,6 +984,10 @@ class TrialPanel(QWidget):
             self._suppress_leave_signal = False
         self.hub.run_js("studio.revise()")
 
+    @property
+    def reviewing(self) -> bool:
+        return self._confirm_install is not None
+
     def review(self):
         if self.track is None:
             return
@@ -1001,7 +1005,12 @@ class TrialPanel(QWidget):
                 self.notice.setText("已安装，请从插件列表打开。")
             return
         if not self.reviewing:
-            self.reviewing = True
+            try:
+                self._confirm_install = self.hub.prepare_install(session)
+            except Exception as exc:
+                self.notice.setText(f"无法确认安装\n{exc}")
+                self.notice.show()
+                return
             self.feedback.hide()
             self.feedback.toggle(False)
             self.choice_panel.hide()
@@ -1024,9 +1033,10 @@ class TrialPanel(QWidget):
             self.edit.setText("取消")
             self.like.hide()
             return
+        confirm = self._confirm_install
         self.cancel_review()
         try:
-            session.install()
+            confirm(session)
             self.track.live = False
             self._watch.stop()
             self.track.save()
@@ -1057,7 +1067,7 @@ class TrialPanel(QWidget):
     def cancel_review(self):
         if self.track is None:
             return
-        self.reviewing = False
+        self._confirm_install = None
         if self.track.session.ready and self.track.session.ready.choice:
             self.render_choices()
         self.notice.setToolTip("")

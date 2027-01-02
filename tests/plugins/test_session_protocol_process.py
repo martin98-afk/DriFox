@@ -12,16 +12,32 @@ from pathlib import Path
 def _public(registry, dispatch):
     from importlib import import_module
 
+    from jsonschema import Draft202012Validator
+
     root = registry.build_pool(plugin="frontend-gateway", surface="ui", host=None)
     ids = ("session.command", "session.state", "session.events")
     pool = root.branch(*ids)
     other = root.branch(*ids)
     bridge = import_module("plugins.frontend-gateway.services.protocol").Bridge(pool)
 
-    def call(method, **params):
-        return bridge._invoke("session." + method, params)
+    schema = Path(__file__).resolve().parents[2] / "plugins/frontend-gateway/session-v1.schema.json"
+    contract = Draft202012Validator(json.loads(schema.read_text(encoding="utf-8")))
 
-    assert "truncate" in call("state", query="protocol")["commands"]
+    def validate(name, value):
+        contract.evolve(schema={"$ref": f"#/$defs/{name}"}).validate(value)
+
+    def call(method, **params):
+        result = bridge._invoke("session." + method, params)
+        contract.validate({"id": 1, "method": "session." + method, "params": params})
+        if method == "state":
+            query = params.get("query", "snapshot")
+            validate("ChatPage" if query == "chat" else query.capitalize(), result)
+        return result
+
+    protocol = call("state", query="protocol")
+    expected = contract.schema["$defs"]["Protocol"]["properties"]["commands"]["items"]["enum"]
+    assert set(protocol["commands"]) == set(expected)
+    assert set(protocol["features"]) == set(contract.schema["$defs"]["Feature"]["enum"])
     sid = call("command", action="open", title="第一轮")["session_id"]
 
     def command(action, **params):
@@ -31,6 +47,8 @@ def _public(registry, dispatch):
         return call("state", session_id=sid, query=query)
 
     assert read("status")["seq"] == 0
+    assert "providers" in call("state", query="options")
+    assert read("excerpt")["session_id"] == sid
     try:
         other["session.state"](sid)
     except PermissionError:
@@ -41,7 +59,9 @@ def _public(registry, dispatch):
     assert command("rename", title="新名称")["accepted"]
     feed = call("events", session_id=sid)
     assert dispatch.wait_for(lambda: feed.latest > 0, 3000)
-    assert feed.read(0)["events"][-1]["action"] == "rename"
+    batch = feed.read(0)
+    validate("EventBatch", batch)
+    assert batch["events"][-1]["action"] == "rename"
     assert read()["title"] == "新名称"
     assert command("pin", pinned=True)["accepted"]
     options = dict(text="请读附件", attachments=[{"type": "text", "data": "附件正文"}], request_id="first")
@@ -62,6 +82,7 @@ def _public(registry, dispatch):
     assert dispatch.wait_for(lambda: any(m.get("_partial") for m in store().get_full_messages(sid)), 6000)
     assert dispatch.wait_for(lambda: not read("status")["busy"], 20000), read("status")
     snapshot = read()
+    validate("EventBatch", feed.read(0))
     assert len(snapshot["messages"]) == 2, str(snapshot)[:700]
     assert "附件正文" in str(snapshot["messages"][0])
     stored = store().get_full_messages(sid)

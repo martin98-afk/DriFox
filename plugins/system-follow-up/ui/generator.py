@@ -67,7 +67,7 @@ class Controller(QObject):
         # session_id -> (_Turn | None, str)。空字符串表示无建议或用户已拒绝。
         self._cache = OrderedDict()
         self._prefetch_hits = {}
-        self._leases = {}  # (window_id, session_id) -> dict(key, show)
+        self._leases = {}  # (window_id, session_id) -> dict(key, show, text)
         self._inflight = {}  # _Turn -> dict(cancelled, provisional)
         self._latest_keys = {}  # session_id -> _Turn
         self._run_sids = {}  # session_id -> window_id（正在流式/运行中的会话）
@@ -130,9 +130,7 @@ class Controller(QObject):
         for info in self._inflight.values():
             info["cancelled"].set()
         self._inflight.clear()
-        for wid, _sid in list(self._leases):
-            self._safe_dismiss_area(self._owned_windows().get(wid))
-        self._leases.clear()
+        self._release_suggestions()
 
     def stop(self):
         self._closed = True
@@ -175,10 +173,7 @@ class Controller(QObject):
                 pass
             self._bridge = None
 
-        self._leases.clear()
-        self._prefetch_hits = {}
-        for win in self._owned_windows().values():
-            self._safe_dismiss_area(win)
+        self._release_suggestions()
         self._cache.clear()
         self._prefetch_hits.clear()
 
@@ -355,7 +350,7 @@ class Controller(QObject):
             self._inflight[key]["cancelled"].set()
             self._inflight.pop(key, None)
         for slot in [s for s in self._leases if s[1] == sid]:
-            self._leases.pop(slot, None)
+            self._release_slot(slot)
 
     def _turn_ended(self, event):
         if self._closed or not isinstance(event, dict):
@@ -544,15 +539,10 @@ class Controller(QObject):
         win = self._owned_windows().get(window_id)
         if win is None or str(getattr(win, "_current_session_id", "") or "") != sid:
             return False
-        if getattr(win, "_attachments", None):
+        pool = self._pool(window_id)
+        if pool is None or "input.suggest" not in pool:
             return True
-        area = getattr(win, "input_area", None)
-        if area is not None:
-            try:
-                return bool(area.toPlainText().strip())
-            except RuntimeError, AttributeError:
-                return True
-        return False
+        return not pool["input.suggest"](window_id=window_id, session_id=sid, check_only=True)
 
     def _clear_deferred(self, wid):
         item = self._deferred.pop(wid, None)
@@ -565,8 +555,7 @@ class Controller(QObject):
             return
 
         def changed():
-            win = self._owned_windows().get(wid)
-            if not win or not win.input_area.document().isEmpty():
+            if self._draft_guard_blocks_input(wid, sid):
                 return
             self._clear_deferred(wid)
             QTimer.singleShot(0, resume)
@@ -712,15 +701,14 @@ class Controller(QObject):
                     self._present(wid, sid, allow_draft=True)
 
     # ── UI 展示租约 ──
-    def _safe_dismiss_area(self, win):
-        if win is None:
-            return
-        try:
-            area = getattr(win, "input_area", None)
-        except RuntimeError:
-            return
-        if area is not None and getattr(area, "_suggestion_close", None) is not None:
-            area.dismiss_suggestion()
+    def _release_suggestions(self):
+        for slot in list(self._leases):
+            self._release_slot(slot)
+
+    def _release_slot(self, slot):
+        lease = self._leases.pop(slot, None)
+        if lease:
+            lease["show"]("")
 
     def _present(self, window_id: str, session_id: str, *, allow_draft=False):
         wid = str(window_id or "")
@@ -750,21 +738,15 @@ class Controller(QObject):
             return
 
         slot = (wid, sid)
-        area = getattr(win, "input_area", None)
-        if area is not None and getattr(area, "_suggestion_close", None) is not None:
-            # 同一段缓存已在该输入框展示（含删光草稿后由 input_area 自己恢复）时复用现有租约、不闪烁；
-            # 其余情况先关闭旧租约再挂新的，on_close(dismissed=False) 不会误记为“用户拒绝”。
-            if area._suggestion_candidate == text and area._suggestion_text == text:
-                if slot in self._leases:
-                    self._leases[slot] = {**self._leases[slot], "key": key}
-                return
-            self._safe_dismiss_area(win)
-
-        # 清除本控制器在该窗口残留的其他会话旧引用。
-        for old_slot in [s for s in self._leases if s[0] == wid and s != slot]:
-            self._leases.pop(old_slot, None)
+        lease = self._leases.get(slot)
+        if lease and lease["key"] == key and lease["text"] == text:
+            return
+        for old_slot in [s for s in self._leases if s[0] == wid]:
+            self._release_slot(old_slot)
 
         def on_close(rejected=False, _slot=slot, _sid=sid, _key=key):
+            if self._leases.get(_slot) is not lease:
+                return
             self._leases.pop(_slot, None)
             if rejected and not self._closed:
                 self._remember(_sid, _key, "", rejected=True)
@@ -783,10 +765,11 @@ class Controller(QObject):
             logger.debug(f"[{_PLUGIN}] input.suggest 异常: {exc}")
             return
         if show is None:
-            if not getattr(win, "_attachments", None):
+            if pool["input.suggest"](window_id=wid, session_id=sid, check_only=True, allow_draft=True):
                 self._arm_show_retry(wid, sid, True)
             return
-        self._leases[slot] = {"key": key, "show": show}
+        lease = {"key": key, "show": show, "text": text}
+        self._leases[slot] = lease
         if show(text):
             self._show_retries.pop(slot, None)
             timer = self._show_timers.pop(slot, None)

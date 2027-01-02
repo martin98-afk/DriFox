@@ -2,8 +2,11 @@
 
 from typing import Any, Iterator
 
+from . import presentation
+
 # 只公开能安全穿过 JSON 边界的操作。不要向网页透传服务、任意 Python 方法或令牌。
 _METHODS = {
+    "window.workbench": "open refresh close_tab update_tab collapse_if_auto",
     "team.session": "describe start leave back restore archive enter_member",
     "session.history": "list archived projects message_window search_content team_sessions temp_sessions",
     "session.history.write": "rename set_pinned move_to_project archive restore",
@@ -14,12 +17,16 @@ _METHODS = {
     "ui.dialog": "confirm prompt pick_file pick_dir save_file",
 }
 _DIRECT = {
+    "window.active": "window.active",
+    "window.current": "window.current",
+    "window.list": "window.list",
+    "window.events": "window.events",
+    "window.focus_main": "window.focus_main",
     "model.set": "model.set",
     "plugin.enable": "plugin.enable",
-    "ui.notify": "ui.notify",
+    **{name: name for name in presentation.ACTIONS},
     "ui.clipboard.write": "ui.clipboard.write",
     "ui.url.open": "ui.url.open",
-    "theme.read": "theme.read",
 }
 _ACTIONS = {f"{cap}.{method}": (cap, method) for cap, methods in _METHODS.items() for method in methods.split()}
 _ACTIONS.update({action: (cap, "") for action, cap in _DIRECT.items()})
@@ -139,6 +146,8 @@ def invoke(link, action, params):
     enabled = link.features
     if action == "describe":
         actions = [name for name, (cap, _) in _ACTIONS.items() if cap in enabled]
+        if "ui.post" in actions and not any(channel in enabled for channel in presentation.NOTICES):
+            actions.remove("ui.post")
         if "config.read" in enabled:
             actions.append("settings.list")
             if "config.write" in enabled:
@@ -172,6 +181,12 @@ def invoke(link, action, params):
     cap, method = _ACTIONS.get(action, ("", ""))
     if cap not in enabled:
         raise PermissionError(f"未开放桌面操作 {action}")
+    if cap.startswith("window."):
+        from .frontend_windows import invoke as window_action
+
+        return window_action(link, cap, method, params)
+    if action in presentation.ACTIONS:
+        return presentation.invoke(ready, enabled, link._live, action, params)
     target = ready[cap]
     if not method:
         return target(**params)

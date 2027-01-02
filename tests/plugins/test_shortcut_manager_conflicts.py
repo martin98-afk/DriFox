@@ -9,6 +9,34 @@ import importlib.util
 from pathlib import Path
 
 
+def test_shortcut_directory_through_declared_reader(qapp, monkeypatch):
+    from drifox_zero.capabilities.bootstrap import ensure_registered
+    from drifox_zero.capabilities.registry import CapabilityRegistry
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+    from plugins.session_backend.core.commands.command_manager import CommandManager, CommandType
+
+    ensure_registered("ui")
+    manager = CommandManager()
+    monkeypatch.setattr(CommandManager, "_instance", manager)
+    monkeypatch.setattr(UIPluginRegistry.get_instance(), "get_ui_command_names", lambda: {"a"})
+    for name in ("b", "a", "c"):
+        manager.register(name, CommandType.FUNCTION, description=name)
+    manager.register("a", CommandType.PROMPT, description="prompt", prompt_text="synthetic-private")
+    pool = CapabilityRegistry.get_instance().build_pool(
+        surface="ui", plugin="shortcut-manager", host=None, declared={"command.read"}
+    )
+    cards = _load_cards()
+    monkeypatch.setattr(cards, "_caps", pool.get)
+    rows = cards._load_all_items()
+    assert [row["name"] for row in rows] == ["b", "c", "a"]
+    assert rows[-1]["subtype"] == "ui_plugin"
+    rows[-1]["name"] = "changed"
+    api = pool["command.read"]()
+    assert len(api["all"]()) == 4 and "synthetic-private" not in repr(api["all"]())
+    assert api["bindings"]()[-1]["name"] == "a"
+    assert "command.reload" not in pool and "reload" not in api and "execute" not in api
+
+
 def _load_cards():
     """按文件路径加载插件模块（插件目录不在包搜索路径内）"""
     path = Path(__file__).resolve().parents[2] / "plugins" / "shortcut-manager" / "ui" / "cards.py"
@@ -307,8 +335,10 @@ def test_confirmed_transfer_updates_markdown_and_ui_once(qtbot, monkeypatch, tmp
     path.write_bytes(b"---\r\nshortcut: Ctrl+K\r\ntype: function\r\n---\r\nbody\n")
     config = tmp_path / "shortcuts.json"
     config.write_bytes(b'{"before":"Ctrl+K", "other":"F9"}')
-    monkeypatch.setattr(registry, "_shortcuts_cache", None)
-    monkeypatch.setattr(registry, "_get_ui_shortcuts_file", lambda: config)
+    from plugins.session_backend.core.commands import shortcuts as shortcut_store
+
+    monkeypatch.setattr(shortcut_store, "_shortcuts_cache", None)
+    monkeypatch.setattr(shortcut_store, "_get_ui_shortcuts_file", lambda: config)
     monkeypatch.setattr(cards, "_get_user_custom_cmd_dir", lambda: folder)
     monkeypatch.setattr(cards, "_ensure_user_custom_plugin", lambda: None)
     monkeypatch.setattr(cards, "_is_ui_plugin_command", lambda name: name != "local")

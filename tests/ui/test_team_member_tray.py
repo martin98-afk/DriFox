@@ -485,6 +485,11 @@ def test_team_dialog_draft_return_and_exit(
         run = team_manager.get_member_run_id(leader)
         assert leader == team_manager.get_leader_window_id(run_id=run) and run
         assert team_manager.origin_session(run) == sid
+        # 置顶的占位应作为普通会话保留。无正文且未置顶的成员应随离队清理。
+        blank = next(mid for mid in ids if mid != leader)
+        for mid in ids:
+            if mid != blank:
+                assert view.history_manager.set_session_pinned(mid, True)
         assert box.toPlainText() == (text if carry else "")
         assert box.session_references(text) == (refs if carry else [])
         assert view._input_draft_refs.get(sid, []) == ([] if carry else refs)
@@ -560,6 +565,9 @@ def test_team_dialog_draft_return_and_exit(
         assert view._tool_permission_controller.get_active_agent_name() is None
         for mid in ids:
             rec = view.history_manager.get_session_by_session_id(mid)
+            if mid == blank:
+                assert rec is None
+                continue
             assert (
                 rec
                 and not rec.get("team_run_id")

@@ -35,6 +35,9 @@ def _project(tmp_path):
         _switch_to_worktree=Mock(),
         _on_working_dir_changed=Mock(),
     )
+    from plugins.storage_backend.utils.project_operations import ProjectOperations
+
+    host.history_manager = ProjectOperations()
     host._replace_additional_workspace = OpenAIChatToolWindow._replace_additional_workspace.__get__(host)
     ctx = dict(project_root=paths[0], project_name="demo", backend=host.backend, main_widget=host)
     return paths, host, ctx
@@ -89,6 +92,11 @@ def test_file_tree_reveal_switch_and_unbind(qtbot, tmp_path):
 
 
 def test_worktree_page_only_updates_selected_binding(qtbot, tmp_path, monkeypatch):
+    from plugins.storage_backend.utils import project_operations
+
+    monkeypatch.setattr(
+        project_operations, "active", lambda: SimpleNamespace(project_workdir=host.backend.memory_manager._workdir_repo)
+    )
     paths, host, ctx = _project(tmp_path)
     module = import_module("plugins.worktree-manager.ui.worktree_page")
     monkeypatch.setattr(module, "_PAGE_POOL", Mock())
@@ -116,7 +124,12 @@ def test_worktree_page_only_updates_selected_binding(qtbot, tmp_path, monkeypatc
 
 
 def test_menu_switch_in_nested_additional_repo(qtbot, tmp_path, monkeypatch):
+    from plugins.storage_backend.utils import project_operations
+
     paths, host, _ = _project(tmp_path)
+    monkeypatch.setattr(
+        project_operations, "active", lambda: SimpleNamespace(project_workdir=host.backend.memory_manager._workdir_repo)
+    )
     module = import_module("plugins.worktree-manager.ui.branch_menu")
     repo = paths[1]
     child = os.path.join(repo, ".worktrees", "dev")

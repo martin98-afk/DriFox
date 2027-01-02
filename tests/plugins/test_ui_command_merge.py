@@ -19,6 +19,8 @@ from pathlib import Path
 
 import pytest
 
+from plugins.session_backend.core.commands import shortcuts as shortcut_store
+
 
 @pytest.fixture()
 def isolated_app_data(monkeypatch):
@@ -26,11 +28,10 @@ def isolated_app_data(monkeypatch):
     import plugins.foundation.utils.app_paths as U
 
     monkeypatch.setattr(U, "get_app_data_dir", lambda: tmp)
-    from plugins.qt_frontend import ui_plugin_registry as R
 
-    R._shortcuts_cache = None
+    shortcut_store._shortcuts_cache = None
     yield tmp
-    R._shortcuts_cache = None
+    shortcut_store._shortcuts_cache = None
 
 
 @pytest.fixture()
@@ -181,7 +182,7 @@ def test_conflict_clear_suppresses_default_until_restore(isolated_app_data, clea
         name="cmd", command_type=CommandType.FUNCTION, description="旧命令", shortcut="F6", source="plugin:demo"
     )
     assert registry.update_ui_command_shortcuts({"cmd": "", "other": "F6"})
-    registry._shortcuts_cache = None
+    shortcut_store._shortcuts_cache = None
     clean_registry.register_ui_command(
         name="cmd", description="同源入口", handler=lambda _: None, owner="demo", override_external=False
     )

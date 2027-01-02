@@ -9,8 +9,7 @@ from typing import Any, Dict, List, Optional
 
 from loguru import logger
 from PyQt5 import sip
-from PyQt5.QtCore import Qt, QTimer, QUrl
-from PyQt5.QtGui import QDesktopServices
+from PyQt5.QtCore import Qt, QTimer
 
 from ...dependencies import engine_messages, history_edits
 from ...qt.info_bar import InfoBar, InfoBarPosition
@@ -1137,15 +1136,19 @@ class MessageActionsMixin(ConversationHost):
         if not raw:
             return
         try:
-            target = Path(os.path.expandvars(raw)).expanduser()
-            if not target.is_absolute():
-                workdir = ""
-                try:
-                    if self.backend is not None and self.backend.tool_resources is not None:
-                        workdir = self.backend.tool_resources.get_workdir() or ""
-                except Exception:
-                    workdir = ""
-                target = (Path(workdir) if workdir else Path.cwd()) / target
+            # 工具卡来自消息内容。只解析当前窗口投影，不回退进程目录或其他窗口的资源。
+            workdir = self._display_project_workdir()
+            if (
+                not workdir
+                or not Path(workdir).is_absolute()
+                or workdir.replace("\\", "/").startswith("//")
+                or raw.replace("\\", "/").startswith("//")
+            ):
+                raise ValueError("缺少本地项目目录或路径无效")
+            root = Path(workdir).resolve(strict=True)
+            target = (root / raw).resolve()
+            if not target.is_relative_to(root):
+                raise ValueError("文件不在当前项目目录内")
             if not target.exists():
                 InfoBar.warning(
                     title="文件不存在",
@@ -1163,12 +1166,7 @@ class MessageActionsMixin(ConversationHost):
             from drifox_zero.sdk import caps_for
 
             files = caps_for("file.open", surface="ui")
-            opened = (
-                files["open"](str(target), meta=meta)
-                if files
-                else QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
-            )
-            if not opened:
+            if not files or not files["open"](str(target), meta=meta):
                 raise OSError(f"系统未能打开 {target.name}，请检查是否已安装对应的应用。")
         except Exception as e:
             logger.error(f"[MainWidget] 打开工具卡路径失败: {raw} -> {e}")

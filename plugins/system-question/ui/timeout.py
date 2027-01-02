@@ -57,8 +57,8 @@ class _WindowSession:
 class QuestionTimeoutController(QObject):
     """提问超时控制器（模块级单例，见 get_controller/create_controller）。"""
 
-    # (session_id, 答案文本)；答案文本为空表示 AI 代答失败（调用方按跳过处理）
-    _aiResult = pyqtSignal(str, str)
+    # (会话、回合、提问编号和事件序号, 答案文本)；答案文本为空表示 AI 代答失败（调用方按跳过处理）
+    _aiResult = pyqtSignal(object, str)
 
     def __init__(self) -> None:
         super().__init__()
@@ -337,9 +337,10 @@ class QuestionTimeoutController(QObject):
         if session.tool_call_id and call_id != session.tool_call_id:
             return  # 快照属于别的提问（迟到事件）
         if session.action == "ai":
-            if session.session_id in self._ai_pending:
+            identity = self._identity(session.session_id, snap)
+            if identity in self._ai_pending:
                 return
-            self._ai_pending.add(session.session_id)
+            self._ai_pending.add(identity)
             threading.Thread(
                 target=self._run_ai_answer,
                 args=(session.session_id, snap, session.model_query, session.sec, session.pool),
@@ -347,12 +348,17 @@ class QuestionTimeoutController(QObject):
             ).start()
             return
         # skip（含未知 action）
-        self._submit(session, self._build_skip_text(snap, session.sec))
+        self._submit(session, snap, self._build_skip_text(snap, session.sec))
 
-    def _submit(self, session: _WindowSession, text: str) -> None:
+    @staticmethod
+    def _identity(session_id, snap):
+        return session_id, snap.get("request_id"), snap.get("tool_call_id"), snap.get("interaction_seq")
+
+    def _submit(self, session: _WindowSession, snap: dict, text: str) -> None:
+        identity = {key: snap[key] for key in ("request_id", "interaction_seq") if key in snap}
         try:
             ok = session.pool["question.control"]["answer"](
-                text, session_id=session.session_id, call_id=session.tool_call_id
+                text, session_id=session.session_id, call_id=session.tool_call_id, **identity
             )
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[system-question] 提交超时答案失败（{session.session_id}）: {e}")
@@ -384,10 +390,11 @@ class QuestionTimeoutController(QObject):
         except Exception as e:  # noqa: BLE001 - 代答失败降级跳过
             logger.warning(f"[system-question] AI 代答失败（{session_id}）: {e}")
             text = ""
-        self._aiResult.emit(session_id, text)
+        self._aiResult.emit(self._identity(session_id, snap), text)
 
-    def _on_ai_result(self, session_id: str, text: str) -> None:
-        self._ai_pending.discard(session_id)
+    def _on_ai_result(self, identity: tuple, text: str) -> None:
+        session_id = identity[0]
+        self._ai_pending.discard(identity)
         sessions = self.__dict__.get("_sessions") or {}
         session = sessions.get(session_id)
         if session is None or not session.tool_call_id:
@@ -396,15 +403,15 @@ class QuestionTimeoutController(QObject):
             snap = session.pool["question.control"]["snapshot"](session_id=session.session_id) or {}
         except Exception:  # noqa: BLE001
             return
-        if not snap.get("tool_call_id"):
+        if self._identity(session_id, snap) != identity or not snap.get("tool_call_id"):
             return
         if session.tool_call_id and str(snap.get("tool_call_id")) != session.tool_call_id:
             return
         if not text:
             # 代答失败 → 退回跳过语义，保证主模型不会无限等
-            self._submit(session, self._build_skip_text(snap, session.sec))
+            self._submit(session, snap, self._build_skip_text(snap, session.sec))
             return
-        self._submit(session, self._build_ai_text(snap, text, session.sec))
+        self._submit(session, snap, self._build_ai_text(snap, text, session.sec))
 
     @staticmethod
     def _build_context_block(pool: Any, session_id: str = "") -> str:

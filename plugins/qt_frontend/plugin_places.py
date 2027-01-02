@@ -298,6 +298,9 @@ def collect_plugin_places(registry: Any) -> Dict[str, List[Dict[str, Any]]]:
         for raw in mount.get("places") or ():
             if not isinstance(raw, dict):
                 continue
+            # 挂载说明只能描述位置。可执行命令及其归属仅来自下方命令注册表。
+            if raw.get("kind") == "command":
+                continue
             if raw.get("label"):
                 _append(places, owner, dict(raw))
             else:
@@ -406,6 +409,13 @@ def collect_catalog(pm: Any, registry: Any = None) -> Dict[str, Any]:
             enabled = bool(pm.is_enabled(name)) and not bool(getattr(info, "disabled_by_user", False))
         except Exception:  # noqa: BLE001
             enabled = False
+        blocked = bool(getattr(info, "load_blocked", False))
+        layout = direct_ui or any(place.get("kind") == "layout" for place in places)
+        # 位置只供展示。只有管理器与注册表都认可的布局插件可以提供动作。
+        commands = [
+            place["key"] for place in places
+            if layout and enabled and not blocked and place.get("kind") == "command"
+        ]
         components = getattr(info, "components", {}) or {}
         items.append(
             {
@@ -415,7 +425,8 @@ def collect_catalog(pm: Any, registry: Any = None) -> Dict[str, Any]:
                 "description": str(getattr(info, "description", "") or ""),
                 "system": bool(getattr(info, "is_system", False)),
                 "enabled": enabled,
-                "blocked": bool(getattr(info, "load_blocked", False)),
+                "blocked": blocked,
+                "layout_commands": commands,
                 "components": [str(k) for k, v in components.items() if v] if isinstance(components, dict) else [],
                 "places": places,
                 "direct_ui": direct_ui,
@@ -439,6 +450,7 @@ def collect_catalog(pm: Any, registry: Any = None) -> Dict[str, Any]:
                     "components": [],
                     "places": places,
                     "direct_ui": False,
+                    "layout_commands": [],
                 }
             )
     items.sort(key=lambda item: (item["system"], not item["enabled"], item["title"].lower(), item["name"]))

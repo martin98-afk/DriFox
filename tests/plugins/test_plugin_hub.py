@@ -529,6 +529,7 @@ def test_catalog_layout_plugin_is_clickable_and_plain_ui_plugin_readonly(hub, qt
                 "enabled": True,
                 "blocked": False,
                 "components": ["ui"],
+                "layout_commands": ["orion"],
                 "direct_ui": True,
                 "places": [{"kind": "command", "key": "orion", "label": "命令 /orion"}],
             },
@@ -1420,7 +1421,7 @@ def register_ui(registry):
 
     # 模拟正式版已更新，旧记录再改要以新安装内容为准，不能写回已安装记录。
     write(root / "ui/__init__.py", original.replace("喂食", "喂小鱼"))
-    monkeypatch.setattr(session, "install", lambda: setattr(session, "installed", True))
+    monkeypatch.setattr(session, "_install", lambda: setattr(session, "installed", True))
     trial.install.click()
     trial.install.click()
     assert trial.edit.isVisible() and trial.edit.text() == "标注修改"

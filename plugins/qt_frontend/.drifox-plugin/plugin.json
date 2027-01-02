@@ -376,6 +376,9 @@
         "surfaces": [
           "ui"
         ],
+        "flags": [
+          "guard"
+        ],
         "legacy": [
           "notify"
         ]

@@ -12,9 +12,18 @@ activity_bus = base_events.UIEventBus()
 _recent = deque(maxlen=200)
 
 
+def public_event(row):
+    """实时订阅和回放使用相同字段，每个消费者独占副本。"""
+    fields = ("event_id", "window_id", "session_id", "title", "event_type", "summary", "call_id")
+    event = {key: row[key] for key in fields if type(row.get(key)) is str}
+    if type(row.get("timestamp")) in (float, int):
+        event["timestamp"] = row["timestamp"]
+    return event
+
+
 def snapshot(limit=100):
     count = max(0, min(int(limit), _recent.maxlen))
-    return [dict(item) for item in list(_recent)[-count:]] if count else []
+    return [public_event(item) for item in list(_recent)[-count:]] if count else []
 
 
 def publish(window_id, session, kind, summary="", call_id=""):
@@ -35,17 +44,13 @@ def publish(window_id, session, kind, summary="", call_id=""):
 
 
 def tool_summary(kind, name, args):
-    """只摘取常用目标和差异行数，避免把整个工具结果塞入活动栈。"""
+    """仅展示动作和差异行数。命令、查询和路径可能包含内部上下文。"""
     params = args[2] if len(args) > 2 and isinstance(args[2], dict) else {}
-    target = next((params[key] for key in ("filePath", "file_path", "path", "command", "query")
-                   if isinstance(params.get(key), str) and params[key]), "")
     text = f"正在调用 {name}" if kind == "tool_started" else f"{name} 已返回"
     if isinstance(params.get("command"), str) and params["command"]:
         text = "正在运行命令" if kind == "tool_started" else "已运行命令"
     elif isinstance(params.get("query"), str) and params["query"]:
         text = "正在搜索" if kind == "tool_started" else "已搜索"
-    if target:
-        text += f" · {target[:200]}"
     if kind == "tool_finished" and len(args) > 3:
         result = args[3]
         diff = result.get("diff") if isinstance(result, dict) else getattr(result, "diff", None)

@@ -32,9 +32,11 @@ def _submit_first(flow, monkeypatch, sid, text):
 
 @pytest.mark.ui
 def test_pinned_draft_first_save_and_reuse(flow, monkeypatch):
-    from plugins.qt_frontend.capabilities.history_core import _session_history, _session_manage
+    from plugins.qt_frontend.capabilities.history_core import _session_history, _session_history_write, _session_manage
+    from plugins.qt_frontend.capabilities.title_core import _session_title_commit
 
     host, tm = flow["mw"], flow["tm"]
+    write = _session_history_write(host)
     manage = _session_manage(host)
     read = _session_history(host)
     assert manage["new_pinned"]()
@@ -56,14 +58,19 @@ def test_pinned_draft_first_save_and_reuse(flow, monkeypatch):
     assert read["pinned_draft"]() == ""
     assert host.history_manager.get_pin_state(sid) is True
     assert host.history_manager.get_session_header(sid)["pinned"]
-    assert host.history_manager.set_session_pinned(sid, False)
+    assert write["set_pinned"](sid, False)
     host.backend.edit_session(
         draft, "replace_messages", messages=[*draft.messages, {"role": "assistant", "content": "回复"}]
     )
     host._write_session_history(draft)
     assert host.history_manager.get_pin_state(sid) is False
     assert not host.history_manager.get_session_header(sid)["pinned"]
-    assert host._rename_history_session_by_id(sid, "重命名后")
+    commit = _session_title_commit(host)
+    assert commit(title="自动生成", session_id=sid)
+    assert read["session"](sid)["title"] == "自动生成"
+    assert write["rename"](sid, "重命名后")
+    assert not commit(title="迟到自动标题", session_id=sid)
+    assert read["session"](sid)["title"] == "重命名后"
     assert host.history_manager.get_session_header(sid)["title"] == "重命名后"
     assert draft.user_edited_title
     assert not host._rename_history_session_by_id(sid, "超" * 513)

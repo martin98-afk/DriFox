@@ -20,7 +20,7 @@ const emptyHint = el('span');
 const reset = kit.button('查看全部', {variant:'ghost', onClick:() => search.querySelector('.clear').click()});
 const market = kit.button('打开插件市场', {onClick:() => {
     const entry = marketEntry();
-    if (entry) call('activate', {kind:entry.kind, key:entry.key});
+    if (entry) call('activate', {kind:entry.kind, key:entry.key, plugin:entry.plugin});
 }});
 reset.classList.add('hub-reset');
 market.classList.add('hub-market');
@@ -491,7 +491,7 @@ function renderTile(tile) {
             else kit.toast(place === '无界面入口' ? '此插件没有独立界面。' : '使用位置 · ' + place);
             return;
         }
-        call('activate', {key:tile.key, kind:tile.kind});
+        call('activate', {key:tile.key, kind:tile.kind, plugin:tile.plugin});
     };
     const image = el('span', 'hub-icon');
     if (tile.icon) {

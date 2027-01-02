@@ -17,6 +17,7 @@ from loguru import logger
 
 from . import _manager
 from . import desktop_plugins
+from .preferences import assistant_keys, assistant_row, preferences, save_assistant
 from ..contracts.plugin_display import plugin_display_name
 from ..managers import plugin_config_store
 

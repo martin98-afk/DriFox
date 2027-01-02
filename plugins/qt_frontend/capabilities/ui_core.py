@@ -9,6 +9,7 @@ from loguru import logger
 
 from ..dependencies import info_bar_guard
 from ..session_client import session_ids
+from .mounts import mount, owns_entry
 
 
 def _resolve_tab_window():
@@ -87,52 +88,103 @@ class _StreamSubscription(list[str]):
             raise
 
 
+def _bind_public_stream(host, ctx, pairs, *, errors=False):
+    from ..dependencies import session_activity
+
+    client = getattr(host, "backend", None)
+    if client is None:
+        raise RuntimeError("backend 未就绪，无法订阅对话流事件")
+    bound = _StreamSubscription()
+    check = getattr(ctx, "check_access", None)
+    window_id = getattr(host, "_window_id", "")
+
+    def owns(sid):
+        verify = getattr(client, "owns_session", None)
+        return bool(sid and callable(verify) and verify(sid))
+
+    def slot(project, callback):
+        from inspect import Parameter, signature
+
+        from PyQt5.QtCore import QObject
+
+        from ..session_client import _slot
+
+        # 保留 Qt 短槽语义和 QObject 销毁后的自动失效。只在注册时解析签名。
+        limit = None
+        try:
+            params = signature(callback).parameters.values()
+        except (ValueError, TypeError):
+            pass
+        else:
+            if not any(p.kind == Parameter.VAR_POSITIONAL for p in params):
+                limit = sum(p.kind in (Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD) for p in params)
+        if isinstance(getattr(callback, "__self__", None), QObject):
+            callback = _slot(callback)
+
+        def deliver(*values):
+            # Qt 断连前已入队的调用仍可能抵达，重验订阅与来源。
+            if bound._dispose is None or getattr(host, "backend", None) is not client:
+                return
+            try:
+                if check:
+                    check()
+                args = project(values, window_id, owns)
+            except (PermissionError, LookupError, ConnectionError, TimeoutError, RuntimeError):
+                return
+            if args is not None and bound._dispose is not None and getattr(host, "backend", None) is client:
+                callback(*args[:limit])
+
+        return deliver
+
+    def public_pairs():
+        for name, callback in pairs:
+            project = session_activity.stream_projection(name, errors=errors) if type(name) is str else None
+            if project is None or callback is None:
+                logger.warning(f"[Capability] 无可用的公开流事件 {name}，跳过订阅")
+                continue
+            if not callable(callback):
+                raise TypeError("订阅需要可调用对象")
+            yield name, slot(project, callback)
+
+    bound.bind(client, public_pairs(), ctx, "stream.errors" if errors else "stream.subscribe")
+    return bound
+
+
 def _stream_subscribe(host: Any, ctx: Any):
     """支持事件名、列表或回调映射，返回可 close 的已绑定名称列表。"""
 
     def subscribe(events, callback=None):
-        backend = getattr(host, "backend", None)
-        if backend is None:
-            raise RuntimeError("backend 未就绪，无法订阅对话流事件")
         if isinstance(events, dict):
             pairs = list(events.items())
         else:
             names = [events] if isinstance(events, str) else list(events)
             pairs = [(name, callback) for name in names]
-        bound = _StreamSubscription()
-        bound.bind(backend, pairs, ctx, "stream.subscribe")
-        return bound
+        return _bind_public_stream(host, ctx, pairs)
 
     return subscribe
 
 
 def _stream_errors(host: Any, ctx: Any):
-    """stream.errors：订阅 backend.conversation_error(dict) 结构化报错事件。
-
-    负载字段：window_id/session_id/provider/model/message/error_type/timestamp。
-    授权撤销、提供者替换或插件卸载时断开。
-    """
+    """仅订阅当前窗口的结构化报错，保留布尔返回值和随授权撤销的生命周期。"""
 
     def subscribe(callback) -> bool:
-        backend = getattr(host, "backend", None)
-        if backend is None:
-            raise RuntimeError("backend 未就绪，无法订阅对话报错事件")
-        bound = _StreamSubscription()
-        bound.bind(backend, [("conversation_error", callback)], ctx, "stream.errors")
-        return bool(bound)
+        return bool(_bind_public_stream(host, ctx, [("conversation_error", callback)], errors=True))
 
     return subscribe
 
 
 def _window_active(host: Any):
-    def current():
+    def current(*, view=False):
         tm = _resolve_tab_window()
-        return tm.get_current_window() if tm is not None else None
+        win = tm.get_current_window() if tm is not None else None
+        if view and win is not None:
+            return {"window_id": getattr(win, "_window_id", "")}
+        return win
 
     return current
 
 
-def _live_session(window_id, session_id):
+def _live_session(window_id, session_id, *, require_owner=False):
     """只解析当前确实承载该会话的窗口，过期动作直接失效。"""
     if not window_id or not session_id:
         return None
@@ -145,8 +197,12 @@ def _live_session(window_id, session_id):
         return None
     # 独立线程不会进入 SessionManager 的前台槽位。
     owns = getattr(getattr(win, "backend", None), "owns_session", None)
-    if callable(owns) and owns(session_id):
-        return win
+    if callable(owns):
+        if owns(session_id):
+            return win
+        if require_owner:
+            # 焦点操作不能仅凭旧窗口尚未刷新的会话列表恢复已转移的会话。
+            return None
     # [统一会话] 单窗口多活跃会话：目标会话可以是窗口内任意会话（含后台运行会话），
     # 不再只认窗口当前会话；会话存在（SessionManager 持有）即解析成功。
     try:
@@ -186,32 +242,32 @@ def _window_focus_main(host: Any):
     return focus
 
 
-def _permission_control(host: Any):
-    """绑定窗口当前待决审批，允许伙伴从通知栈代用户决策。"""
+def _permission_control(host: Any, ctx=None):
+    """只显示当前人工审批，决定绑定后端待处理请求。"""
+    from .active_session import manual_request, respond_manual
+
+    def current(window_id, session_id):
+        if getattr(ctx, "check_access", None):
+            ctx.check_access()
+        win = _live_session(window_id, session_id)
+        if win and win.backend.selected_session_id == session_id and win._current_session_id == session_id:
+            return win
+        return None
 
     def snapshot(window_id, session_id, call_id):
-        win = _live_session(window_id, session_id)
-        if (
-            not win
-            or not call_id
-            # 人工审批卡属于当前显示的会话。不同会话可以有相同的调用编号。
-            or getattr(win.session_manager.get_current_session(), "session_id", None) != session_id
-            or win._pending_permission_id != call_id
-            or win.__dict__.get("_manual_permission_id") != call_id
-        ):
-            return {}
-        return dict(win._pending_permission_tool or {})
+        pending = manual_request(current(window_id, session_id), session_id)
+        if pending and pending["type"] == "permission_requested" and pending["call_id"] == call_id:
+            return pending
+        return {}
 
-    def answer(window_id, session_id, call_id, decision):
-        if decision not in ("allow", "deny") or not snapshot(window_id, session_id, call_id):
+    def answer(window_id, session_id, call_id, decision, *, request_id=""):
+        if decision not in ("allow", "deny"):
             return False
-        win = _live_session(window_id, session_id)
-        widget = win._permission_floating_widget
-        if widget is None:
+        win = current(window_id, session_id)
+        pending = snapshot(window_id, session_id, call_id)
+        if not pending or not win or (request_id and request_id != pending["request_id"]):
             return False
-        # 复用原生卡的防重放、防误触延迟和人工决策通道。
-        widget._decide(decision, "", "")
-        return win._pending_permission_id != call_id
+        return respond_manual(win, pending, decision, "", lambda: current(window_id, session_id) is win)
 
     return {"snapshot": snapshot, "answer": answer}
 
@@ -249,7 +305,7 @@ def _window_current(host: Any):
     （None / 非窗口）才退到当前选中窗口。
     """
 
-    def snapshot():
+    def snapshot(*, view=False):
         # host 必须是对话窗口（有 backend）；__global__ 容器 / popout 壳这类
         # 带 _window_id 的非窗口宿主不算，否则拿到空快照还静默回落错窗口
         win = host if (getattr(host, "_window_id", "") and getattr(host, "backend", None) is not None) else None
@@ -270,7 +326,7 @@ def _window_current(host: Any):
                     workdir = ""
         return {
             "window_id": getattr(win, "_window_id", ""),
-            "backend": getattr(win, "backend", None),
+            **({} if view else {"backend": getattr(win, "backend", None)}),
             "session_id": getattr(win, "_current_session_id", ""),
             "project": project,
             "workdir": workdir,
@@ -292,13 +348,15 @@ def _window_workbench(host: Any, ctx: Any):
     - update_tab(tab_id, title=...)：更新页签标题（可更新本插件名下的卡片页签）
     """
 
-    def open_page(key: str) -> None:
+    def open_page(key: str, *, receipt=False) -> bool | None:
         tm = _resolve_tab_window()
         if tm is None:
-            return
+            return False if receipt else None
         fn = getattr(tm, "open_workbench_tab", None)
         if callable(fn):
-            fn(key)
+            opened = fn(key)
+            return bool(opened) if receipt else None
+        return False if receipt else None
 
     def page(key: str) -> Any:
         """取工作台页实例（插件对自己的页做原位操作：预选文件 / 滚动到底等）。
@@ -309,13 +367,15 @@ def _window_workbench(host: Any, ctx: Any):
 
         return UIPluginRegistry.get_instance().open_workbench_page(key)
 
-    def refresh() -> None:
+    def refresh(*, receipt=False) -> bool | None:
         tm = _resolve_tab_window()
         if tm is None:
-            return
+            return False if receipt else None
         fn = getattr(tm, "refresh_workbench", None)
         if callable(fn):
-            fn()
+            refreshed = fn()
+            return (refreshed is not False) if receipt else None
+        return False if receipt else None
 
     def open_tab(
         tab_id: str,
@@ -429,69 +489,31 @@ def _question_control(host: Any, ctx: Any):
         except Exception:  # noqa: BLE001
             return ""
 
-    def _window_has_session(win, session_id: str) -> bool:
-        sid = str(session_id or "")
-        if not sid or win is None:
-            return False
-        if _window_session_id(win) == sid:
-            return True
-        try:
-            backend = getattr(win, "backend", None)
-            if backend is not None:
-                getter = getattr(backend, "session_by_id", None)
-                if callable(getter) and getter(sid) is not None:
-                    return True
-                runner_of = getattr(backend, "session_runner", None)
-                if callable(runner_of) and runner_of(sid) is not None:
-                    return True
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            for session_id in session_ids(win.session_manager):
-                if str(session_id or "") == sid:
-                    return True
-        except Exception:  # noqa: BLE001
-            pass
-        return False
-
     def _resolve_target(window_id="", session_id=""):
-        wid = str(window_id or "").strip()
-        sid = str(session_id or "").strip()
-        if wid:
-            if not sid:
-                return _resolve_window_by_id(wid)
-            target = _live_session(wid, sid)
-            if target is not None:
-                return target
-            # 兜底：会话不在 SessionManager 当前列表但由该窗口 backend 承载
-            target = _resolve_window_by_id(wid)
-            return target if _window_has_session(target, sid) else None
-        if sid:
-            if _window_session_id(real) == sid or _window_has_session(real, sid):
-                return real
-            for win in _alive_windows():
-                if _window_session_id(win) == sid:
-                    return win
-            for win in _alive_windows():
-                if _window_has_session(win, sid):
-                    return win
-            return None
-        return real
+        if window_id:
+            return _live_session(window_id, session_id) if session_id else _resolve_window_by_id(window_id)
+        if not session_id:
+            return real
+        for win in [real, *_alive_windows()]:
+            if win is not None and not getattr(win, "_is_destroyed", False) and win.backend.owns_session(session_id):
+                return win
+        return None
 
-    def _pending_question(target, session_id: str) -> dict:
-        sid = str(session_id or "")
-        backend = getattr(target, "backend", None) if target is not None else None
-        getter = getattr(backend, "session_snapshot", None) if backend is not None else None
-        if not sid or not callable(getter):
-            return {}
-        try:
-            snap = getter(sid) or {}
-        except Exception:  # noqa: BLE001
-            return {}
-        pending = snap.get("pending") or {}
-        if str(pending.get("type") or "") != "question_requested":
-            return {}
-        return pending
+    def _question(window_id, session_id):
+        target = _resolve_target(window_id, session_id)
+        if target is None or getattr(target, "_is_destroyed", False):
+            return None, {}
+        sid = session_id or _window_session_id(target)
+        pending = target.backend.pending_interaction(session_id=sid) if sid else None
+        if not pending or pending.get("type") != "question_requested":
+            return None, {}
+        if sid == _window_session_id(target):
+            card = getattr(target, "_question_tool_call_id", "")
+            if card and card != pending["call_id"]:
+                return None, {}
+            if not session_id and not card:
+                return None, {}
+        return target, pending
 
     def subscribe(callback):
         if real is None or not hasattr(real, "question_control_subscribe"):
@@ -523,41 +545,33 @@ def _question_control(host: Any, ctx: Any):
         return True
 
     def snapshot(window_id="", session_id="") -> dict:
-        target = _resolve_target(window_id, session_id) if (window_id or session_id) else real
-        if target is None:
+        target, pending = _question(window_id, session_id)
+        if not pending:
             return {}
-        fn = getattr(target, "question_control_snapshot", None)
-        if not callable(fn):
-            return {}
-        sid = str(session_id or "")
-        try:
-            snap = fn(sid) if sid else fn()
-        except TypeError:
-            snap = fn()
-        except Exception:  # noqa: BLE001
-            return {}
-        return dict(snap or {})
+        cid = pending["call_id"]
+        questions = pending.get("questions") or []
+        data = dict(pending, tool_call_id=cid, answers={}, index=0, total=len(questions))
+        if pending["session_id"] == _window_session_id(target) and getattr(target, "_question_tool_call_id", ""):
+            card = target.question_control_snapshot() or {}
+            if card.get("tool_call_id") != cid:
+                return {}
+            for key in ("answers", "index", "total"):
+                if key in card:
+                    data[key] = card[key]
+        return data
 
-    def answer(text: str, *, window_id="", session_id="", call_id="") -> bool:
-        if not (window_id or session_id or call_id):
-            return bool(real.question_control_answer(str(text or ""))) if real is not None else False
-        target = _resolve_target(window_id, session_id)
-        if target is None:
+    def answer(text: str, *, window_id="", session_id="", call_id="", request_id="", interaction_seq=None) -> bool:
+        if not isinstance(text, str) or ((window_id or session_id) and not call_id):
             return False
-        payload = str(text or "")
-        card_id = str(getattr(target, "_question_tool_call_id", "") or "")
-        sid = str(session_id or "")
-        if call_id and card_id == call_id and (not sid or _window_session_id(target) == sid):
-            return bool(target.question_control_answer(payload))
-        # 后台会话（或当前会话未弹卡）：按服务挂起载荷校验身份后按会话提交
-        if sid:
-            pending = _pending_question(target, sid)
-            if pending and call_id and str(pending.get("call_id") or "") == call_id:
-                try:
-                    return bool(target.question_control_answer(payload, session_id=sid))
-                except Exception:  # noqa: BLE001
-                    return False
-        return False
+        target, pending = _question(window_id, session_id)
+        if not pending or (call_id and call_id != pending["call_id"]):
+            return False
+        result = target.backend.respond_interaction(
+            session_id=pending["session_id"], request_id=request_id or pending["request_id"],
+            call_id=pending["call_id"], decision="answer", text=text,
+            interaction_seq=pending.get("interaction_seq") if interaction_seq is None else interaction_seq,
+        )
+        return bool(result and result.get("accepted"))
 
     def countdown(seconds: int, *, session_id="", window_id="") -> bool:
         target = real
@@ -621,7 +635,18 @@ class _QuestionSignal:
 
 
 def _window_events(host: Any, ctx: Any):
-    def subscribe(callback):
+    def subscribe(callback=None, *, watch=False):
+        # desktop() 只读取本连接订阅以来的最后一次切换，不代读 active 或 current。
+        revision, index, closed = 0, None, False
+
+        def changed(value):
+            nonlocal revision, index
+            if type(value) is int and not closed:
+                revision += 1
+                index = value
+
+        if watch:
+            callback = changed
         tm = _resolve_tab_window()
         if tm is None or not hasattr(tm, "activeTabChanged"):
             raise RuntimeError("TabManagerWindow 未就绪，无法订阅窗口事件")
@@ -635,17 +660,28 @@ def _window_events(host: Any, ctx: Any):
         slot = connection if isinstance(connection, QMetaObject.Connection) else callback
 
         def disconnect():
+            nonlocal closed
+            closed = True
             try:
                 signal.disconnect(slot)
             except RuntimeError, TypeError:
                 pass
 
         try:
-            BoundResource(ctx, "window.events", disconnect)
+            resource = BoundResource(ctx, "window.events", disconnect)
         except Exception:
             disconnect()
             raise
-        return True
+        if not watch:
+            return True
+
+        def poll():
+            resource.refresh()
+            if closed:
+                raise PermissionError("窗口事件订阅已失效")
+            return revision, index
+
+        return poll, resource.close
 
     return subscribe
 
@@ -679,17 +715,50 @@ def _theme_read(host: Any):
     return host._resolve_theme_snapshot
 
 
+def _draft_area(host: Any):
+    """只访问绑定的、仍存活的 UI 线程控件，不切换到其他已登记窗口。"""
+    from PyQt5 import sip
+    from PyQt5.QtCore import QObject, QThread
+
+    if host is None or (isinstance(host, QObject) and sip.isdeleted(host)) or getattr(host, "_is_destroyed", False):
+        return None
+    area = getattr(host, "input_area", None)
+    if isinstance(area, QObject):
+        if sip.isdeleted(area):
+            return None
+        if QThread.currentThread() != area.thread():
+            raise RuntimeError("必须在 UI 线程访问输入框")
+    return area
+
+
+def _check_editable(host, area):
+    if area is None:
+        raise RuntimeError("输入框不可用")
+    if (
+        getattr(area, "isReadOnly", lambda: False)()
+        or not getattr(area, "isEnabled", lambda: True)()
+        or getattr(area, "_history_index", -1) >= 0
+        or getattr(host, "_restoring_input_draft", False)
+    ):
+        raise RuntimeError("当前输入框不可编辑")
+
+
 def _input_subscribe(host: Any, ctx: Any):
     """只投递事件，内容仍由 input.read 获取；关闭或撤权时精确断开。"""
 
     def subscribe(*, changed=None, completion=None):
-        area = getattr(host, "input_area", None)
-        pairs = [("textChanged", changed)]
+        area = _draft_area(host)
+
+        def notify(callback):
+            def deliver(*_args):
+                if _draft_area(host) is area:
+                    callback()
+
+            return deliver
+
+        pairs = [("textChanged", notify(changed))] if callable(changed) else []
         if callable(completion):
-
-            def on_completion(*_args):
-                completion()
-
+            on_completion = notify(completion)
             pairs.extend((name, on_completion) for name in ("slashTriggered", "atTriggered", "slashShowHint"))
         bound = _StreamSubscription()
         bound.bind(area, [(k, cb) for k, cb in pairs if callable(cb) and hasattr(area, k)], ctx, "input.subscribe")
@@ -702,10 +771,10 @@ def _input_read(host: Any):
     """读输入框文本与附件列表。异步写回可用会话标识核对目标。"""
 
     def read(*, with_scope: bool = False) -> dict:
-        area = getattr(host, "input_area", None)
+        area = _draft_area(host)
         state = {
             "text": area.toPlainText() if area is not None else "",
-            "attachments": list(getattr(host, "_attachments", None) or []),
+            "attachments": list(getattr(host, "_attachments", None) or []) if area is not None else [],
         }
         if with_scope:
             draft_key = getattr(host, "_input_draft_key", None)
@@ -726,26 +795,21 @@ def _input_attach(host: Any):
     def attach(paths: list[str], *, expected_session_id: str | None = None) -> list[str]:
         from pathlib import Path
 
-        from PyQt5.QtCore import QThread
-
-        area = getattr(host, "input_area", None)
+        area = _draft_area(host)
         handler = getattr(host, "_on_files_dropped", None)
         current = getattr(host, "_attachments", None)
         if area is None or not callable(handler) or not isinstance(current, list):
             raise RuntimeError("输入框不支持添加附件")
-        if QThread.currentThread() != area.thread():
-            raise RuntimeError("添加草稿附件必须在 UI 线程执行")
         if expected_session_id is not None and (getattr(host, "_current_session_id", "") or "") != expected_session_id:
             raise RuntimeError("会话已切换，未添加附件")
-        if area.isReadOnly() or getattr(area, "_history_index", -1) >= 0 or getattr(host, "_restoring_input_draft", False):
-            raise RuntimeError("当前输入框不可编辑，未添加附件")
+        _check_editable(host, area)
         if not isinstance(paths, (list, tuple)):
             raise TypeError("附件必须是本地文件路径列表")
         seen = set(current)
         fresh = []
         for path in paths:
             if not isinstance(path, str) or not Path(path).is_absolute() or not Path(path).is_file():
-                raise ValueError(f"附件不是有效的本地文件: {path!r}")
+                raise ValueError("附件不是有效的本地文件")
             if path not in seen:
                 fresh.append(path)
                 seen.add(path)
@@ -755,7 +819,7 @@ def _input_attach(host: Any):
                 cursor.setPosition(cursor.selectionEnd())
                 area.setTextCursor(cursor)
             handler(fresh)
-        return fresh
+        return [path for path in fresh if path in current]
 
     return attach
 
@@ -769,9 +833,24 @@ def _input_suggest(host: Any, ctx: Any):
     from drifox_zero.capabilities.injection import BoundResource
     from PyQt5 import sip
 
-    def begin(*, window_id: str, session_id: str, on_close=None, allow_draft=False):
+    def begin(*, window_id: str, session_id: str, on_close=None, allow_draft=False, check_only=False):
         window_id = str(window_id or "")
         session_id = str(session_id or "")
+        if check_only:
+            # 仅判断本窗口是否需等待清空。不得借此读取文字、路径或探测其他窗口。
+            if (
+                not window_id
+                or not session_id
+                or window_id != getattr(host, "_window_id", None)
+                or session_id != getattr(host, "_current_session_id", None)
+            ):
+                return False
+            area = _draft_area(host)
+            return bool(
+                area is not None
+                and not getattr(host, "_attachments", None)
+                and (allow_draft or not area.toPlainText().strip())
+            )
         target_host = host
         if not window_id:
             return None
@@ -785,7 +864,7 @@ def _input_suggest(host: Any, ctx: Any):
                         break
         if target_host is None or getattr(target_host, "_is_destroyed", False):
             return None
-        area = getattr(target_host, "input_area", None)
+        area = _draft_area(target_host)
 
         def eligible():
             try:
@@ -843,7 +922,7 @@ def _input_suggest(host: Any, ctx: Any):
         area.destroyed.connect(close)
 
         def show(text: str) -> bool:
-            if not eligible() or area._suggestion_close is not close:
+            if _draft_area(target_host) is not area or not eligible() or area._suggestion_close is not close:
                 close()
                 return False
             text = text.strip()
@@ -867,38 +946,15 @@ def _input_write(host: Any):
     帮我装」实测盲写）。
     """
 
-    def _resolve_area():
-        area = getattr(host, "input_area", None)
-        if area is not None:
-            return area
-        # Tab 模式：host 是 TabManagerWindow → 活跃对话窗口（含唯一新建页草稿）
-        try:
-            getter = getattr(host, "get_current_window", None)
-            win = getter() if callable(getter) else None
-            if win is not None:
-                area = getattr(win, "input_area", None)
-                if area is not None:
-                    return area
-            wins = getattr(host, "_windows", None) or []
-            panel = getattr(host, "_tab_panel", None)
-            idx = getattr(panel, "_active_index", 0) if panel is not None else 0
-            if 0 <= idx < len(wins):
-                area = getattr(wins[idx], "input_area", None)
-                if area is not None:
-                    return area
-        except Exception:
-            pass
-        # registry 兜底：任一已登记对话窗口
-        try:
-            from ..ui_plugin_registry import UIPluginRegistry
-
-            for w in (getattr(UIPluginRegistry.get_instance(), "_window_main_widgets", {}) or {}).values():
-                area = getattr(w, "input_area", None)
-                if area is not None:
-                    return area
-        except Exception:
-            pass
-        return None
+    def _resolve_target():
+        if _draft_area(host) is not None or getattr(host, "_is_destroyed", False):
+            return host
+        getter = getattr(host, "get_current_window", None)
+        if callable(getter):
+            return getter()
+        wins = getattr(host, "_windows", None) or []
+        idx = getattr(getattr(host, "_tab_panel", None), "_active_index", -1)
+        return wins[idx] if isinstance(idx, int) and 0 <= idx < len(wins) else None
 
     def _back_to_chat():
         # 写入即回对话视图：full 卡覆盖时不切回，用户看不到写入结果。
@@ -948,12 +1004,13 @@ def _input_write(host: Any):
     ) -> None:
         """保留提及时只写绑定输入框，不回落到其他对话。"""
         if preserve_mentions or focus_only:
-            area = getattr(host, "input_area", None)
+            area = _draft_area(host)
             if area is None:
                 raise RuntimeError("输入框不可用")
             if focus_only:
                 area.setFocus()
                 return
+            _check_editable(host, area)
             from .input_edit import write_input
 
             if context_text or not write_input(area, text, list(getattr(host, "_attachments", None) or []), append):
@@ -961,9 +1018,9 @@ def _input_write(host: Any):
             if focus:
                 area.setFocus()
             return
-        area = _resolve_area()
-        if area is None:
-            raise RuntimeError("输入框不可用")
+        target = _resolve_target()
+        area = _draft_area(target)
+        _check_editable(target, area)
         if context_text:
             from PyQt5.QtGui import QTextCharFormat
 
@@ -986,7 +1043,11 @@ def _input_write(host: Any):
         elif append:
             current = area.toPlainText()
             sep = "\n" if current.strip() and not current.endswith("\n") else ""
-            area.setPlainText(current + sep + text)
+            from PyQt5.QtGui import QTextCharFormat
+
+            cursor = area.textCursor()
+            cursor.movePosition(cursor.End)
+            cursor.insertText(sep + text, QTextCharFormat())
         else:
             area.setPlainText(text)
         # 全屏插件切回聊天时会重选焦点。等页面显示后再聚焦，避免首个按钮接走下一次按键。
@@ -1087,6 +1148,30 @@ def _ui_dialog(host: Any):
     return api
 
 
+def _local_display_path(path: Any) -> bool:
+    """本机绝对路径，不接受 URL、网络共享或设备路径。"""
+    from pathlib import Path
+
+    return (
+        isinstance(path, str)
+        and path == path.strip()
+        and "\x00" not in path
+        and not path.replace("\\", "/").startswith("//")
+        and Path(path).is_absolute()
+    )
+
+
+def _presentation_allowed(ctx: Any) -> bool:
+    """入队后或报告生成期间授权可能被撤回。"""
+    check = getattr(ctx, "check_access", None)
+    if check is not None:
+        try:
+            check()
+        except PermissionError:
+            return False
+    return True
+
+
 def _file_open(host: Any, ctx: Any):
     """打开文件或查询接管顺序。接管项统一由 ui.slots 的 file:opener 注册。"""
     def _reg():
@@ -1106,17 +1191,19 @@ def _file_open(host: Any, ctx: Any):
             return []
 
     def open_path(path: str, fallback: bool = True, meta: dict = None) -> bool:
-        target = str(path or "").strip()
-        if not target:
+        if not _local_display_path(path):
             return False
+        target = path
 
         def _apply() -> bool:
+            if not _presentation_allowed(ctx):
+                return False
             try:
                 if _reg().try_open_local_file(target, meta):
                     return True
             except Exception as e:
                 logger.warning(f"[Capability] file.open 接管链异常，按降级处理: {e}")
-            if not fallback:
+            if not fallback or not _presentation_allowed(ctx):
                 return False
             try:
                 from PyQt5.QtCore import QUrl
@@ -1206,7 +1293,6 @@ def _ui_settings_close(host: Any, ctx: Any):
 
 def _ui_card_show(host: Any, ctx: Any):
     """原单参调用保留开关语义。reveal 只展开自己的卡片，可在显示后传入业务数据。"""
-    plugin = str(ctx.plugin or "")
 
     def show(card_id: str, *, reveal: bool = False, payload: dict | None = None) -> bool:
         try:
@@ -1219,11 +1305,12 @@ def _ui_card_show(host: Any, ctx: Any):
                 registry.toggle_floating_card(card_id, main_widget=host)
                 return True
             info = registry.get_floating_cards().get(card_id)
-            if info is None or not plugin or info.plugin_name != plugin:
+            if not owns_entry(ctx, info):
                 return False
             registry.reveal_floating_card(card_id, main_widget=host)
             widget = registry.get_floating_card_widget(card_id, main_widget=host)
-            if widget is None:
+            # reveal 可同步触发重载，旧请求不能把数据交给同名的新卡片。
+            if widget is None or registry.get_floating_cards().get(card_id) is not info or not owns_entry(ctx, info):
                 return False
             if payload is not None:
                 return widget.on_card_revealed(dict(payload)) is not False
@@ -1235,7 +1322,9 @@ def _ui_card_show(host: Any, ctx: Any):
     return show
 
 
-def _ui_notify(host: Any):
+def _ui_notify(host: Any, ctx: Any = None):
+    from .presentation import KINDS
+
     resolve_parent = _window_host(host)
 
     def notify(title: str, message: str, kind: str = "success", duration: int = 5000) -> None:
@@ -1245,12 +1334,12 @@ def _ui_notify(host: Any):
 
         def _show() -> None:
             # 后台任务排队后窗口可能已经关闭。不要创建无主通知或访问已销毁的 Qt 对象。
+            if ctx is not None and not _can_deliver(ctx):
+                return
             parent = resolve_parent()
             if parent is None or sip.isdeleted(parent):
                 return
-            bar_cls = getattr(InfoBar, kind, None)
-            if not callable(bar_cls):  # 非法 kind 回落 success，不让通知因拼写错误丢消息
-                bar_cls = InfoBar.success
+            bar_cls = getattr(InfoBar, kind if kind in KINDS else "success")
             bar_cls(
                 str(title),
                 str(message),
@@ -1271,7 +1360,7 @@ def _ui_notify(host: Any):
     return notify
 
 
-def _ui_artifacts_show(host: Any):
+def _ui_artifacts_show(host: Any, ctx: Any = None):
     """向当前窗口最新 assistant 卡片的成果栏推送成果条目。
 
     返回 ``show(items, target="latest", call_id="") -> int``：
@@ -1283,18 +1372,24 @@ def _ui_artifacts_show(host: Any):
     """
 
     def show(items, target: str = "latest", call_id: str = "") -> int:
+        if target not in ("latest", "call") or (target == "call" and (not isinstance(call_id, str) or not call_id)):
+            return 0
+        session = getattr(host, "_current_session_id", None)
         try:
-            payload = [dict(x) for x in (items or []) if isinstance(x, dict)]
+            payload = [
+                dict(x) for x in (items or []) if isinstance(x, dict) and _local_display_path(x.get("path"))
+            ]
         except TypeError, ValueError:
             return 0
         if not payload:
             return 0
 
         def _apply() -> int:
-            card = None
-            if target == "call" and call_id:
+            if not _presentation_allowed(ctx) or getattr(host, "_current_session_id", None) != session:
+                return 0
+            if target == "call":
                 card = (getattr(host, "_tool_card_map", None) or {}).get(call_id)
-            if card is None:
+            else:
                 card = getattr(host, "_current_assistant_card", None)
                 if card is None:
                     finder = getattr(host, "_find_latest_assistant_card", None)
@@ -1331,7 +1426,7 @@ def _ui_card_hide(host: Any, ctx: Any):
 
             registry = UIPluginRegistry.get_instance()
             info = registry.get_floating_cards().get(card_id)
-            if info is None or not ctx.plugin or info.plugin_name != ctx.plugin:
+            if not owns_entry(ctx, info):
                 return False
             if registry.hide_floating_card_globally(card_id):
                 return True
@@ -1370,11 +1465,17 @@ def _ui_post(host: Any, ctx: Any):
     return post
 
 
-def _tray_notify(host: Any):
+def _tray_notify(host: Any, ctx: Any):
+    from .ui_bridge import _dispatch
+
     def notify(title: str, message: str):
         from ..tray_manager import TrayManager
 
-        TrayManager.get_instance().notify(title, message)
+        def show():
+            if _can_deliver(ctx):
+                TrayManager.get_instance().notify(title, message)
+
+        _dispatch(show, wait=False)
 
     return notify
 
@@ -1386,18 +1487,19 @@ def _project_roots(host: Any):
         registry = UIPluginRegistry.get_instance()
         active = registry._resolve_active_window_provider()
         providers = (active, *registry._context_providers.values(), registry._context_provider)
+        from .history_core import _history
+
         paths = []
         for provider in providers:
             if provider is None:
                 continue
             try:
                 root = (provider() or {}).get("project_root")
-                if root and str(root) not in paths:
-                    paths.append(str(root))
+                paths.append(root)
             except Exception:
                 # 窗口可能在提供上下文前关闭。
                 continue
-        return tuple(paths)
+        return _history().open_window_roots(paths)
 
     return roots
 
@@ -1408,10 +1510,12 @@ def _welcome_refresh(host: Any, ctx: Any):
 
         registry = UIPluginRegistry.get_instance()
         info = registry.get_welcome_tabs().get(mode_key)
-        if not ctx.plugin or info is None or info.plugin_name != ctx.plugin:
+        if not owns_entry(ctx, info):
             return 0
         count = 0
         for window in list(registry._window_main_widgets.values()):
+            if registry.get_welcome_tabs().get(mode_key) is not info or not owns_entry(ctx, info):
+                break
             try:
                 wid = getattr(window, "_window_id", None)
                 card = getattr(window, "_welcome_card_cache", {}).get(wid)
@@ -1427,22 +1531,50 @@ def _welcome_refresh(host: Any, ctx: Any):
     return refresh
 
 
-def _ui_exclusive(host: Any):
+def _ui_exclusive(host: Any, ctx: Any):
+    from .resources import _main
+
     def exclusive(source_id: str, enabled: bool = True) -> None:
-        if enabled:
-            host.enter_exclusive_ui_mode(source_id)
-        else:
-            host.exit_exclusive_ui_mode(source_id)
+        scope = ctx.scope
+        if scope is None:
+            # 无插件身份的宿主保留直接调用。
+            if ctx.plugin:
+                raise PermissionError("独占模式需要有效的插件作用域")
+            (host.enter_exclusive_ui_mode if enabled else host.exit_exclusive_ui_mode)(source_id)
+            return
+        locks = host.__dict__.setdefault("_plugin_exclusive_modes", {})
+        key = (scope, source_id)
+        if not enabled:
+            if release := locks.get(key):
+                release()
+            return
+        if key in locks:
+            return
+
+        # 主窗口按字符串去重。不同插件及热重载前后即使使用同名来源也要独立退出。
+        from uuid import uuid4
+
+        token = f"{ctx.plugin}:{uuid4().hex}"
+
+        def detach():
+            locks.pop(key, None)
+            host.exit_exclusive_ui_mode(token)
+
+        with mount(scope, _main, detach) as unmount:
+            locks[key] = unmount
+            host.enter_exclusive_ui_mode(token)
 
     return exclusive
 
 
-def _enter_exclusive(host: Any):
-    return host.enter_exclusive_ui_mode
+def _enter_exclusive(host: Any, ctx: Any):
+    exclusive = _ui_exclusive(host, ctx)
+    return lambda source_id: exclusive(source_id)
 
 
-def _exit_exclusive(host: Any):
-    return host.exit_exclusive_ui_mode
+def _exit_exclusive(host: Any, ctx: Any):
+    exclusive = _ui_exclusive(host, ctx)
+    return lambda source_id: exclusive(source_id, False)
 
 
 def _send_studio(host, session, prompt, title, context, feedback, interrupted):
@@ -1481,13 +1613,20 @@ def _send_studio(host, session, prompt, title, context, feedback, interrupted):
 def _plugin_trial(host: Any, ctx: Any):
     """仅由插件扩展持有，不能从被试用的页面请求安装。"""
 
-    def create(plugin: str = "", *, restore: bool = False, submit=None, trash=None):
-        from ..ui_trial import UITrial
-
+    def check_access():
         if ctx.plugin != "plugin-hub":
             raise PermissionError("只有插件扩展可创建试制区")
         if ctx.check_access:
             ctx.check_access()
+
+    def create(plugin: str = "", *, restore: bool = False, submit=None, trash=None, review=None):
+        from ..ui_trial import UITrial
+
+        check_access()
+        if review is not None:
+            if plugin or restore or submit is not None or trash is not None or not isinstance(review, UITrial):
+                raise ValueError("一次只能审核一个试制版本")
+            return review._prepare_install(check_access)
         if submit is not None:
             return _send_studio(host, *submit)
         if trash is not None:
@@ -1547,8 +1686,11 @@ def _plugin_entries(host: Any):
             try:
                 from ..ui_plugin_registry import UIPluginRegistry
 
+                owners = {item["name"] for item in catalog()["plugins"] if name in item["layout_commands"]}
                 spec = UIPluginRegistry.get_instance().get_ui_commands().get(name)
-                handler = spec[1] if isinstance(spec, tuple) and len(spec) > 1 else None
+                if not isinstance(spec, tuple) or len(spec) < 3 or spec[2] not in owners:
+                    return False
+                handler = spec[1]
                 if not callable(handler):
                     return False
                 handler("")
@@ -1662,6 +1804,8 @@ def _ui_diff_review(host: Any, ctx: Any):
     """在请求发起时绑定当前窗口、会话与主题。后台只处理统一补丁，不接收插件 HTML。"""
 
     def begin():
+        if threading.current_thread() is not threading.main_thread():
+            raise RuntimeError("请在主线程发起差异审阅")
         import weakref
         from html import escape
 
@@ -1693,6 +1837,8 @@ def _ui_diff_review(host: Any, ctx: Any):
                 report = report.replace(container, container + header, 1)
 
             def present() -> bool:
+                if threading.current_thread() is not threading.main_thread() or not _presentation_allowed(ctx):
+                    return False
                 owner, tm = owner_ref(), manager_ref()
                 if owner is None or tm is None or sip.isdeleted(owner) or sip.isdeleted(tm):
                     return False

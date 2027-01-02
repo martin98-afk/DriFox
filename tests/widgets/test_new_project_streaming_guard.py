@@ -168,9 +168,12 @@ class TestNewProjectStreamingBehavior:
         """流式 + 导入文件夹建项目 → 根目录只绑定到新窗口（instance 缓存 + 工作目录持久化）"""
         stub = _make_stub(streaming=True)
         folder = "D:/workspace/proj"
+        stub.history_manager = MagicMock()
+        stub.history_manager.bind_new_project.return_value = folder
         fake_tm, fake_new = _call_with_tm(stub, "新项目", tm_cls_mock, root_dir=folder)
         assert fake_new._current_workdir["新项目"] == folder
-        fake_new.backend.memory_manager.set_working_directory.assert_called_once_with("新项目", folder)
+        stub.history_manager.bind_new_project.assert_called_once_with("新项目", [folder])
+        fake_new.backend.memory_manager.set_working_directory.assert_not_called()
         fake_tm.open_workbench_memory.assert_not_called()  # 新建项目不再自动展开工作台
 
     def test_streaming_broadcasts_team_with_prev_project(self, tm_cls_mock):

@@ -124,6 +124,26 @@ def _desktop(restore):
         assert not any(hasattr(engine, key) for key in ("_db", "store", "session_repo", "save", "execute_sql"))
         assert not hasattr(history, "_history_sessions")
         assert history is shared_history()
+        from plugins.qt_frontend.capabilities.history_core import _project_read
+
+        project_api = _project_read(None)
+        roots = [(Path.home() / name).as_posix() for name in ("alpha", "beta", "gamma")]
+        if not restore:
+            for path in roots:
+                Path(path).mkdir()
+            assert history.bind_new_project("alpha", roots[:2]) == roots[0]
+            assert history.match_project("Alpha") == "alpha"
+            history.replace_additional_workspace("alpha", roots[1], roots[2])
+            assert history.edit_project_settings(
+                "alpha", "beta", [roots[0], roots[2]], roots[1:]
+            ) == roots[1]
+            default = history.ensure_project_root("default-test")
+            assert Path(default).parent == Path(os.environ["DRIFOX_DATA_DIR"]) / "workspaces"
+        assert history.project_workspaces("beta") == roots[1:]
+        assert history.openable_project_root("beta") == roots[1]
+        assert tuple(history.open_window_roots([*roots, roots[0]])) == tuple(roots)
+        assert project_api["root_dirs"](["alpha", "beta"]) == {"beta": roots[1]}
+        assert project_api["meta"](["beta"])["beta"]["worktrees"] == 1
         memory = engine_memory()
         plugin = PluginDBProxy("phase2")
         from importlib import import_module

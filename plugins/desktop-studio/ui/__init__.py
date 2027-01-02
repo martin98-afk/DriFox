@@ -291,7 +291,7 @@ class Studio(QObject):
             return
         try:
             scene = self.ensure()
-            current = self.pool["window.current"]() or {}
+            current = self.pool["window.current"](view=True) or {}
             if not window or window != current.get("window_id") or session != (current.get("session_id") or ""):
                 raise PermissionError("仅允许当前活动会话操作界面")
             if action == "inspect":

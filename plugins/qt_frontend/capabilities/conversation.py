@@ -6,7 +6,7 @@ from typing import Any
 
 from loguru import logger
 
-from ..dependencies import activity_feed, builtin_commands, engine_commands, info_bar_guard
+from ..dependencies import activity_feed, builtin_commands, info_bar_guard
 from .. import window_registry as ui_windows
 from . import ui_core
 from .title_core import _session_title_commit
@@ -24,19 +24,16 @@ def _session_focus(host: Any):
                 return False
             current.handle_recommended_question(session_id, "session")
             return True
-        win = ui_core._live_session(window_id, session_id)
+        win = ui_core._live_session(window_id, session_id, require_owner=True)
         if win is None and reopen:
-            from drifox_zero.application import service as _service
+            from ..dependencies import history_edits
 
             for candidate in ui_windows.alive_window_instances():
-                if ui_core._live_session(candidate._window_id, session_id):
+                if ui_core._live_session(candidate._window_id, session_id, require_owner=True):
                     win = candidate
                     break
             if win is None and tm and tm.get_current_window():
-                history = _service("service.session_storage:history")()
-                record = history.peek_session_record(session_id)
-                if record is None:
-                    record = history.get_session_by_session_id(session_id, cache_messages=False)
+                record = history_edits("navigation_record", session_id, mode="reopen")
                 if record:
                     win = tm.spawn_tab(tm.get_current_window(), session_record=record, project=record.get("project"))
         if win is None:
@@ -45,25 +42,18 @@ def _session_focus(host: Any):
         activate = getattr(tm, "activate_session_window", None) if tm is not None else None
         if callable(activate):
             try:
-                if activate(session_id) is True:
-                    return ui_core._raise_main_window(win.window())
-            except Exception as exc:  # noqa: BLE001 - 回退旧窗口索引路径
+                if activate(session_id) is not True:
+                    return False
+                return ui_core._raise_main_window(win.window())
+            except Exception as exc:
                 logger.debug(f"[Capability] 激活会话失败 session={session_id}: {exc}")
+                return False
         if tm and (index := tm._window_to_index.get(id(win), -1)) >= 0:
             tm._tab_panel.set_active_index(index)
             tm._show_conversation_view()
         return ui_core._raise_main_window(win.window())
 
     return focus
-
-
-def _activity_ui_state(state: Any) -> str:
-    """ActivityTable 状态 → 前端沿用的会话运行状态词表（idle 不收录）。"""
-    return {
-        "running": "streaming",
-        "waiting_answer": "question",
-        "error": "error",
-    }.get(str(getattr(state, "value", state) or ""), "")
 
 
 def _conversation_activity(host: Any, ctx: Any):
@@ -78,7 +68,8 @@ def _conversation_activity(host: Any, ctx: Any):
             return False
         from drifox_zero.capabilities.providers._subscriptions import listen_bus
 
-        return listen_bus(ctx, "conversation.activity", bus, EV_CONVERSATION_ACTIVITY, callback)
+        project = activity_feed.public_event
+        return listen_bus(ctx, "conversation.activity", bus, EV_CONVERSATION_ACTIVITY, lambda row: callback(project(row)))
 
     def sessions():
 
@@ -105,16 +96,10 @@ def _conversation_activity(host: Any, ctx: Any):
         """活动表投影：session_id → 运行状态（含切走后仍在后台跑的会话）。"""
         from ..dependencies import session_activity
 
-        out = {}
         try:
-            rows = session_activity.list_active()
+            return session_activity.public_states()
         except Exception:
-            return out
-        for row in rows:
-            state = _activity_ui_state(row.state)
-            if row.session_id and state:
-                out[row.session_id] = state
-        return out
+            return {}
 
     def subscribe_states(callback):
         """订阅活动表状态变化：后台会话开始/等待交互/报错/结束都会通知。
@@ -125,24 +110,17 @@ def _conversation_activity(host: Any, ctx: Any):
             return False
         from ..dependencies import session_activity
 
-        svc = session_activity
-
         from drifox_zero.capabilities.providers._subscriptions import listen
 
         def connect(deliver):
-            def forward(session_id, row) -> None:
-                payload = {
-                    "session_id": str(session_id or ""),
-                    "state": _activity_ui_state(row.state) if row is not None else "",
-                }
+            def forward(payload):
                 if not info_bar_guard.post_to_main(lambda: deliver(payload)):
                     try:
                         deliver(payload)
                     except Exception:
                         logger.exception("[Capability] 活动监听回调失败")
 
-            svc.add_activity_listener(forward)
-            return lambda: svc.remove_activity_listener(forward)
+            return session_activity.subscribe_states(forward)
 
         return listen(ctx, "conversation.activity", callback, connect)
 
@@ -163,10 +141,11 @@ def _command_read(host: Any):
 
         registry = ui_entries.UIPluginRegistry.get_instance()
         return {
-            "all": engine_commands().get_all_commands,
+            "all": builtin_commands.command_directory,
+            "bindings": lambda: builtin_commands.shortcut_directory(registry.get_ui_command_names()),
             "ui_names": registry.get_ui_command_names,
             "ui_version": registry.get_ui_commands_version,
-            "shortcuts": ui_entries.load_ui_command_shortcuts,
+            "shortcuts": builtin_commands.load_ui_command_shortcuts,
         }
 
     return api
@@ -179,12 +158,10 @@ def _command_reload(host: Any):
         def reload_all() -> None:
             builtin_commands.reload_all_commands()
 
-        from .. import ui_plugin_registry as ui_entries
-
         return {
             "reload": reload_all,
-            "save_shortcut": ui_entries.save_ui_command_shortcut,
-            "save_shortcuts": ui_entries.update_ui_command_shortcuts,
+            "save_shortcut": builtin_commands.save_ui_command_shortcut,
+            "save_shortcuts": builtin_commands.update_ui_command_shortcuts,
         }
 
     return api
@@ -216,7 +193,7 @@ def _model_set(host: Any):
         if effort_only:
             if not session_id or not window_id:
                 return {"ok": False, "error": "会话已关闭，请重新选择"}
-            from .. import session_effort
+            from ..dependencies import model_selection
 
             session = target_host.backend.session_by_id(session_id)
             if session is None:
@@ -224,33 +201,33 @@ def _model_set(host: Any):
             # Read the base configuration again after resetting an override, not a stale merged copy.
             config = target_host._get_session_model_config(session_id)
             if effort is not None:
-                error = session_effort.set_effort(session, config, config_id, model, effort)
+                error = model_selection.set_effort(session, config, config_id, model, effort)
                 if error:
                     return {"ok": False, "error": error}
                 if target_host.backend.get_current_session() is session:
                     target_host._session_dirty = True
                     target_host._update_settings_effort_btn()
                 config = target_host._get_session_model_config(session_id)
-            return {"ok": True, "effort": session_effort.describe(session, config)}
+            return {"ok": True, "effort": model_selection.describe_effort(session, config)}
         resolver = getattr(target_host, "_resolve_history_model_target", None)
         if not callable(resolver):
             return {"ok": False, "error": "not_found", "detail": "宿主窗口不支持模型解析"}
         try:
             target = resolver(str(model or ""), str(provider or ""), str(config_id or ""))
-        except Exception as e:  # noqa: BLE001 — 解析异常按 not_found 降级
-            logger.warning(f"[Capability] model.set 解析失败: {e}")
-            return {"ok": False, "error": "not_found", "detail": str(e)}
+        except Exception:  # noqa: BLE001 — 解析异常可能包含配置内容
+            logger.warning("[Capability] model.set 解析失败")
+            return {"ok": False, "error": "not_found", "detail": "模型解析失败"}
         if not target:
             return {"ok": False, "error": "not_found", "detail": "无法解析到唯一的供应商/模型组合"}
         resolved_cid, resolved_model = target
         if session_id:
             # 新调用方精确指定会话。后台会话只写自己的模型，不能改动前台的模型按钮。
-            if config_id and resolved_cid != config_id:
+            from ..dependencies import model_selection
+
+            identity = model_selection.session_target(target_host._valid_configs, target, config_id)
+            if identity is None:
                 return {"ok": False, "error": "not_found"}
-            info = target_host._valid_configs.get(resolved_cid) or {}
-            selected = target_host.backend.set_session_model(
-                session_id, resolved_cid, resolved_model, str(info.get("provider_name") or "")
-            )
+            selected = target_host.backend.set_session_model(session_id, *identity)
             if selected is None:
                 return {"ok": False, "error": "session_not_found"}
             if not selected:

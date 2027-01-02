@@ -23,12 +23,19 @@ def window(qapp, monkeypatch):
     win = main_widget.OpenAIChatToolWindow.__new__(main_widget.OpenAIChatToolWindow)
     QWidget.__init__(win)
     win._is_destroyed = False
+    win._displayed_session_id = "local"
+    session = SimpleNamespace(metadata={})
+    win.backend = SimpleNamespace(session_by_id=lambda sid: session if sid == "local" else None)
     win._current_provider_name = "id"
     win._current_model_name = "model"
     win._valid_configs = {"id": {"provider_name": "Test"}}
     win.cfg = SimpleNamespace(
         llm_saved_providers=SimpleNamespace(value={}),
-        llm_model_overrides=SimpleNamespace(value={"Test||model": {"声明_支持思考": True}}),
+        llm_model_overrides=SimpleNamespace(
+            value={"Test||model": {
+                "声明_支持思考": True, "声明_思考参数": "reasoning_effort", "声明_思考强度": ["low", "high"],
+            }}
+        ),
         set=save,
     )
     win._load_model_configs = Mock()
@@ -117,7 +124,9 @@ def test_effort_cycle_saves_raw_model_levels(window):
     assert window._settings_effort_label.text() == "轻量"
     for raw, title in (("high", "深入"), ("low", "轻量")):
         window._cycle_effort_level()
-        assert window._get_current_model_config()["思考等级"] == raw
+        assert window._get_session_model_config("local")["思考等级"] == raw
+        assert window._get_current_model_config()["思考等级"] == "low"
+        assert window._session_dirty
         assert window._settings_effort_label.text() == title
         assert raw in window.effort_btn.toolTip()
 

@@ -378,27 +378,8 @@ def _is_single_key(shortcut: str) -> bool:
 
 def _load_all_items() -> list:
     """获取系统内建命令 + UI 插件命令列表"""
-    items = []
     reader = _caps("command.read")
-    if reader is None:
-        return []
-    api = reader()
-    commands = api["all"]()
-    ui_cmd_names = api["ui_names"]()
-
-    for cmd in commands:
-        if cmd.get("type") != "command":
-            continue
-        if cmd["name"] in ui_cmd_names:
-            cmd["subtype"] = "ui_plugin"
-        items.append(cmd)
-
-    def _sort_key(item):
-        is_plugin = 1 if item.get("subtype") == "ui_plugin" else 0
-        return (is_plugin, item["name"])
-
-    items.sort(key=_sort_key)
-    return items
+    return reader()["bindings"]() if reader is not None else []
 
 
 # ── 命令分类 ──────────────────────────────────────────────

@@ -11,6 +11,7 @@ from PyQt5.QtCore import QEvent, QObject, QPoint, QRect, Qt, QTimer
 from PyQt5.QtGui import QCursor, QPainter, QRegion
 from PyQt5.QtWidgets import QWidget
 
+from .mounts import mount
 from .resources import _main, _ui_thread
 
 # 语义名固定，布局升级时仅此处适配。保护负责原生交互的绘制。
@@ -349,14 +350,11 @@ def surfaces(host, ctx):
                 del index[key]
                 item.close()
 
-        index[key] = item
-        try:
-            item.release = ctx.scope.on_dispose(lambda: _main(detach))
+        with mount(ctx.scope, _main, detach) as unmount:
+            index[key] = item
+            item.release = unmount
             item.sync()
             item.scan.start(350)
-        except BaseException:
-            detach()
-            raise
         return True
 
     return invoke

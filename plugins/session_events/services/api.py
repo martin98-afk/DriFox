@@ -4,7 +4,7 @@
 def register(services):
     publish_module = services.local_interfaces(register)
     publish_module(
-        "activity_feed", "..activity_feed", "publish", "EV_CONVERSATION_ACTIVITY", "activity_bus", "snapshot"
+        "activity_feed", "..activity_feed", "publish", "EV_CONVERSATION_ACTIVITY", "activity_bus", "snapshot", "public_event"
     )
     publish_module("conversation_activity", "..activity", "ActivityRow", "ActivityState")
     publish_module(

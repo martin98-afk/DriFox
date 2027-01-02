@@ -33,6 +33,8 @@ def _make_window(current_workdir=None, memory_manager=None):
     backend = MagicMock()
     backend.memory_manager = memory_manager if memory_manager is not None else MagicMock()
     win.backend = backend
+    win.history_manager = MagicMock()
+    win.history_manager.project_workspaces.side_effect = lambda name: [current_workdir[name]]
     return win
 
 
@@ -42,7 +44,7 @@ class TestRecoverDeadWorkdir:
         work.mkdir()
         win = _make_window({"P": str(work)})
         assert win._recover_dead_workdir("P", str(work)) == str(work)
-        win.backend.memory_manager.set_working_directory.assert_not_called()
+        win.history_manager.edit_project_settings.assert_not_called()
 
     def test_dead_worktree_falls_back_to_main(self, tmp_path):
         main = tmp_path / "app"
@@ -54,26 +56,28 @@ class TestRecoverDeadWorkdir:
 
         assert Path(recovered) == main
         assert win._current_workdir["P"] == recovered, "实例缓存必须同步，否则下次又读死路径"
-        win.backend.memory_manager.set_working_directory.assert_called_once_with("P", recovered)
+        win.history_manager.edit_project_settings.assert_called_once_with(
+            "P", "P", [str(dead)], [recovered], workspaces_only=True
+        )
 
     def test_empty_workdir_returned_as_is(self):
         win = _make_window()
         assert win._recover_dead_workdir("P", None) is None
         assert win._recover_dead_workdir("P", "") == ""
-        win.backend.memory_manager.set_working_directory.assert_not_called()
+        win.history_manager.edit_project_settings.assert_not_called()
 
     def test_dead_plain_dir_untouched(self, tmp_path):
         """非 .worktrees 形态的死路径（他机路径/未挂载盘）不猜，保持用户设置"""
         dead = str(tmp_path / "never-existed")
         win = _make_window({"P": dead})
         assert win._recover_dead_workdir("P", dead) == dead
-        win.backend.memory_manager.set_working_directory.assert_not_called()
+        win.history_manager.edit_project_settings.assert_not_called()
 
     def test_dead_worktree_without_main_repo_untouched(self, tmp_path):
         dead = str(tmp_path / "gone-main" / ".worktrees" / "feat")
         win = _make_window({"P": dead})
         assert win._recover_dead_workdir("P", dead) == dead
-        win.backend.memory_manager.set_working_directory.assert_not_called()
+        win.history_manager.edit_project_settings.assert_not_called()
 
     def test_dead_workdir_under_default_root_recreated(self, tmp_path, monkeypatch):
         """默认工作区内的死目录（用户/清理工具删了项目文件夹）就地补建，
@@ -86,7 +90,7 @@ class TestRecoverDeadWorkdir:
         win = _make_window()
         assert win._recover_dead_workdir("codegraph", str(dead)) == str(dead)
         assert dead.is_dir(), "默认工作区内的死路径必须自动重建"
-        win.backend.memory_manager.set_working_directory.assert_not_called()
+        win.history_manager.edit_project_settings.assert_not_called()
 
     def test_dead_workdir_under_builtin_root_recreated_with_override(self, tmp_path, monkeypatch):
         """用户改过默认项目目录后，旧项目仍指在内置 workspaces 下 → 同样自动补建"""
@@ -115,8 +119,8 @@ class TestRecoverDeadWorkdir:
         main.mkdir()
         dead = main / ".worktrees" / "gone"
         mm = MagicMock()
-        mm.set_working_directory.side_effect = RuntimeError("db locked")
         win = _make_window({"P": str(dead)}, memory_manager=mm)
+        win.history_manager.edit_project_settings.side_effect = RuntimeError("db locked")
 
         recovered = win._recover_dead_workdir("P", str(dead))
 

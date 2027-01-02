@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Callable
 
+from .mounts import mount
 from .resources import _main, _ui_thread
 
 
@@ -333,8 +334,8 @@ def _attach(reg, scope, slot, entry_id, binding, options):
             _refresh(reg, scope.plugin, slot)
 
     # 注册按钮时附带的命令或控件通知可能失败，部分写入也要撤回。
-    reg._slot_handles[lease] = (token, scope, detach)
-    try:
+    with mount(scope, _main, detach) as unmount:
+        reg._slot_handles[lease] = (token, scope, unmount)
         try:
             if binding.register(scope.plugin, entry_id, **dict(binding.fixed), **options) is False:
                 raise PermissionError(f"前端拒绝挂载 {slot}/{entry_id}")
@@ -347,14 +348,7 @@ def _attach(reg, scope, slot, entry_id, binding, options):
                 spec = reg._ui_commands[name]
                 if spec[2] == scope.plugin and name in (entry_id, f"{scope.plugin}:{entry_id}"):
                     commands[name] = spec
-        if lease not in reg._slot_handles:
-            raise RuntimeError("注册期间插件已卸载")
-        release = scope.on_dispose(lambda: _main(detach))
-    except BaseException:
-        detach()
-        raise
-    reg._slot_handles[lease] = (token, scope, release)
-    _refresh(reg, scope.plugin, slot)
+        _refresh(reg, scope.plugin, slot)
     return True
 
 

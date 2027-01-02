@@ -16,10 +16,9 @@ from ..tab_manager_window import TabManagerWindow
 
 
 def _read_for_display(history, sid):
-    prepare = getattr(history, "prepare_session_open", None)
-    if callable(prepare):
-        return prepare(sid)
-    return history.get_session_by_session_id(sid, cache_messages=False)
+    from ...dependencies import history_edits
+
+    return history_edits("navigation_record", sid, mode="display", history=history)
 
 
 def _restore_for_display(backend, record, snapshot, prepared):

@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import contextlib
 import time
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-import orjson as json
 from loguru import logger
 from PyQt5.QtCore import QEvent, Qt, QTimer
 from PyQt5.QtWidgets import QApplication, QWidget
@@ -1247,12 +1245,6 @@ class HistorySessionMixin(ConversationHost):
         if self.backend.session_removal_busy(session_id):
             InfoBar.warning("暂时无法归档", "请等待该会话生成、排队和保存结束。", parent=self.window())
             return False
-        # 全量列表 index 在本方法内解析、消费，不向调用方泄露
-        full_index = self.history_manager.find_index_by_session_id(session_id)
-        if full_index is None:
-            # 会话不存在（并发归档 / 已被删除）
-            return False
-
         def _on_archived(archived_ids: list):
             if getattr(self, "_is_destroyed", False):
                 return
@@ -1273,7 +1265,7 @@ class HistorySessionMixin(ConversationHost):
             self._notify_history_data_changed()
             self._refresh_chat_tree()
 
-        return bool(self.history_manager.archive_session_ids_async([session_id], on_done=_on_archived))
+        return history_edits("history_archive", self.history_manager, session_id, _on_archived)
 
     def _on_team_archive_requested(self, run_id: str):
         """归档团队会话（合并条目「归档」按钮）
@@ -1324,13 +1316,13 @@ class HistorySessionMixin(ConversationHost):
         # 与后端 rename 的长度约束保持一致，避免先写入历史再被会话服务拒绝。
         if not session_id or not new_title or len(new_title) > 512 or not self.history_manager:
             return False
-        if not self.history_manager.rename_session(session_id, new_title):
+        if not history_edits("history_manual_title", self.history_manager, session_id, new_title):
             return False
         current = self.session_manager.get_current_session() if self.session_manager else None
         is_current = current is not None and current.session_id == session_id
         lookup = getattr(getattr(self, "backend", None), "session_by_id", None)
         target = current if is_current else lookup(session_id) if callable(lookup) else None
-        if target is not None:
+        if target is not None and target.session_id == session_id:
             target.set_topic_summary(new_title)
             target.set_user_edited_title(True)
             _edit_session(self, target, "rename", title=new_title, manual=True)
@@ -1350,7 +1342,7 @@ class HistorySessionMixin(ConversationHost):
         if not file_path:
             return
 
-        imported_session = self.history_manager.import_from_json(file_path)
+        imported_session = history_edits("history_import", self.history_manager, file_path)
         if imported_session:
             # 会话数据变更统一通知：刷新历史卡片 + 失效欢迎卡片（新导入会话
             # 应出现在 recent_sessions/top_by_count）+ 跨窗口广播
@@ -1369,34 +1361,15 @@ class HistorySessionMixin(ConversationHost):
                 self, InfoBar.error, title="导入失败", content="无法解析会话文件，请确认文件格式正确", duration=3000
             )
             logger.warning(f"[导入会话] 失败: {file_path}")
+        return bool(imported_session)
 
     def _on_archived_session_restored(self, file_path: str, *, notify: bool = True) -> bool:
         """恢复归档会话到历史会话"""
         if not self.history_manager:
             return False
 
-        path = Path(file_path)
-
-        def file_version():
-            try:
-                info = path.stat()
-            except OSError:
-                return None
-            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-        # 读取或写入期间，其他窗口可能刚把同名归档改写或替换。不能把新版一并清掉。
-        before = file_version()
-        imported_session = self.history_manager.import_from_json(file_path)
+        imported_session, kept = history_edits("history_restore_archive", self.history_manager, file_path)
         if imported_session:
-            kept = imported_session.get("_keep_source", False) or before is None or file_version() != before
-            if not kept:
-                try:
-                    path.unlink()
-                    logger.info(f"[恢复会话] 已删除归档文件: {file_path}")
-                except Exception as e:
-                    kept = True
-                    logger.warning(f"[恢复会话] 删除归档文件失败: {e}")
-
             # 刷新归档列表（归档 tab 下立即生效；历史 tab 下由 notify 兜底）
             self._refresh_history_page_if_active()
             # 会话数据变更统一通知：刷新历史卡片（恢复的会话重新出现在
@@ -1429,6 +1402,9 @@ class HistorySessionMixin(ConversationHost):
         """彻底删除归档会话"""
         from ..common_dialogs import ConfirmDialog
 
+        version = history_edits("history_archive_version", file_path)
+        if not version:
+            return False
         # 确认对话框
         _confirmed: list[bool] = [False]
 
@@ -1448,12 +1424,11 @@ class HistorySessionMixin(ConversationHost):
         _dialog.confirmed.connect(_on_delete_confirm)
         _dialog.exec_()
         if not _confirmed[0]:
-            return
+            return False
 
         try:
-            import os
-
-            os.remove(file_path)
+            if not history_edits("history_delete_archive", file_path, version):
+                raise OSError("归档已发生变化，请刷新后再试")
             logger.info(f"[彻底删除] 成功: {file_path}")
 
             # 刷新归档列表
@@ -1463,25 +1438,17 @@ class HistorySessionMixin(ConversationHost):
             self._notify_history_data_changed()
 
             _bottom_notice(self, InfoBar.success, title="删除成功", content="归档会话已彻底删除", duration=2000)
+            return True
         except Exception as e:
             logger.error(f"[彻底删除] 失败: {e}")
             _bottom_notice(self, InfoBar.error, title="删除失败", content=f"无法删除文件：{str(e)}", duration=3000)
+            return False
 
     def _on_archived_session_renamed(self, file_path: str, new_title: str):
         """重命名归档会话"""
         try:
-            # 读取文件
-            with open(file_path, "r", encoding="utf-8") as f:
-                content = f.read()
-                data = json.loads(content)
-
-            # 更新标题
-            data["title"] = new_title
-
-            # 写回文件
-            with open(file_path, "wb") as f:
-                f.write(json.dumps(data, option=json.OPT_INDENT_2))
-
+            if not history_edits("history_rename_legacy_archive", file_path, new_title):
+                raise OSError("归档已变化或不支持改名")
             logger.info(f"[归档会话重命名] 成功: {file_path} -> {new_title}")
 
             # 刷新归档列表
