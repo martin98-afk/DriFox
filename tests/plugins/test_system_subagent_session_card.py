@@ -669,3 +669,157 @@ def test_reopen_finished_task_refreshes_turns_added_while_hidden(card, monkeypat
     card._poll_update()
     assert card._poll_timer is None
     assert card._logs[-1]["data"]["status"] == "finished"
+
+
+# ── 会话卡滚轮桥接、平滑曲线与运行中防拽底 ──
+
+
+def _wheel_event(*, angle=0, pixel=0):
+    from PyQt5.QtCore import QPoint, QPointF, Qt
+    from PyQt5.QtGui import QWheelEvent
+
+    return QWheelEvent(
+        QPointF(10, 10),
+        QPointF(100, 100),
+        QPoint(0, pixel),
+        QPoint(0, angle),
+        Qt.NoButton,
+        Qt.NoModifier,
+        Qt.NoScrollPhase,
+        False,
+    )
+
+
+def test_session_card_exposes_chat_scroll_area_and_smooth_wheel(card):
+    """内嵌 MessageCard / CodeWebViewer 沿 host.chat_scroll_area 找外层滚动容器；
+    外层必须启动与主会话同档的平滑过渡和首帧立即响应。"""
+    from plugins.qt_frontend.widgets.modules.chat_area_module import _CHAT_WHEEL_MS
+    from plugins.qt_frontend.utils.scroll_tuning import _INSTALLED_ATTR
+
+    assert card.chat_scroll_area is card.scroll_area
+    flt = card.scroll_area.__dict__[_INSTALLED_ATTR]
+    assert flt is not None
+    assert flt._smooth_ms == _CHAT_WHEEL_MS
+    assert flt._immediate_frame is True
+
+
+def test_wheel_from_viewer_scrolls_session_card_area(card, monkeypatch):
+    """正文铺满视口：归属裁决拿到本卡 scroll_area，滚轮事件推进它，而非落空没人管。"""
+    from PyQt5.QtWidgets import QApplication
+    from plugins.qt_frontend.utils.motion import Animations
+    from plugins.qt_frontend.utils.scroll_tuning import _INSTALLED_ATTR
+
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
+    monkeypatch.setattr(QApplication, "wheelScrollLines", staticmethod(lambda: 3))
+    card.load("t-wheel", "coder", [{"type": "ai_response", "content": "正文" * 200}], {"status": "finished"})
+    monkeypatch.setattr(card._message_card, "_is_effectively_visible", lambda: True)
+    card._message_card.ensure_rendered()
+    area = card.scroll_area
+    bar = area.verticalScrollBar()
+    bar.setRange(0, 3000)
+    bar.setValue(1000)
+    viewer = card._message_card.viewer
+    monkeypatch.setattr(viewer, "_full_card_height", True, raising=False)
+    assert viewer._chat_scroll_area() is area
+
+    ev = _wheel_event(angle=-120)
+    viewer.wheelEvent(ev)
+    assert ev.isAccepted()
+    assert bar.value() > 1000  # immediate_frame 首帧立即走，非等 160ms 才动
+    # 平滑参数生效：仍有未走完的余量留给过渡计时器，而不是一次性瞬跳到终点
+    flt = area.__dict__[_INSTALLED_ATTR]
+    assert flt._timer is not None and flt._timer.isActive()
+    flt._stop_animation()
+
+
+def test_running_poll_does_not_yank_reader_who_scrolled_up(card, monkeypatch):
+    """运行中用户上滚离开底部后：轮询新增量不排贴底，已排队未执行的延迟贴底也会被作废；
+    用户滚回底部跟随恢复；初始贴底时新日志照常跟到底。"""
+    from PyQt5.QtCore import QTimer
+    from plugins.qt_frontend.utils.motion import Animations
+    from plugins.qt_frontend.utils.scroll_tuning import _INSTALLED_ATTR, scroll_wheel_to
+    from PyQt5.QtWidgets import QApplication
+
+    monkeypatch.setattr(Animations, "motion_enabled", staticmethod(lambda: True))
+    monkeypatch.setattr(QApplication, "wheelScrollLines", staticmethod(lambda: 3))
+
+    queued = []
+    orig_single_shot = QTimer.singleShot
+
+    def fake_single_shot(ms, cb):
+        if ms == 100:
+            queued.append(cb)
+        else:
+            orig_single_shot(ms, cb)
+
+    # 拦截模块里引用到的 QTimer（PyQt5.QtCore.QTimer 全局类方法替换在 setUp 后执行）
+    logs = [{"type": "ai_response", "content": "初始正文"}]
+    monkeypatch.setattr(QTimer, "singleShot", staticmethod(fake_single_shot))
+
+    card.load("t-run", "coder", logs, {"status": "running"}, None)
+    monkeypatch.setattr(card, "_sync_message_card", lambda: None)
+
+    area = card.scroll_area
+    bar = area.verticalScrollBar()
+    flt = area.__dict__[_INSTALLED_ATTR]
+    flt._stop_animation()
+
+    bar.setRange(0, 2000)
+    bar.setValue(2000)  # 当前贴底
+    queued.clear()
+
+    # 1) 初始贴底：新日志到 → 排入延迟贴底，执行后落底
+    new_logs = [*logs, {"type": "ai_response", "content": "追加1"}]
+    card._check_and_update(new_logs, {"status": "running"}, "running")
+    assert len(queued) == 1
+    cb_first = queued.pop(0)
+    bar.setMaximum(2200)
+    bar.setValue(2000)  # maximum 增长导致暂时离底 200px
+    cb_first()
+    assert bar.value() == bar.maximum()
+
+    # 2) 排了一个贴底任务后（100ms 内）用户上滚一格：旧贴底回调执行时不得拽回底部
+    bar.setMaximum(2400)
+    bar.setValue(2400)
+    card._auto_scroll_latest()
+    assert queued
+    pending_cb = queued.pop(0)
+
+    bar.setValue(2000)
+    scroll_wheel_to(area, _wheel_event(angle=120))  # 向上滚（angleDelta.y > 0）
+    assert card._stick_to_bottom_follow is False
+    user_pos = bar.value()
+    bar.setMaximum(2600)  # 期间上方正文长高把 maximum 推高
+    pending_cb()  # 执行那个 100ms 前已排队的贴底任务
+    assert bar.value() == user_pos
+
+    # 用户保持在阅读位置，连续两次轮询新日志均不推拽动
+    logs2 = [*new_logs, {"type": "ai_response", "content": "追加2"}]
+    queued.clear()
+    card._check_and_update(logs2, {"status": "running"}, "running")
+    # 位置离底 600px > 120 容差 → 本来就不该排贴底
+    assert not queued
+    bar.setValue(bar.maximum() - 40)  # 即便位置还在 120px 容差带内，派生跟随标志 blocked 也不能排
+    card._check_and_update([*logs2, {"type": "ai_response", "content": "追加3"}], {"status": "running"}, "running")
+    assert not queued
+
+    # 用户向下滚回底部附近 → 取消 _stick_to_bottom_follow=False 并恢复跟随
+    bar.setValue(bar.maximum() - 20)
+    scroll_wheel_to(area, _wheel_event(angle=-120))  # 向下滚（angleDelta.y < 0）
+    assert card._stick_to_bottom_follow is True
+    # hold 窗口内再发一次从底部向下滚的输入，模拟落底一格
+    bar.setValue(bar.maximum() - 10)
+    scroll_wheel_to(area, _wheel_event(angle=-120))
+    bar.setValue(bar.maximum() - 180)
+    queued.clear()
+    card._check_and_update([*logs2, {"type": "ai_response", "content": "追加4"}], {"status": "running"}, "running")
+    if queued:
+        queued.pop(0)()
+        assert bar.value() == bar.maximum()
+    else:
+        # 近距离容差内本身也属于平底，不会连拽；手动调一次贴底任务须立即执行
+        card._auto_scroll_latest()
+        queued.pop(0)()
+        assert bar.value() == bar.maximum()
+
+    flt._stop_animation()

@@ -11,6 +11,7 @@
 - ``BaseSettingsCard`` 仍复用宿主 UI 基类（标题栏 + 内容区布局），不重造外壳。
 """
 
+import importlib
 import time
 from collections import Counter
 from typing import Any, Callable, Dict, List, Optional
@@ -25,6 +26,7 @@ from drifox_zero.sdk import (
     PrimaryPushButton,
     WebView,
     get_font_family_css,
+    install_fast_wheel,
     get_icon,
     is_light_theme,
     qcolor_from_token,
@@ -191,6 +193,10 @@ _FAILED_STATUSES = frozenset({"error", "failed", "cancelled", "stalled", "timeou
 # 历史数据兼容：旧版 worker 把执行异常降级成结果字符串（result="执行出错: xxx"），
 # DB 状态仍是 finished、error 为空，只靠状态判不出来，必须看正文前缀。
 _FAILED_RESULT_PREFIXES = ("执行出错:", "执行失败:", "SubAgent execution error:")
+# 与主会话 chat_area_module.install_chat_scrolling 对齐：相邻两格重叠推进，首帧立即响应。
+_SESSION_WHEEL_SMOOTH_MS = 160
+_SESSION_STICK_BOTTOM_TOLERANCE_PX = 48
+_SESSION_STICK_RECENTRE_PX = 32
 _LOG_EVENT_TYPES = frozenset(
     {"progress", "thinking", "ai_response", "tool_call", "tool_result", "tool_error", "finish"}
 )
@@ -315,8 +321,83 @@ class SubAgentSessionCard(BaseSettingsCard):
         # 懒创建：构造不建 WebView（隐藏互斥后硬释放，renderer 是进程级开销）
         self._web_view: Optional[WebView] = None
         self._message_card = None
+        # 贴底跟随状态：只由真实用户滚动输入改判，不靠固定距离容差猜测意图。
+        self._stick_to_bottom_follow = True
+        self._user_scroll_hold_until = 0.0
+        self._last_input_near_bottom = True
+        self._pending_follow_new_gen = 0
+        self._auto_scroll_handles: set = set()
 
         self._setup_ui()
+        self._setup_session_scroll()
+
+    @property
+    def chat_scroll_area(self):
+        """暴露给内嵌 MessageCard / CodeWebViewer 定位外层滚动容器。
+
+        内嵌正文的宿主属性名固定找 ``_parent.chat_scroll_area``。不暴露此别名时，
+        发生在正文上的滚轮无法交给本卡已装接管器的滚动区，只能冒泡被 Qt 原始
+        ``wheelEvent`` 一格一格瞬移或落进 Servo 内层裁剪框。
+        """
+        return self.scroll_area
+
+    def _setup_session_scroll(self) -> None:
+        """把 SystemCardFrame 默认的瞬跳滚轮调整为主会话平滑曲线，并接上输入感知。"""
+        tuning = importlib.import_module(install_fast_wheel.__module__)
+        area = self.scroll_area
+        bar = area.verticalScrollBar()
+        install_fast_wheel(area)  # 幂等；确保 _FastWheelFilter 装在 viewport 上
+        flt = area.__dict__.get(getattr(tuning, "_INSTALLED_ATTR", "_drifox_fast_wheel_filter"), None)
+        if flt is not None:
+            flt._smooth_ms = _SESSION_WHEEL_SMOOTH_MS
+            flt._immediate_frame = True
+        hook = getattr(tuning, "set_wheel_input_hook", None)
+        if callable(hook):
+            hook(area, self._on_wheel_input, with_event=True)
+        bar.actionTriggered.connect(self._on_scrollbar_action_triggered)
+
+    def _on_wheel_input(self, event) -> None:
+        delta = event.pixelDelta().y() if not event.pixelDelta().isNull() else event.angleDelta().y()
+        if not delta:
+            return
+        self._note_user_scroll_intent(delta=delta, hold_ms=450)
+
+    def _on_scrollbar_action_triggered(self, action) -> None:
+        from PyQt5.QtWidgets import QAbstractSlider
+
+        # programatic setValue 不触发 actionTriggered，这里只收用户点轨道 / 翻页动作。
+        if action in (
+            QAbstractSlider.SliderSingleStepSub,
+            QAbstractSlider.SliderPageStepSub,
+            QAbstractSlider.SliderToMinimum,
+        ):
+            delta = 1
+        else:
+            delta = -1
+        self._note_user_scroll_intent(delta=delta, hold_ms=300)
+
+    def _note_user_scroll_intent(self, *, delta: float, hold_ms: int) -> None:
+        """按真实滚动方向（up = delta > 0）更新贴底跟随标志并刷新输入保护窗口。"""
+        self._user_scroll_hold_until = time.monotonic() + max(0, hold_ms) / 1000.0
+        bar = self.scroll_area.verticalScrollBar()
+        self._last_input_near_bottom = (bar.maximum() - bar.value()) <= _SESSION_STICK_BOTTOM_TOLERANCE_PX
+        if delta > 0:
+            # 上滚意图：正发生在底部容差内（正在从贴底起步离开），同样需要取消跟随。
+            self._stick_to_bottom_follow = False
+            self._invalidate_pending_follow_scroll()
+        elif self._last_input_near_bottom:
+            self._stick_to_bottom_follow = True
+
+    def _invalidate_pending_follow_scroll(self) -> None:
+        self._pending_follow_new_gen += 1
+
+    def _wants_follow_bottom(self) -> bool:
+        if not self._stick_to_bottom_follow:
+            return False
+        if time.monotonic() < self._user_scroll_hold_until and not self._last_input_near_bottom:
+            # 正在滚轮输入窗口内、且最近输入起点不在底部（例如下滚途中路过底部容差）→ 不抢动画
+            return False
+        return True
 
     def _setup_ui(self):
         """初始化内容区：摘要信息栏 + 日志内容 WebView"""
@@ -864,10 +945,27 @@ class SubAgentSessionCard(BaseSettingsCard):
         self._update_summary_bar()
         self.title_label.setTextFormat(Qt.PlainText)
         self.set_title_text(f"{self._agent_name} — 会话日志")
+        self._reset_session_scroll_on_load()
         self._render_logs()
 
         # ── 如果任务还在运行且提供了 logs_provider，启动定时轮询 ──
         self._start_polling()
+
+    def _reset_session_scroll_on_load(self) -> None:
+        """重新加载任务时取消旧滚轮余量与旧排队贴底，恢复到开头/新跟随态。"""
+        self._stick_to_bottom_follow = True
+        self._user_scroll_hold_until = 0.0
+        self._last_input_near_bottom = True
+        self._invalidate_pending_follow_scroll()
+        try:
+            bar = self.scroll_area.verticalScrollBar()
+            tuning = self._scroll_tuning_module()
+            flt = self.scroll_area.__dict__.get(getattr(tuning, "_INSTALLED_ATTR", "_drifox_fast_wheel_filter"), None)
+            if flt is not None:
+                flt._stop_animation()
+            bar.setValue(bar.minimum())
+        except RuntimeError:
+            pass
 
     def _has_active_turn(self) -> bool:
         # 从早先的来信打开线程时，所选任务可能已经结束，后续轮次仍在执行。
@@ -894,6 +992,10 @@ class SubAgentSessionCard(BaseSettingsCard):
     def clear(self):
         """清除内容，停止轮询，释放 WebEngine 页面与临时文件"""
         self._stop_polling()
+        self._stick_to_bottom_follow = True
+        self._user_scroll_hold_until = 0.0
+        self._last_input_near_bottom = True
+        self._invalidate_pending_follow_scroll()
         self._log_cursor = None
         self._task_id = ""
         self._no_task.show()
@@ -1030,7 +1132,7 @@ class SubAgentSessionCard(BaseSettingsCard):
                     self._render_logs()
                     if status not in _ACTIVE_STATUSES and not self._has_active_turn():
                         self._stop_polling()
-                    else:
+                    elif self._wants_follow_bottom():
                         self._auto_scroll_latest()
                     return True
                 return False
@@ -1089,8 +1191,8 @@ class SubAgentSessionCard(BaseSettingsCard):
         # 更新摘要栏
         self._update_summary_bar()
 
-        # 如果用户在底部，自动滚动到最新内容
-        if near_bottom and (has_new_logs or just_finished):
+        # 只有仍处于贴底跟随（而非刚上滚浏览或仍在滚轮滑动窗口内）才自动贴底
+        if (has_new_logs or just_finished) and self._wants_follow_bottom() and near_bottom:
             self._auto_scroll_latest()
 
         # 如果任务完成，停止轮询
@@ -1098,18 +1200,35 @@ class SubAgentSessionCard(BaseSettingsCard):
             self._stop_polling()
 
     def _auto_scroll_latest(self):
-        """增量更新后自动滚动到最底部（最新日志）。"""
+        """增量更新后自动滚动到底部：仅在用户仍处于贴底跟随时执行。
+
+        用代际令牌 + 执行时二次复核跟随态，防止 100ms 延迟内用户已上滚离开，
+        旧排队回调仍把视口拽回底部打断阅读。
+        """
         if self._message_card is None:
+            self._invalidate_pending_follow_scroll()
             return
+        gen = self._pending_follow_new_gen
 
         def _scroll() -> None:
+            if gen != self._pending_follow_new_gen or not self._wants_follow_bottom():
+                return
             try:
                 bar = self.scroll_area.verticalScrollBar()
+                area = self.scroll_area
+                tuning = self._scroll_tuning_module()
+                flt = area.__dict__.get(getattr(tuning, "_INSTALLED_ATTR", "_drifox_fast_wheel_filter"), None)
+                if flt is not None:
+                    flt._stop_animation()
                 bar.setValue(bar.maximum())
             except RuntimeError:
                 pass  # 卡片已销毁，延迟回调直接跳过
 
         QTimer.singleShot(100, _scroll)
+
+    @staticmethod
+    def _scroll_tuning_module():
+        return importlib.import_module(install_fast_wheel.__module__)
 
     def _update_summary_bar(self):
         self._summary_bar.show()
