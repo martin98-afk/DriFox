@@ -255,6 +255,165 @@ def test_sync_welcome_card_tabs_falls_back_when_current_tab_unloaded(reg, qtbot)
     assert card._welcome_mode == "sessions"
 
 
+def test_preferred_welcome_tab_restored_after_unload_and_reload(reg, qtbot):
+    card = MessageCard("welcome", animate_entry=False)
+    qtbot.addWidget(card)
+    win = _FakeWelcomeWindow(card)
+    card.set_welcome_mode("token-usage")
+    reg._welcome_tabs.pop("token-usage")
+    assert win._sync_welcome_card_tabs()
+    assert card._welcome_mode == "sessions"
+    assert card._welcome_deferred_mode == "token-usage"
+
+    reg.register_welcome_tab("token-usage", "token-usage", "用量", lambda ctx: "<p>最新</p>")
+    assert win._sync_welcome_card_tabs()
+    assert card._welcome_mode == "token-usage"
+    assert card._welcome_deferred_mode == ""
+
+
+def test_manual_selection_cancels_preferred_tab_restore(reg, qtbot):
+    card = MessageCard("welcome", animate_entry=False)
+    qtbot.addWidget(card)
+    win = _FakeWelcomeWindow(card)
+    card.set_welcome_mode("token-usage")
+    reg._welcome_tabs.pop("token-usage")
+    assert win._sync_welcome_card_tabs()
+    assert card._welcome_deferred_mode == "token-usage"
+
+    with qtbot.waitSignal(card.welcomeModeChanged) as selection:
+        card._on_welcome_mode_tab_clicked("sessions")
+    assert selection.args == ["sessions"]
+    assert not card._welcome_deferred_mode
+    reg.register_welcome_tab("token-usage", "token-usage", "用量", lambda ctx: "<p>最新</p>")
+    assert win._sync_welcome_card_tabs()
+    assert card._welcome_mode == "sessions"
+
+
+def test_hidden_conversation_welcome_cards_are_invalidated_without_render(reg, qtbot):
+    render = Mock(return_value="<p>更新</p>")
+    windows = {}
+    for i in range(12):
+        card = MessageCard("welcome", animate_entry=False)
+        qtbot.addWidget(card)
+        card.set_welcome_mode("token-usage")
+        card.hide()
+        win = _FakeWelcomeWindow(card)
+        win._displayed_session_id = f"conversation-{i}"
+        win._invalidate_welcome_card = Mock()
+        windows[str(i)] = win
+    reg.register_welcome_tab("token-usage", "token-usage", "用量", render)
+    reg._window_main_widgets = windows
+    reg._refresh_welcome_cards({"token-usage"})
+    render.assert_not_called()
+    for win in windows.values():
+        win._invalidate_welcome_card.assert_called_once_with()
+
+
+def test_hidden_empty_welcome_refresh_coalesces_until_shown(reg, qtbot, qapp):
+    class Window(QWidget):
+        _rerender_welcome_card = WelcomeMixin._rerender_welcome_card
+        _sync_welcome_card_tabs = WelcomeMixin._sync_welcome_card_tabs
+        _welcome_card_tabs_stale = WelcomeMixin._welcome_card_tabs_stale
+        _welcome_project_context_key = WelcomeMixin._welcome_project_context_key
+        _prepare_cached_welcome_card = WelcomeMixin._prepare_cached_welcome_card
+        _initial_welcome_mode = staticmethod(lambda: "sessions")
+
+        def __init__(self):
+            super().__init__()
+            card = MessageCard("welcome", parent=self, animate_entry=False)
+            self._window_id = "w1"
+            self._welcome_card_cache = {"w1": card}
+            self._displayed_session_id = None
+            self._invalidate_welcome_card = Mock()
+            self._schedule_initial_welcome = Mock()
+            QVBoxLayout(self).addWidget(card)
+
+    win = Window()
+    qtbot.addWidget(win)
+    card = win._welcome_card_cache["w1"]
+    card.set_welcome_mode("token-usage")
+    reg._window_main_widgets = {"w1": win}
+    render = Mock(return_value="<p>更新</p>")
+    reg.register_welcome_tab("token-usage", "token-usage", "更新", render)
+    reg._refresh_welcome_cards({"token-usage"})
+    reg._refresh_welcome_cards({"token-usage"})
+    render.assert_not_called()
+    win._invalidate_welcome_card.assert_not_called()
+    assert card._welcome_registry_dirty
+    win.show()
+    qapp.processEvents()
+    qapp.processEvents()
+    render.assert_called_once()
+    assert not card._welcome_registry_dirty
+    assert card._welcome_tab_labels[-1] == "更新"
+
+
+def test_single_welcome_reused_within_project_and_refreshes_in_place_across_projects(reg, qtbot):
+    from plugins.qt_frontend.widgets.conversation.message_batches_mixin import MessageBatchMixin
+    class Window(QWidget):
+        _get_or_create_welcome_card = MessageBatchMixin._get_or_create_welcome_card
+        _rerender_welcome_card = WelcomeMixin._rerender_welcome_card
+        _sync_welcome_card_tabs = WelcomeMixin._sync_welcome_card_tabs
+        _welcome_card_tabs_stale = WelcomeMixin._welcome_card_tabs_stale
+        _welcome_project_context_key = WelcomeMixin._welcome_project_context_key
+        _prepare_cached_welcome_card = WelcomeMixin._prepare_cached_welcome_card
+        _initial_welcome_mode = staticmethod(lambda: "token-usage")
+
+        def __init__(self):
+            super().__init__()
+            self._window_id = "w1"
+            self._welcome_card_cache = {}
+            self._current_project = "A"
+            self._current_workdir = {"A": "/a", "B": "/b"}
+            self._current_session_id = "a0"
+            self._displayed_session_id = None
+            self.handle_recommended_question = Mock()
+            self._on_welcome_mode_changed = Mock()
+            self._invalidate_welcome_card = Mock()
+            QVBoxLayout(self)
+
+        def _build_ui_context(self):
+            return {"project_name": self._current_project,
+                    "project_root": self._current_workdir[self._current_project],
+                    "session_id": self._current_session_id}
+
+    contexts = []
+    def render(ctx):
+        contexts.append((ctx["project_name"], ctx["project_root"], ctx["session_id"]))
+        return "<p>内容</p>"
+    reg.register_welcome_tab("token-usage", "token-usage", "用量", render)
+    win = Window()
+    qtbot.addWidget(win)
+    win.show()
+    card = win._get_or_create_welcome_card()
+    win.layout().addWidget(card)
+    assert contexts == [("A", "/a", "a0")]
+    for i in range(1, 13):
+        win._current_session_id = f"a{i}"
+        card.hide()
+        assert win._get_or_create_welcome_card() is card
+        card.show()
+    assert len(contexts) == 1
+    win._current_project = "B"
+    win._current_session_id = "b1"
+    assert win._get_or_create_welcome_card() is card
+    assert contexts[-1] == ("B", "/b", "b1") and len(contexts) == 2
+
+    # 真正的插件变化仍会刷新；后台会话的通知只留一份待处理意图。
+    win._displayed_session_id = "b1"
+    card.hide()
+    reg._window_main_widgets = {"w1": win}
+    reg._refresh_welcome_cards({"token-usage"})
+    reg._refresh_welcome_cards({"token-usage"})
+    assert len(contexts) == 2 and card._welcome_registry_dirty
+    assert win._welcome_card_cache["w1"] is card
+    win._displayed_session_id = None
+    assert win._get_or_create_welcome_card() is card
+    assert len(contexts) == 3
+    assert not card._welcome_registry_dirty
+    win._invalidate_welcome_card.assert_not_called()
+
+
 def test_rerender_welcome_card_returns_bool(qtbot):
     """真实 _rerender_welcome_card：成功 True；set_welcome_mode 抛异常 False。"""
     card = MessageCard("welcome", animate_entry=False)

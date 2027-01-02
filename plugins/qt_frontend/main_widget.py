@@ -3443,7 +3443,7 @@ class OpenAIChatToolWindow(
                 # 表，无条件 invalidate+重建 = 每次新建对话页白付一次 QWebEngineView
                 # 重建（100-500ms/窗口），实测单窗欢迎卡被重建 4-5 次。
                 try:
-                    if self._welcome_card_tabs_stale():
+                    if self._welcome_card_tabs_stale() and not self._sync_welcome_card_tabs():
                         self._invalidate_welcome_card()
                         if getattr(self, "_displayed_session_id", None) is None:
                             self._show_initial_welcome()

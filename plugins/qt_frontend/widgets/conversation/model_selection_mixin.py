@@ -1590,9 +1590,7 @@ class ModelSelectionMixin(ConversationHost):
         footer = self.__dict__.get("_welcome_footer")
         if same_agent and footer is not None and footer.showing_home:
             return
-        # 🛡️ 失效欢迎卡片缓存：卡片内容依赖 _current_agent（智能体名称/描述）。
-        # 切换智能体不影响当前会话消息，但若欢迎卡片正在显示需重建。
-        self._invalidate_welcome_card()
+        # 欢迎页不展示当前智能体名称/描述，普通角色切换不重建窗口级卡片。
         if self._displayed_session_id is None and not skip_welcome:
             # 当前正显示欢迎卡片（空会话），立即重建
             self._show_initial_welcome()

@@ -84,27 +84,20 @@ class TestInvalidateWelcomeCardMethod:
 class TestInvalidationCallSites:
     """关键变更点已调用 _invalidate_welcome_card()"""
 
-    def test_create_new_session_invalidates(self):
-        """_create_new_session 入口处失效（避免 sip.isdeleted 竞态）"""
+    def test_create_new_session_reuses(self):
         method = method_node("_create_new_session")
         assert method is not None
-        assert _method_calls(method, "_invalidate_welcome_card"), (
-            "_create_new_session 未调用 _invalidate_welcome_card()"
-        )
+        assert not _method_calls(method, "_invalidate_welcome_card")
 
-    def test_on_project_selected_invalidates(self):
-        """_on_project_selected 切换项目后失效"""
+    def test_on_project_selected_reuses(self):
         method = method_node("_on_project_selected")
         assert method is not None
-        assert _method_calls(method, "_invalidate_welcome_card"), (
-            "_on_project_selected 未调用 _invalidate_welcome_card()"
-        )
+        assert not _method_calls(method, "_invalidate_welcome_card")
 
-    def test_on_agent_changed_invalidates(self):
-        """_on_agent_changed 切换智能体后失效"""
+    def test_on_agent_changed_reuses(self):
         method = method_node("_on_agent_changed")
         assert method is not None
-        assert _method_calls(method, "_invalidate_welcome_card"), "_on_agent_changed 未调用 _invalidate_welcome_card()"
+        assert not _method_calls(method, "_invalidate_welcome_card")
 
     def test_on_archived_session_deleted_invalidates(self):
         """_on_archived_session_deleted 归档删除后失效（经统一入口
@@ -124,28 +117,12 @@ class TestInvalidationCallSites:
             "_on_archived_session_renamed 未调用 _notify_history_data_changed()"
         )
 
-    def test_display_current_session_empty_branch_invalidates(self):
-        """_display_current_session 切到空会话（显示欢迎卡片）前必须失效缓存
-
-        修复背景（2026-08-19）：该分支是所有「显示欢迎卡片」路径的汇聚点
-        （_switch_to_session_by_id 切到空会话、撤销至空等最终都落到这里）。
-        此前此处未调用 _invalidate_welcome_card，导致命中旧缓存返回陈旧
-        recent_sessions 列表——即「刚对话的新会话在欢迎卡片里显示不出来」。
-        在汇聚点失效即可覆盖全部调用方，无需在每处重复失效。
-        """
+    def test_display_current_session_empty_branch_reuses(self):
+        """空会话统一显示入口复用窗口级欢迎组件，而非会话级销毁。"""
         method = method_node("_display_current_session")
         assert method is not None
-        assert _method_calls(method, "_invalidate_welcome_card"), (
-            "_display_current_session 显示欢迎卡片前未调用 _invalidate_welcome_card()"
-        )
-        # 失效必须在 _show_initial_welcome 之前（消除 sip.isdeleted 竞态）
-        src = ast.unparse(method)
-        invalidate_pos = src.find("_invalidate_welcome_card")
-        show_pos = src.find("_show_initial_welcome")
-        assert invalidate_pos != -1 and show_pos != -1
-        assert invalidate_pos < show_pos, (
-            "失效必须在 _show_initial_welcome 之前，否则仍可能命中旧缓存"
-        )
+        assert not _method_calls(method, "_invalidate_welcome_card")
+        assert _method_calls(method, "_show_initial_welcome")
 
     def test_switch_to_session_by_id_reaches_display(self):
         """_switch_to_session_by_id 切到空会话最终走 _display_current_session
@@ -219,16 +196,8 @@ class TestInvalidationBehavior:
         remove.assert_not_called()
         assert widget._window_id not in widget._welcome_card_cache
 
-    def test_display_empty_session_pops_stale_cache(self, qapp):
-        """切到空会话时，_display_current_session 必须 pop 旧欢迎卡片缓存。
-
-        回归背景（2026-08-19）：修复前 _display_current_session 空会话分支
-        未调用 _invalidate_welcome_card，导致切换/撤销到空会话时命中旧缓存，
-        返回陈旧的 recent_sessions 列表（「刚对话的新会话显示不出来」）。
-
-        直接驱动真实 _display_current_session，仅 mock 外部依赖，验证
-        「显示欢迎卡片」路径前旧缓存被弹出、欢迎卡片被重新显示。
-        """
+    def test_display_empty_session_keeps_window_cache(self, qapp):
+        """切到空会话保留窗口级欢迎卡并走正常显示入口。"""
         widget = self._make_widget()
         # 预置一个"陈旧"欢迎卡片（模拟上一个会话留下的旧快照）
         stale = QWidget()
@@ -260,12 +229,9 @@ class TestInvalidationBehavior:
 
         widget._display_current_session()
 
-        # 关键断言：旧缓存被弹出（下次 _get_or_create_welcome_card 必重建），
-        # 且欢迎卡片被重新显示
-        assert widget._window_id not in widget._welcome_card_cache
+        assert widget._welcome_card_cache[widget._window_id] is stale
         widget._show_initial_welcome.assert_called_once()
-        # _invalidate_welcome_card 的副作用：陈旧卡片被 deleteLater
-        assert stale.deleteLater.called
+        stale.deleteLater.assert_not_called()
 
 
 # ─── 3. workdir 同步后看板重渲染（project-dashboard 修复回归） ─────
@@ -365,33 +331,13 @@ class TestRerenderWelcomeCard:
 class TestRegressionScenarios:
     """模拟用户场景：点击"新建"按钮 / 切换项目 / 切换智能体"""
 
-    def test_new_session_button_invalidates_before_race(self):
-        """模拟竞态：_create_new_session 必须在 _clear_chat_area 之前先失效
-
-        修复前流程：
-          _create_new_session -> _clear_chat_area (deleteLater 异步)
-                              -> QTimer.singleShot(0, _show_initial_welcome)
-          → 若 singleShot 先于 deleteLater 执行，sip.isdeleted=False，缓存命中旧卡片
-
-        修复后流程：
-          _create_new_session -> _invalidate_welcome_card (同步，pop+delete)
-                              -> ... _clear_chat_area ...
-                              -> QTimer.singleShot(0, _show_initial_welcome)
-          → 缓存必 miss，下次 _get_or_create_welcome_card 重建
-        """
-        method = method_node("_create_new_session")
+    def test_new_session_button_keeps_welcome_out_of_delete_path(self):
+        """清空聊天区保留缓存中的窗口级欢迎卡，另有待删卡片真实测试保护销毁路径。"""
+        method = method_node("_clear_chat_area")
         assert method is not None
         src = ast.unparse(method)
-
-        invalidate_pos = src.find("_invalidate_welcome_card")
-        clear_pos = src.find("_clear_chat_area")
-
-        assert invalidate_pos != -1, "_create_new_session 未调用 _invalidate_welcome_card"
-        assert clear_pos != -1, "_create_new_session 未调用 _clear_chat_area"
-        # 失效必须在清空之前（消除 sip.isdeleted 竞态的关键）
-        assert invalidate_pos < clear_pos, (
-            "失效调用必须在 _clear_chat_area 之前，否则 QTimer.singleShot 仍可能在 deleteLater 实际执行前触发"
-        )
+        assert "self._welcome_card_cache.get(self._window_id) is widget" in src
+        assert "widget.hide()" in src
 
 
 if __name__ == "__main__":

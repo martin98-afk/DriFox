@@ -6833,6 +6833,7 @@ class UIPluginRegistry:
         invalidated = 0
         rerendered = 0
         resynced = 0
+        deferred = 0
         rescheduled = 0
         for mw in list(self._window_main_widgets.values()):
             try:
@@ -6870,15 +6871,26 @@ class UIPluginRegistry:
                         stale = bool(stale_check())
                     except Exception:
                         stale = True
+                card = cache.get(window_id)
+                if not stale and target_plugins is not None:
+                    mode = str(getattr(card, "_welcome_mode", "") or "")
+                    info = self._welcome_tabs.get(mode)
+                    owner = str(getattr(info, "plugin_name", "") or "")
+                    if owner not in target_plugins:
+                        skipped_unchanged += 1
+                        continue
+                # 后台窗口/普通对话隐藏的窗口级欢迎页只记录注册表变更；
+                # 实际 showEvent 再同步最新版，连续更新合并为一次。
+                defer = getattr(card, "_defer_welcome_registry_refresh", None)
+                if callable(defer) and defer(mw) is True:
+                    deferred += 1
+                    continue
+                # 旧版或无法延迟的隐藏卡片按既有失效路径处理。
+                if getattr(mw, "_displayed_session_id", None) is not None:
+                    mw._invalidate_welcome_card()
+                    invalidated += 1
+                    continue
                 if not stale:
-                    if target_plugins is not None:
-                        card = cache.get(window_id)
-                        mode = str(getattr(card, "_welcome_mode", "") or "")
-                        info = self._welcome_tabs.get(mode)
-                        owner = str(getattr(info, "plugin_name", "") or "")
-                        if owner not in target_plugins:
-                            skipped_unchanged += 1
-                            continue
                     rerender = getattr(mw, "_rerender_welcome_card", None)
                     ok = False
                     if callable(rerender):
@@ -6887,6 +6899,7 @@ class UIPluginRegistry:
                         except Exception:
                             ok = False
                     if ok:
+                        card._welcome_registry_dirty = False
                         rerendered += 1
                         continue
                     # _rerender_welcome_card 返回 False（异常/无有效卡片）→ 回退整卡重建
@@ -6899,6 +6912,7 @@ class UIPluginRegistry:
                     if callable(sync_tabs):
                         try:
                             if bool(sync_tabs()):
+                                card._welcome_registry_dirty = False
                                 resynced += 1
                                 continue
                         except Exception:
@@ -6923,7 +6937,7 @@ class UIPluginRegistry:
             f"[UIPluginRegistry] _refresh_welcome_cards: total={total} "
             f"skipped_no_method={skipped_no_method} skipped_no_cache={skipped_no_cache} "
             f"skipped_unchanged={skipped_unchanged} invalidated={invalidated} "
-            f"rerendered={rerendered} resynced={resynced} rescheduled={rescheduled}"
+            f"rerendered={rerendered} resynced={resynced} deferred={deferred} rescheduled={rescheduled}"
         )
 
     def _remove_widget_from_container(self, window_id: str, card_id: str, widget) -> None:

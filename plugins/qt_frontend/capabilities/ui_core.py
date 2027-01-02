@@ -1416,7 +1416,9 @@ def _welcome_refresh(host: Any, ctx: Any):
                 wid = getattr(window, "_window_id", None)
                 card = getattr(window, "_welcome_card_cache", {}).get(wid)
                 if card is not None and getattr(card, "_welcome_mode", None) == mode_key:
-                    card.set_welcome_mode(mode_key)
+                    defer = getattr(card, "_defer_welcome_registry_refresh", None)
+                    if not callable(defer) or defer(window) is not True:
+                        card.set_welcome_mode(mode_key)
                     count += 1
             except RuntimeError:
                 continue

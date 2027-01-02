@@ -27,7 +27,7 @@ def test_welcome_viewport_and_session_header(ui_app, qtbot, monkeypatch):
     owner = "test-welcome-layout"
     registry.register_welcome_tab(owner, "long-page", "长页", lambda ctx: "<p>插件正文</p>" * 200)
     monkeypatch.setattr(window, "_first_run_enabled", False)
-    monkeypatch.setattr(window, "_update_branch", lambda: None)
+    monkeypatch.setattr(window, "_update_branch", lambda **_: None)
     monkeypatch.setattr(
         window.history_manager,
         "get_projects",
@@ -319,6 +319,17 @@ def test_project_switch_keeps_first_frame(ui_app, qtbot, monkeypatch):
         created.clear()
 
     monkeypatch.setattr(window.backend, "create_session", track_create)
+    # 当前项目菜单走异步创建/绑定，真实本地执行端可以同步交付回执。
+    # 统计两种可达入口，而非只统计已经被替代的同步方法。
+    create_async = getattr(window.backend, "create_session_async", None)
+    if callable(create_async):
+        def track_create_async(settled, **options):
+            def capture(session, error):
+                if session is not None and error is None:
+                    created.append(session.session_id)
+                return settled(session, error)
+            return create_async(capture, **options)
+        monkeypatch.setattr(window.backend, "create_session_async", track_create_async)
     try:
         tray = window._project_tray
         QTest.mouseClick(tray.handle, Qt.LeftButton)
@@ -354,16 +365,26 @@ def test_project_switch_refreshes_plugin_with_bound_session(ui_app, qtbot, monke
     monkeypatch.setattr(window, "_first_run_enabled", False)
     registry.register_welcome_tab(owner, "project-test", "项目内容", render)
     try:
-        window._on_welcome_mode_changed("project-test")
         window._create_new_session()
         window._show_initial_welcome()
+        card = window._welcome_card_cache[window._window_id]
+        assert window._sync_welcome_card_tabs()
+        card._on_welcome_mode_tab_clicked("project-test")
         assert renders and renders[-1][0] == origin
         renders.clear()
+        # 同一项目中切换实际会话不增加渲染，不创建第二个欢迎卡片。
+        window._create_new_session()
+        window._show_initial_welcome()
+        assert window._welcome_card_cache[window._window_id] is card
+        assert not renders
         window._on_project_selected("插件切换")
-        qtbot.waitUntil(lambda: window._window_id in window._welcome_card_cache)
+        qtbot.waitUntil(lambda: window._current_project == "插件切换" and bool(renders))
+        assert window._welcome_card_cache[window._window_id] is card
         assert renders == [("插件切换", window._current_session_id)]
     finally:
-        window._on_welcome_mode_changed("sessions")
+        current = window._welcome_card_cache.get(window._window_id)
+        if current is not None:
+            current._on_welcome_mode_tab_clicked("sessions")
         registry.unload_plugin(owner)
         window._on_project_selected(origin)
 
@@ -376,7 +397,7 @@ def test_project_drafts_survive_switch_and_blocked_send(ui_app, qtbot, monkeypat
     origin = window._current_project
     projects = ["草稿甲", "草稿乙", origin]
     monkeypatch.setattr(window, "_first_run_enabled", False)
-    monkeypatch.setattr(window, "_update_branch", lambda: None)
+    monkeypatch.setattr(window, "_update_branch", lambda **_: None)
     monkeypatch.setattr(window.history_manager, "get_projects", lambda: projects)
     monkeypatch.setattr(window, "_get_session_model_config", lambda *_: None)
     editor = window.input_area

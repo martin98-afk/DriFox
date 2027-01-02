@@ -2395,10 +2395,12 @@ class MessageBatchMixin(ConversationHost):
         # 100-500ms）；只有 setParent + deleteLater 推迟到下一帧。
         deferred_destroy: list = []
         for widget in widgets:
+            # 唯一对话视图的欢迎页属于窗口，不属于任何会话的消息缓存。
+            # 会话切换只停车；项目上下文或插件变化在再展示时就地更新同一个对象。
+            if getattr(widget, "_is_welcome", False) and self._welcome_card_cache.get(self._window_id) is widget:
+                widget.hide()
+                continue
             if delete_widgets:
-                # 清场和重新挂载可能发生在同一个事件里。先摘缓存，不能复用等待 deleteLater 的首页。
-                if getattr(widget, "_is_welcome", False) and self._welcome_card_cache.get(self._window_id) is widget:
-                    self._welcome_card_cache.pop(self._window_id)
                 # cleanup 释放 WebEngine renderer（viewer.cleanup → setHtml("")）；
                 # removeWidget + 解除父引用后 deleteLater 才能让 renderer 自然退出
                 # 🛡️ 必须先 hide() 再 setParent(None)：可见卡片（含 QWebEngineView
@@ -3137,15 +3139,31 @@ class MessageBatchMixin(ConversationHost):
         if cached is not None:
             # 🛡️ 同上：父链存活探测，避免把悬垂 widget 重新插回布局
             if MessageBatchMixin._qt_widget_alive(cached):
-                return cached
-            self._welcome_card_cache.pop(self._window_id, None)
+                if isinstance(cached, MessageCard):
+                    if self.isVisible():
+                        if self._prepare_cached_welcome_card(cached):
+                            return cached
+                        self._invalidate_welcome_card()
+                    else:
+                        cached._welcome_context_dirty = True
+                        return cached
+                else:
+                    return cached
+            else:
+                self._welcome_card_cache.pop(self._window_id, None)
 
         # 欢迎卡工厂不消费智能体名称或描述，不为它查询会话后端。
+        mode = self._initial_welcome_mode()
         welcome_card = create_welcome_card(
             self,
-            mode=self._initial_welcome_mode(),
+            mode=mode,
             context_provider=self._build_ui_context,
         )
+        # 启动时首选插件可能尚未注册，记住该目标；注册回执可以就地恢复，
+        # 而非保留首次显示的临时首页。手动点选会在卡片上取消恢复意图。
+        preferred = base_state.get("welcome_plugin_tab", "")
+        if preferred and preferred != mode:
+            welcome_card._welcome_deferred_mode = preferred
         welcome_card._is_welcome = True
         welcome_card.contextActionRequested.connect(self.handle_recommended_question)
         # PyQt 层模式切换 → 持久化到 app.config（不重建卡片，避免 QWebEngine 重建开销）

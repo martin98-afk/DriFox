@@ -535,7 +535,7 @@ class ProjectMixin(ConversationHost):
             self._current_workdir[project] = workdir
             self._last_synced_wd_key = (project, workdir)
             self._project_label.setText(project)
-            self._invalidate_welcome_card()
+            self._rerender_welcome_card(context_only=True)
             self._update_branch(workspace_roots=projection["workspace_roots"])
             self._push_workbench_project(project, workdir)
             self._publish_project_changed(project, workdir)
@@ -569,8 +569,6 @@ class ProjectMixin(ConversationHost):
             self._project_label.setText(project)
         self._refresh_project_branch_style()
         self._update_branch()
-        # 失效欢迎卡片缓存（recent_sessions/top_by_count 按 _current_project 过滤）
-        self._invalidate_welcome_card()
         # 刷新记忆卡片（与 _on_project_selected 一致的 workdir 预计算）
         workdir = self._current_workdir.get(project)
         if workdir is None and self.backend and self.backend.memory_manager:
@@ -741,13 +739,15 @@ class ProjectMixin(ConversationHost):
         self._update_branch()
         # 保存上次状态（默认项目存 app_state.json，不入系统配置）
         base_state.set("current_project", project)
-        # 工作目录变更会通知插件，先摘除仍持有旧项目内容的页面。
-        if not self._can_keep_project_home():
-            self._invalidate_welcome_card()
         # 更新 tool_resources 的当前项目
         if self.backend and self.backend.tool_resources:
             self.backend.tool_resources.set_current_project(project)
-        self._sync_working_directory()
+        # 旧同步入口会先更新项目投影再绑定新会话，暂缓欢迎插件的正文刷新。
+        self._welcome_project_switch_pending = True
+        try:
+            self._sync_working_directory()
+        finally:
+            self._welcome_project_switch_pending = False
         # 刷新历史面板（切换项目过滤）
         if self._history_popup_card is not None:
             self._history_popup_card.set_current_project(project)
@@ -850,7 +850,11 @@ class ProjectMixin(ConversationHost):
             self._current_workdir[project] = root_dir
             if self.backend and self.backend.memory_manager:
                 self.backend.memory_manager.set_working_directory(project, root_dir)
-        self._sync_working_directory()
+        self._welcome_project_switch_pending = True
+        try:
+            self._sync_working_directory()
+        finally:
+            self._welcome_project_switch_pending = False
         # 刷新历史面板（history 服务未就绪时为 None，守卫后继续后续流程）
         if (history := self._history_service()) is not None:
             history.refresh()
@@ -1725,7 +1729,7 @@ class ProjectMixin(ConversationHost):
             view._current_workdir[project] = workdir
             view._last_synced_wd_key = (project, workdir)
             if receipt["changed"] or workdir != hint:
-                view._rerender_welcome_card()
+                view._rerender_welcome_card(context_only=True)
             view._update_branch(workspace_roots=receipt["workspace_roots"])
             view._push_workbench_project(project, workdir)
             view._publish_project_changed(project, workdir)
@@ -1786,7 +1790,7 @@ class ProjectMixin(ConversationHost):
         self.backend.tool_resources.set_workdir(target_wd)
         new_wd = self.backend.tool_resources.get_workdir()
         if new_wd != prev_wd:
-            self._rerender_welcome_card()
+            self._rerender_welcome_card(context_only=True)
 
         # 工作目录变化后刷新分支标签
         self._update_branch()

@@ -872,6 +872,13 @@ class MessageCard(SimpleCardWidget):
         # 与 _welcome_tab_ids 对齐的按钮文案快照（_welcome_card_tabs_stale 判陈旧用：
         # 热重载改 label、key 不变也必须重建 tab 栏）
         self._welcome_tab_labels: list = []
+        # 插件暂时未注册时保留本卡片原来的选择；用户手动切换可取消恢复。
+        self._welcome_deferred_mode = ""
+        # 后台空会话只记录注册表变更，切回可见时才执行插件渲染。
+        self._welcome_registry_dirty = False
+        self._welcome_context_dirty = False
+        self._welcome_project_context = None
+        self._welcome_registry_refresh_queued = False
         self._welcome_indicator_ctl: Optional[TabIndicatorController] = None
         self._welcome_tabs_bar_layout: Optional["FlowLayout"] = None
         self._pending_welcome_md: Optional[str] = None  # viewer 懒渲染前的等待内容
@@ -2237,7 +2244,12 @@ class MessageCard(SimpleCardWidget):
 
     def _on_welcome_mode_tab_clicked(self, mode: str):
         """tab 点击：滑动胶囊 + 切 mode + 重渲染 body（不重建 QWebEngineView）"""
+        deferred = self._welcome_deferred_mode
+        self._welcome_deferred_mode = ""
         if mode == self._welcome_mode:
+            # 选择当前系统 fallback 也是用户明确的偏好，勿在插件回来时抢回去。
+            if deferred:
+                self.welcomeModeChanged.emit(mode)
             return
         # 先落 mode：``_sync_welcome_tab_active`` 经 ``_welcome_tab_active_geometry``
         # 按 self._welcome_mode 定位目标按钮，顺序反了会读到旧项几何 → 胶囊不动。
@@ -2280,8 +2292,58 @@ class MessageCard(SimpleCardWidget):
         # 必须在这里收敛，否则 tab 会停在旧项上。
         if sync_tab:
             self._sync_welcome_tab_active(mode, animate=False)
-        body_html = _render_welcome_body(mode, [], [], self._get_welcome_window_context())
+        context = self._get_welcome_window_context()
+        body_html = _render_welcome_body(mode, [], [], context)
         self._render_welcome_with_body(body_html)
+        self._welcome_project_context = self._welcome_project_signature(context)
+        self._welcome_context_dirty = False
+
+    @staticmethod
+    def _welcome_project_signature(context) -> tuple:
+        return (str(context.get("project_name") or ""), str(context.get("project_root") or ""),
+                bool(context.get("is_temp_scope")))
+
+    def _defer_welcome_registry_refresh(self, host) -> bool:
+        """隐藏欢迎页保持原卡片直到可见，避免插件加载期间同步重渲后台窗口。"""
+        if self.role != "welcome" or self._parent is not host:
+            return False
+        if (self.isVisible() and getattr(host, "_displayed_session_id", None) is None
+                and not getattr(host, "_welcome_project_switch_pending", False)):
+            return False
+        self._welcome_registry_dirty = True
+        return True
+
+    def _schedule_deferred_welcome_registry_refresh(self) -> None:
+        if not (self._welcome_registry_dirty or self._welcome_context_dirty) or self._welcome_registry_refresh_queued:
+            return
+        self._welcome_registry_refresh_queued = True
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+
+        def refresh():
+            try:
+                self._welcome_registry_refresh_queued = False
+                if not (self._welcome_registry_dirty or self._welcome_context_dirty):
+                    return
+                if not self.isVisible() or getattr(self, "_pending_delete", False):
+                    return
+                host = self._parent
+                wid = getattr(host, "_window_id", None)
+                if getattr(host, "_welcome_card_cache", {}).get(wid) is not self:
+                    return
+                # 插件注册表和项目上下文都变动时，由同一次 body 渲染消费两者。
+                if not host._prepare_cached_welcome_card(self):
+                    # 仅在本卡仍是窗口的当前缓存时走旧版的重建兜底。
+                    host._invalidate_welcome_card()
+                    if getattr(host, "_displayed_session_id", None) is None:
+                        host._schedule_initial_welcome()
+            except Exception:
+                logger.exception("[MessageCard] deferred welcome registry refresh failed")
+            finally:
+                timer.deleteLater()
+
+        timer.timeout.connect(refresh)
+        timer.start(0)
 
     def _welcome_own_window_id(self) -> str:
         """本卡片所属窗口 ID（用于过滤 window_id 定向的欢迎 tab 刷新事件）
@@ -2326,6 +2388,11 @@ class MessageCard(SimpleCardWidget):
                 own_wid = self._welcome_own_window_id()
                 if own_wid and own_wid != target_wid:
                     return
+            # 窗口级欢迎页可能已停在后台；数据源刷新也延迟到下一次显示。
+            host = self._parent
+            wid = getattr(host, "_window_id", None)
+            if getattr(host, "_welcome_card_cache", {}).get(wid) is self and self._defer_welcome_registry_refresh(host):
+                return
             # 插件 tab 数据刷新走增量：只换 #welcome-plugin-root，问候语与
             # tab 栏不动（整页 set_content 会重建整张卡片 → 可见闪动/高度抖动）。
             if self._refresh_welcome_plugin_incremental(self._welcome_mode):
@@ -2388,9 +2455,12 @@ class MessageCard(SimpleCardWidget):
         # 与已建好的按钮集合对齐高亮；mode 不在集合内时安装点已回落首项
         self._sync_welcome_tab_active(mode, animate=False)
         self._schedule_welcome_indicator_snap()
-        body_html = _render_welcome_body(mode, [], [], self._get_welcome_window_context())
+        context = self._get_welcome_window_context()
+        body_html = _render_welcome_body(mode, [], [], context)
         self._welcome_greeting = get_random_greeting()
         self._render_welcome_with_body(body_html)
+        self._welcome_project_context = self._welcome_project_signature(context)
+        self._welcome_context_dirty = False
 
     def _refresh_welcome_plugin_incremental(self, mode: str) -> bool:
         """插件 tab 数据刷新：只替换 #welcome-plugin-root 的 innerHTML。
@@ -2413,7 +2483,8 @@ class MessageCard(SimpleCardWidget):
             return False
         if not viewer.isVisible():
             return False
-        plugin_html = _render_plugin_tab_html(mode, self._get_welcome_window_context())
+        context = self._get_welcome_window_context()
+        plugin_html = _render_plugin_tab_html(mode, context)
         if plugin_html is None:
             return False
         try:
@@ -2432,6 +2503,8 @@ class MessageCard(SimpleCardWidget):
                 "if(el && _r.contains(el))el.focus({preventScroll:true});}"
                 "}"
             )
+            self._welcome_project_context = self._welcome_project_signature(context)
+            self._welcome_context_dirty = False
             return True
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[_refresh_welcome_plugin_incremental] failed: {e}")
@@ -4804,6 +4877,8 @@ class MessageCard(SimpleCardWidget):
         # 修 #2：用户气泡 viewer 懒加载——若已暂存待显示文本且 viewer 尚未创建，补建
         if self.role == "user" and self.viewer is None and getattr(self, "_viewer_pending_text", None):
             self._ensure_user_viewer()
+        if self.role == "welcome":
+            self._schedule_deferred_welcome_registry_refresh()
         # 首页只有原生头像和问候语。首个可见帧直接布局，插件正文仍走网页懒队列。
         native_home = (
             self.role == "welcome"

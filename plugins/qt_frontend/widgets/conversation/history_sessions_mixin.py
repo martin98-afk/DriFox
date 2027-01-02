@@ -263,10 +263,8 @@ class HistorySessionMixin(ConversationHost):
         self._pending_history_load = None
         self._loading_session_id = ""
         self.__dict__.pop("_pending_history_message_id", None)
-        # 原生首页只含狐狸和问候语。切回时可重新挂载，插件正文仍按新会话重建。
+        # 欢迎卡是窗口级组件；会话切换后仍复用，插件正文仅在项目上下文变化时更新。
         keep_home = (project_switch or defer_session_start_hook) and self._can_keep_project_home()
-        if not keep_home and not self._can_restore_native_home():
-            self._invalidate_welcome_card()
 
         # 独占模式拦截已移除（用户决策 2026-08-21）：autoloop 运行卡（full 覆盖层）
         # 已物理替换发起 tab 的对话框，其他标签页不应被软件级限制阻断。
@@ -614,7 +612,6 @@ class HistorySessionMixin(ConversationHost):
         self._apply_temp_scope_projection(temporary, workdir, refresh_title=False)
         self._last_synced_wd_key = (project, workdir)
         self._project_label.setText(project)
-        self._invalidate_welcome_card()
         self._update_branch(workspace_roots=projection["workspace_roots"])
         self._push_workbench_project(project, workdir)
         self._publish_project_changed(project, workdir)
@@ -830,13 +827,7 @@ class HistorySessionMixin(ConversationHost):
         self._visible_batch_start = max(0, self._visible_batch_end - self._initial_visible_batch_count)
 
         if not self._message_batch:
-            # 🛡️ 关键修复：切到空会话（含撤销至空 / _switch_to_session_by_id 切到空会话）
-            # 时，卡片内的 recent_sessions 列表可能已变化（如刚新建的会话尚未进入旧快照）。
-            # 必须主动失效缓存，否则 _get_or_create_welcome_card 命中旧缓存返回陈旧
-            # 「最近会话」列表（见 _invalidate_welcome_card 契约）。
-            # 该分支是所有「显示欢迎卡片」路径的汇聚点，在此失效即可覆盖
-            # _switch_to_session_by_id 等全部调用方，无需在每处重复失效。
-            self._invalidate_welcome_card()
+            # 空会话复用窗口欢迎页；历史列表现由侧栏维护，不再重建欢迎卡。
             self._show_initial_welcome()
             # 🐛 修复（工作台刷新不及时）：切到空会话也需刷新工作台（清掉上一会话数据）
             self._push_workbench_updates()
@@ -1010,9 +1001,6 @@ class HistorySessionMixin(ConversationHost):
             self._clear_chat_area()
             self.node_preview.clear_nodes()
             self._current_assistant_card = None
-            # 🛡️ 失效欢迎卡片缓存：会话被改空（撤销/截断）后历史数据已变化，
-            # 否则 _get_or_create_welcome_card 命中旧缓存 → "最近会话" 停留在旧快照。
-            self._invalidate_welcome_card()
             logger.info("[DEBUG-diagnose-welcome] Before _show_initial_welcome")
             self._show_initial_welcome()
             logger.info("[DEBUG-diagnose-welcome] After _show_initial_welcome")
@@ -1534,8 +1522,6 @@ class HistorySessionMixin(ConversationHost):
         except Exception:  # noqa: BLE001
             logger.exception("[TeamMarkers] 恢复用户工具权限失败")
         if projected_agent is not None:
-            if self.__dict__.get("_current_agent") != projected_agent:
-                self._invalidate_welcome_card()
             self._current_agent = projected_agent
             self._pending_agent_switch = None
             return
@@ -1575,7 +1561,6 @@ class HistorySessionMixin(ConversationHost):
         if self.__dict__.get("_current_agent") != projected["agent"]:
             self._pending_agent_switch = None
             self._current_agent = projected["agent"]
-            self._invalidate_welcome_card()
         if self._team_run_id or had_team:
             self._refresh_team_ui(self._team_agent_name, is_team=bool(self._team_run_id))
 
@@ -2419,7 +2404,7 @@ class HistorySessionMixin(ConversationHost):
                 self._last_synced_wd_key = (session_project, workdir or None)
                 self._last_known_worktree = activation.get("worktree") or ""
                 if previous_workdir != workdir:
-                    self._rerender_welcome_card()
+                    self._rerender_welcome_card(context_only=True)
                 self._update_branch(workspace_roots=activation.get("workspace_roots"))
                 self._push_workbench_project(session_project, workdir)
                 self._publish_project_changed(session_project, workdir)

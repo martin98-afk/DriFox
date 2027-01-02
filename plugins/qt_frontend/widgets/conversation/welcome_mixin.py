@@ -671,7 +671,28 @@ class WelcomeMixin(ConversationHost):
             return True
         return built_ids != current_ids
 
-    def _rerender_welcome_card(self) -> bool:
+    def _welcome_project_context_key(self) -> tuple:
+        """与 _build_ui_context 同口径的本地投影，故意不包含 session_id。"""
+        state = self.__dict__
+        project = state.get("_current_project") or ""
+        temporary = bool(state.get("_is_temp_scope"))
+        workdir = (state.get("_projected_temp_workdir") if temporary
+                   else state.get("_current_workdir", {}).get(project)) or ""
+        return (str(project), str(workdir), temporary)
+
+    def _prepare_cached_welcome_card(self, card) -> bool:
+        """欢迎页即将显示时，一次性收敛插件注册表及有变化的项目上下文。"""
+        if getattr(card, "_welcome_registry_dirty", False):
+            if self._welcome_card_tabs_stale():
+                refreshed = self._sync_welcome_card_tabs()
+            else:
+                refreshed = self._rerender_welcome_card()
+            if not refreshed:
+                return False
+            card._welcome_registry_dirty = False
+        return self._rerender_welcome_card(context_only=True, on_show=True)
+
+    def _rerender_welcome_card(self, *, context_only=False, on_show=False) -> bool:
         """同 mode 重渲染欢迎卡片 body（不重建 QWebEngineView）
 
         场景：workdir 延迟同步（启动 2s / 项目切换）完成后，看板类 tab
@@ -688,6 +709,15 @@ class WelcomeMixin(ConversationHost):
         # 🛡️ 父链存活探测（见 _qt_widget_alive）
         if not MessageBatchMixin._qt_widget_alive(card):
             return False
+        if context_only:
+            signature = self._welcome_project_context_key()
+            if signature == getattr(card, "_welcome_project_context", None):
+                card._welcome_context_dirty = False
+                return True
+            if not on_show and (not card.isVisible() or getattr(self, "_displayed_session_id", None) is not None
+                                or getattr(self, "_welcome_project_switch_pending", False)):
+                card._welcome_context_dirty = True
+                return True
         mode = getattr(card, "_welcome_mode", "")
         if not mode:
             return True
@@ -697,6 +727,9 @@ class WelcomeMixin(ConversationHost):
             # _render_welcome_with_body 每次生成随机 greeting → markdown/HTML
             # 必然变化 → updateContent 重建 DOM → sessions 卡片进入动画
             # 重复播放一遍（stagger fade-in 出现"播两遍"）。
+            if context_only:
+                card._welcome_project_context = signature
+                card._welcome_context_dirty = False
             return True
         try:
             card.set_welcome_mode(mode)
@@ -727,9 +760,18 @@ class WelcomeMixin(ConversationHost):
             mode = str(getattr(card, "_welcome_mode", "") or "")
             rebuild(current_mode=mode or None)
             ids = [str(k) for k in (getattr(card, "_welcome_tab_ids", None) or [])]
+            deferred = getattr(card, "_welcome_deferred_mode", "")
+            if deferred and deferred in ids:
+                card.set_welcome_mode(deferred)
+                card._welcome_deferred_mode = ""
+                return True
             if mode and mode in ids:
                 return self._rerender_welcome_card()
-            # 当前 tab 被卸载：回退到初始 mode（仍注册）或首个可用 tab
+            # 当前 tab 被卸载：记住本窗口此前选择，待其重新注册再恢复。
+            # 若当前已经是临时 fallback，保留原来的恢复目标。
+            if mode and not deferred:
+                card._welcome_deferred_mode = mode
+            # 回退到初始 mode（仍注册）或首个可用 tab
             try:
                 fallback = str(self._initial_welcome_mode() or "")
             except Exception:
@@ -745,8 +787,8 @@ class WelcomeMixin(ConversationHost):
     def _invalidate_welcome_card(self):
         """显式失效欢迎卡片缓存（pop + delete widget）
 
-        _welcome_card_cache 仅按 _window_id 缓存。插件正文可能依赖项目、智能体和会话，
-        切换时须主动失效。原生首页可原地保留或从缓存重新挂载。
+        欢迎卡片属于窗口，不属于历史会话。会话切换只停车；正常的项目切换、
+        插件热更走原卡片更新。仅无法安全复用、卡片失效等场景走本销毁兜底。
 
         性能：失效后下次显示会重建 QWebEngineView（~100-500ms 主线程占用）。
         同窗口内无变化的重复调用仍走缓存命中路径，性能优化保留。
@@ -755,10 +797,7 @@ class WelcomeMixin(ConversationHost):
         若 singleShot 回调先于 deleteLater 真正执行，sip.isdeleted 仍为 False，
         缓存命中即返回旧卡片，导致「新建/切项目后欢迎卡片数据不刷新」。
 
-        调用点：
-        - _on_project_selected 切换项目后清理旧插件页
-        - _on_agent_changed 切换智能体之后
-        - _create_new_session 入口（未复用原生首页时）
+        调用点：插件注册表原地同步失败、欢迎卡片失效以及显式重建等兜底。
         """
         cached = self._welcome_card_cache.pop(self._window_id, None)
         if cached is None:
