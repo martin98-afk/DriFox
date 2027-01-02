@@ -844,13 +844,20 @@ class Client:
             current = manager.get_project_for_run_id(run, team_name=team) if run else manager.get_team_project(team)
             if current != project:
                 return None
+            # 接收窗口可能还在延迟初始化；这里只补目录依赖，不创建 runner。
+            if backend.memory_manager is None:
+                backend._deferred_create_memory_manager()
+            if backend.tool_resources is None:
+                backend._deferred_create_tool_resources()
             resources = backend.tool_resources
             if resources is None:
-                return None
+                raise RuntimeError("工作目录服务未就绪")
             backend._current_project = project
             resources.set_current_project(project)
             try:
                 receipt = _sync_startup_workdir(backend, project, sid, None)
+                if receipt is None:
+                    raise LookupError("接收项目时会话已切换")
             except Exception:
                 backend._current_project = previous
                 resources.set_current_project(previous)
@@ -888,7 +895,8 @@ class Client:
                     manager = teams()
                     previous = setup["previous_sid"]
                     if run and _commit_shared_project(manager, previous, run, scope["project"]):
-                        scope["shared_project"] = {"run": run, "team": team or "default"}
+                        # run 团队的显示名不是 TeamManager 的存储命名空间。
+                        scope["shared_project"] = {"run": run, "team": "default"}
                     elif not run and _commit_legacy_shared_project(manager, previous, team, scope["project"]):
                         scope["shared_project"] = {"run": "", "team": team}
                 if current := backend.get_current_session(sid):

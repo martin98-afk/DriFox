@@ -508,7 +508,7 @@ class ProjectMixin(ConversationHost):
             if (state.get("_is_destroyed") or state.get("_is_temp_scope") or not state.get("_team_agent_name")
                     or state.get("_current_project") != previous
                     or (state.get("_team_run_id") or "") != group["run"]
-                    or (state.get("_team_name") or "default") != group["team"]):
+                    or (not group["run"] and (state.get("_team_name") or "default") != group["team"])):
                 continue
             view._receive_shared_project(previous, project, group)
 

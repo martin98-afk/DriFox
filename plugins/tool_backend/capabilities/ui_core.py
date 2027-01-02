@@ -30,7 +30,7 @@ def _subagent_manager(host: Any):
 def _workdir_read(host: Any):
     def read(*, published_only=False):
         if published_only:
-            state = host.__dict__
+            state = getattr(host, "__dict__", {})
             snapshot = state.get("_last_project_ctx")
             return str(snapshot[1] or "") if snapshot and snapshot[0] == state.get("_current_project") else ""
         return host._resolve_project_workdir() or ""

@@ -1147,7 +1147,15 @@ def test_tool_permission_rechecked_during_approval(bot, qtbot, monkeypatch, tmp_
     c = bot.controller()
     # 同一进程先打开主窗口时已有当前项目，显式覆盖两条路径，避免依赖执行顺序。
     current = str(tmp_path.resolve()) if with_project else ""
-    monkeypatch.setattr(c.api, "_workspaces_locked", lambda: {"current": current})
+    from plugins.tool_backend.capabilities.ui_core import _workdir_read
+    import drifox_zero.sdk as sdk
+
+    host = SimpleNamespace(_current_project="active", _last_project_ctx=("active", current)) if with_project else None
+    real_caps_for = sdk.caps_for
+    monkeypatch.setattr(sdk, "caps_for", lambda name, **kwargs: (
+        _workdir_read(host) if name == "workdir.read" else real_caps_for(name, **kwargs)
+    ))
+    monkeypatch.setattr(c.api, "_workspaces_locked", lambda: pytest.fail("发送不应查询项目列表"))
     b = c.current
     b["hostTools"] = ["list"]
     settings = SimpleNamespace(
