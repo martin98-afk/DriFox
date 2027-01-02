@@ -9,6 +9,7 @@ from loguru import logger
 
 from ..dependencies import base_paths
 from ..store import session_repository
+from ..store.input_history_repo import history_text as history_text, merge_history as merge_history, seed_history as seed_history
 from .image_utils import compress_image_bytes, iter_decoded_image
 
 _MIME_MAP = {

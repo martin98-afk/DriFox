@@ -48,6 +48,38 @@ def _edit_session(host, session, operation, **values):
         return submit(session, operation, **values)
 
 
+def _commit_history(host, session, intent, *, flush_mode=None):
+    """仅提供当前窗口的工作树及旧版模型显示信息，成功回执后更新缓存。"""
+    from ...dependencies import history_edits
+
+    persist = host._persist_authority()
+    closing = intent == "close"
+    # 空字符串是主仓库，关窗无需重复启动 Git。
+    worktree = _mw_attr(host, "_last_known_worktree") if closing else None
+    if worktree is None and (persist is not None or intent != "truncate"):
+        worktree = host._get_current_worktree_path()
+    providers = None
+    if persist is None and closing:
+        from ...dependencies import model_selection
+
+        fields = ("模型名称", "模型列表", "display_name", "provider_name")
+        catalog = {
+            key: {field: info.get(field) for field in fields}
+            for key, info in (_mw_attr(host, "_valid_configs") or {}).items()
+        }
+        providers = (catalog, _mw_attr(host, "_current_provider_name"), model_selection.history_target)
+    receipt = history_edits(
+        "commit_history", host.history_manager, session, persist=persist, project=host._current_project,
+        worktree=worktree, intent=intent, flush_mode=flush_mode,
+        local_team=host._team_kwargs_for_session if persist is None else None,
+        providers=providers,
+    )
+    if receipt:
+        host._current_session_id = receipt["sid"]
+        host._session_dirty = False
+    return receipt
+
+
 def _mw_attr(widget, name, default=None):
     """安全读取 widget 实例属性（__dict__ 优先：PyQt __new__ 未初始化对象 getattr 会抛
     RuntimeError「super-class __init__() was never called」）。"""

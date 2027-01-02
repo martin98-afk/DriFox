@@ -222,8 +222,8 @@ def interject(backend, sid, request_id, text, turn_id, *, withdraw=False):
     )
 
 
-def persist(backend, sid, *, project="", worktree_path="", team_members=None, pinned=False, mode="save"):
-    """正文只取连接所持的权威会话，窗口仅提供工作区、置顶和成员展示信息。"""
+def persist(backend, sid, *, project="", worktree_path="", team_members=None, pinned=None, mode="save"):
+    """正文及团队快照只取权威会话。保留旧客户端 team_members 参数，但不信任其内容。"""
     from . import history_edits
 
     session = backend._session_by_id(sid)
@@ -244,22 +244,8 @@ def persist(backend, sid, *, project="", worktree_path="", team_members=None, pi
         return history_edits.restore(history, session, sid, project, worktree_path)
     if mode == "truncate":
         return history_edits.save_or_archive_session(history, session, sid, project_fallback=project), False
-    team = session.metadata.get("team") or {}
-    fields = dict(
-        compaction_state=session.compaction_state,
-        compaction_cache=session.compaction_cache,
-        system_prompt=session.system_prompt,
-        worktree_path=worktree_path or "",
-        metadata=history_edits.metadata_for(session),
-        **history_edits.usage_for(session),
-    )
-    if team:
-        fields.update(
-            team_run_id=team["run_id"],
-            team_name=team.get("name", ""),
-            agent_name=team.get("agent", ""),
-            team_members=team_members,
-        )
+    pinned = history_edits.first_pin(session) if pinned is None else pinned is True
+    fields = history_edits.history_fields(session, worktree_path, history_edits.team_fields(session))
     created = not history.update_session_by_id(sid, session.messages, **fields)
     if created:
         if not history.save_session(
@@ -274,4 +260,5 @@ def persist(backend, sid, *, project="", worktree_path="", team_members=None, pi
             raise OSError("会话未能保存")
     elif pinned and not history.set_session_pinned(sid, True):
         raise OSError("未能置顶会话")
+    session.pin_on_first_save = False
     return sid, created

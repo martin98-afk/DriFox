@@ -149,7 +149,14 @@ def busy_route(behavior, hook, request_id, *, worker_busy, submitting, running):
 
 
 def resolve(name):
+    from .capabilities import composer
+
     return {
+        "compose": composer.compose,
+        "multimodal": composer.multimodal,
+        "queued_input": composer.queued_input,
+        "queue_payload": composer.queue_payload,
+        "edit_draft": composer.edit_draft,
         "queue_view_v1": queue_view_v1,
         "take_draft_v1": take_draft_v1,
         "discard_drafts_v1": discard_drafts_v1,

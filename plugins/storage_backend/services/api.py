@@ -3,7 +3,8 @@
 
 def register(services):
     publish_module = services.local_interfaces(register)
-    publish_module("attachments", "..utils.attachments", "original", "inline_block", "encode", "preview_chunks")
+    publish_module("attachments", "..utils.attachments", "original", "inline_block", "encode", "preview_chunks",
+                   "history_text", "merge_history", "seed_history")
     publish_module(
         "image_utils",
         "..utils.image_utils",

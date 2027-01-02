@@ -28,7 +28,7 @@ from ..ui_helpers import (
     restore_input_from_card,
     truncate_and_remove_round,
 )
-from .session_support import _bottom_notice, _edit_session, _guard_truncation
+from .session_support import _bottom_notice, _commit_history, _edit_session, _guard_truncation
 from .window_host import ConversationHost
 
 
@@ -625,20 +625,11 @@ class MessageActionsMixin(ConversationHost):
         try:
             if not self.history_manager:
                 return
-            created = self._persist_authority(session, mode="restore")
-            if created is None:
-                self._current_session_id, created = history_edits(
-                    "restore",
-                    self.history_manager,
-                    session,
-                    self._current_session_id,
-                    self._current_project,
-                    self._get_current_worktree_path(),
-                )
-            if created:
+            self._session_dirty = True
+            receipt = _commit_history(self, session, "restore")
+            if receipt and receipt["created"]:
                 self._notify_history_data_changed()
                 self._refresh_chat_tree()
-            self._session_dirty = False
         except OSError:
             self._report_history_write_failure()
         except Exception as e:

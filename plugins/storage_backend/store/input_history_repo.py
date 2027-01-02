@@ -2,11 +2,48 @@
 """
 输入历史仓储 - 管理用户输入历史记录（支持附件路径）
 """
+from copy import deepcopy
 from datetime import datetime
 from typing import List, Optional
 
 import orjson
 from loguru import logger
+
+
+def history_text(text):
+    return text if "\n" in text and text.strip() else text.strip()
+
+
+def _entry(text, paths=None, refs=None):
+    item = {"text": history_text(text), "attachments": list(paths or [])}
+    if refs:
+        item["_session_refs"] = deepcopy(refs)
+    return item
+
+
+def _normalized(item):
+    if isinstance(item, dict):
+        return _entry(str(item.get("text") or ""), item.get("attachments"), item.get("_session_refs"))
+    return _entry(str(item))
+
+
+def merge_history(cache, text, paths=None, limit=50, *, session_refs=None):
+    """与仓储共用相邻去重键。引用身份不同的同名会话不能合并。"""
+    item = _entry(text or "", paths, session_refs)
+    if (not item["text"] and not paths) or (cache and _normalized(cache[0]) == item):
+        return cache
+    return [item, *cache[:limit - 1]]
+
+
+def seed_history(current, history):
+    """异步读可能已经包含部分在途写入，按连续重叠段拼接，保留非相邻重复。"""
+    size = InputHistoryRepository.MAX_COUNT
+    left = list(map(_normalized, current[:size]))
+    right = list(map(_normalized, history[:size]))
+    overlap = min(len(left), len(right))
+    while overlap and left[-overlap:] != right[:overlap]:
+        overlap -= 1
+    return (current + history[overlap:])[:size]
 
 
 class InputHistoryRepository:
@@ -51,19 +88,14 @@ class InputHistoryRepository:
         """
         if not isinstance(content, str) or (not content.strip() and not attachments):
             return False
-        # 多行正文按原文去重和保存，避免改变首行缩进、末尾换行及会话引用坐标。
-        if "\n" not in content or not content.strip():
-            content = content.strip()
-        # 相邻去重：最新一条完全相同则跳过
-        # 旧记录维持路径数组；有会话引用才写结构化载荷，绝不把 ID 当文件路径。
-        payload = {"paths": attachments or [], "refs": session_refs} if session_refs else attachments or []
-        attrs_json = orjson.dumps(payload).decode("utf-8")
+        item = _entry(content, attachments, session_refs)
+        content = item["text"]
+        paths = item["attachments"]
+        payload = {"paths": paths, "refs": session_refs} if session_refs else paths
         latest = self._get_latest()
-        if latest is not None:
-            same_text = (latest.get("content") or "") == content
-            latest_attrs = latest.get("attachments") or "[]"
-            if same_text and latest_attrs == attrs_json:
-                return True
+        if latest is not None and _normalized(self._decode(latest)) == item:
+            return True
+        attrs_json = orjson.dumps(payload).decode("utf-8")
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         success, _ = self._db.insert_data(self.TABLE_NAME, {
             "content": content,
@@ -102,29 +134,28 @@ class InputHistoryRepository:
             # 才恢复）。
             logger.warning(f"[InputHistoryRepository] get_all 查询失败: {result}")
             return None
-        if result:
-            entries = []
-            for row in result:
-                text = row.get("content", "")
-                raw_attachments = row.get("attachments")
+        return [self._decode(row) for row in result or ()]
+
+    @staticmethod
+    def _decode(row):
+        text = row.get("content", "")
+        raw_attachments = row.get("attachments")
+        attachments = []
+        refs = None
+        if raw_attachments:
+            try:
+                attachments = orjson.loads(raw_attachments)
+                if isinstance(attachments, dict):
+                    refs = attachments.get("refs")
+                    attachments = attachments.get("paths")
+                if not isinstance(attachments, list):
+                    attachments = []
+            except orjson.JSONDecodeError:
                 attachments = []
-                refs = None
-                if raw_attachments:
-                    try:
-                        attachments = orjson.loads(raw_attachments)
-                        if isinstance(attachments, dict):
-                            refs = attachments.get("refs")
-                            attachments = attachments.get("paths")
-                        if not isinstance(attachments, list):
-                            attachments = []
-                    except orjson.JSONDecodeError:
-                        attachments = []
-                entry = {"text": text, "attachments": attachments}
-                if isinstance(refs, list) and refs:
-                    entry["_session_refs"] = refs
-                entries.append(entry)
-            return entries
-        return []
+        entry = {"text": text, "attachments": attachments}
+        if isinstance(refs, list) and refs:
+            entry["_session_refs"] = refs
+        return entry
 
     def _trim_excess(self):
         """超出 MAX_COUNT 时删除最旧的记录"""

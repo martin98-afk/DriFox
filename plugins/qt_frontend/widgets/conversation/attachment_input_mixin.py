@@ -7,19 +7,17 @@
 
 from __future__ import annotations
 
-import ntpath
 import os
-import re
 import threading
 from collections import Counter, deque
 from typing import Optional
 
-import orjson as json
 from loguru import logger
 from PyQt5.QtCore import QTimer, Qt
 from PyQt5.QtGui import QCursor
 from PyQt5.QtWidgets import QLayout, QSizePolicy, QSpacerItem, QWidget
 
+from ...dependencies import attachments as storage, window_actions
 from ...utils.motion import Animations
 from ..file_drop import handle_file_drag
 from ..bottom_input_area import (
@@ -31,60 +29,23 @@ from ..bottom_input_area import (
 from .helpers import image_path_to_data_uri as _image_path_to_data_uri, persist_original_attachment
 
 
-def _history_text(text: str) -> str:
-    """与发送入口保持一致，多行代码的首行缩进和尾部换行属于正文。"""
-    return text if "\n" in text and text.strip() else text.strip()
+def _compose(text, paths, vision, **kwargs):
+    from ...utils.input_context import read_context
+    from ..attachment_media import is_media
+
+    return window_actions.compose(
+        text, paths, vision, is_media=is_media, read_context=read_context,
+        basename=_mention_basename, session_spans=session_spans, **kwargs,
+    )
 
 
-def _expand_file_references(text: str, paths: list[str], embedded=(), session_refs=None) -> tuple[str, list[str]]:
-    """只消费属于本次附件的标记。普通双括号、代码缩进及路径内部空白原样保留。"""
-    if "[[" not in text or not (paths or embedded):
-        return text, paths
-    queues: dict[str, list[str]] = {}
-    for path in (*paths, *embedded):
-        name = _mention_basename(path)
-        if "\\" in name and f"[[{name}]]" not in text:
-            name = ntpath.basename(name)
-        if name:
-            queues.setdefault(f"[[{name}]]", []).append(path)
-    if not queues:
-        return text, paths
-    for queue in queues.values():
-        queue.reverse()
-    # 在原文上匹配一次，路径本身可能包含右括号、双括号或反斜线。
-    tokens = re.compile("|".join(map(re.escape, sorted(queues, key=len, reverse=True))))
-    inline = set(embedded)
-    referenced = set()
-    parts, pos = [], 0
-    # 只有坐标和标题都匹配的会话引用才参与保护。标题里的 [[...]] 不消耗文件。
-    spans = session_spans(text, session_refs)
-    protected = next(spans, None)
-    for match in tokens.finditer(text):
-        while protected and protected[1] <= match.start():
-            protected = next(spans, None)
-        if protected and match.end() > protected[0]:
-            continue
-        queue = queues[match[0]]
-        if not queue:
-            continue
-        path = queue.pop()
-        start, end = match.span()
-        prefix = text[pos:start]
-        if prefix:
-            parts.append(prefix)
-        if path not in inline:
-            if parts and not parts[-1][-1].isspace():
-                parts.append(" ")
-            parts.append(path)
-            referenced.add(path)
-            if end < len(text) and not text[end].isspace():
-                parts.append(" ")
-        elif text.startswith(" ", end) and (not parts or parts[-1].endswith(" ")):
-            end += 1
-        # 编辑器在末尾的附件胶囊后自动插入一个分隔空格。
-        pos = end + 1 if end == len(text) - 1 and text[end] == " " else end
-    parts.append(text[pos:])
-    return "".join(parts), [path for path in paths if path not in referenced]
+def _selected_image(path, sid):
+    from ...dependencies import constants
+
+    if os.path.splitext(path)[1].lower() not in constants.IMAGE_EXTENSIONS:
+        return None, None
+    original = persist_original_attachment(path, sid)
+    return original, "" if original is not None else (_image_path_to_data_uri(path) or "")
 
 
 class _PageGap(QSpacerItem):
@@ -137,10 +98,7 @@ class AttachmentInputMixin:
             # input may have been recorded while the database request was pending.
             current = getattr(self, "_input_history_cache", None)
             if current and getattr(self, "_input_history_unseeded", False):
-                overlap = min(len(current), len(history))
-                while overlap and current[-overlap:] != history[:overlap]:
-                    overlap -= 1
-                history = (current + history[overlap:])[:50]
+                history = storage.seed_history(current, history)
             self._input_history_unseeded = False
             self._input_history_cache = list(history)
             self.input_area.load_history(history)
@@ -180,30 +138,8 @@ class AttachmentInputMixin:
             apply(history)
 
     @staticmethod
-    def _merge_input_history_cache(cache: list, text: str, attachments: Optional[list] = None, limit: int = 50) -> list:
-        """[I12] 输入历史内存镜像维护（与 InputHistoryRepository 同口径纯函数）。
-
-        - 相邻去重：与镜像首条完全相同（单行文本去首尾空白 + attachments JSON 序列化
-          等价）跳过——与 InputHistoryRepository.add 的相邻去重语义一致
-        - 最新在前 prepend、截断 limit（存储层 get_all LIMIT 50 同值）
-        - 正文和附件同时为空才跳过；纯媒体也可通过历史回填。
-        """
-        clean_text = _history_text(text or "")
-        if not clean_text and not attachments:
-            return cache
-        new_attrs_json = json.dumps(attachments or []).decode("utf-8")
-        if cache:
-            first = cache[0]
-            if isinstance(first, dict):
-                first_text = _history_text(str(first.get("text") or ""))
-                first_attrs_json = json.dumps(first.get("attachments") or []).decode("utf-8")
-            else:  # 兼容旧形态（load_history 对纯字符串同款转换）
-                first_text = _history_text(str(first))
-                first_attrs_json = json.dumps([]).decode("utf-8")
-            if first_text == clean_text and first_attrs_json == new_attrs_json:
-                return cache
-        entry = {"text": clean_text, "attachments": list(attachments or [])}
-        return [entry] + list(cache)[: limit - 1]
+    def _merge_input_history_cache(cache, text, attachments=None, limit=50, *, session_refs=None):
+        return storage.merge_history(cache, text, attachments, limit, session_refs=session_refs)
 
     def _record_input_history(self, text: str, attachments: Optional[list] = None):
         """记录用户输入（含附件路径）到历史数据库
@@ -240,17 +176,10 @@ class AttachmentInputMixin:
                     self._input_history_unseeded = history is None
                     cache = list(history or [])
             refs = []
-            text = _history_text(text)
+            text = storage.history_text(text)
             if isinstance(getattr(self.input_area, "_session_refs", None), list):
                 refs = self.input_area.session_references(text)
-            merged = self._merge_input_history_cache(cache, text, attachments)
-            if (
-                merged is cache and cache and isinstance(cache[0], dict)
-                and (cache[0].get("_session_refs") or []) != refs
-            ):
-                merged = [{"text": text, "attachments": list(attachments or [])}, *cache[:49]]
-            if refs:
-                merged[0]["_session_refs"] = refs
+            merged = self._merge_input_history_cache(cache, text, attachments, session_refs=refs)
             self._input_history_cache = merged
             self.input_area.load_history(merged)
             if store:
@@ -259,7 +188,9 @@ class AttachmentInputMixin:
                     self._input_history_writes = threading.Lock(), deque()
                 lock, pending = self._input_history_writes
                 with lock:
-                    pending.append((store, text, list(attachments or []), refs))
+                    if not text and not attachments:
+                        return
+                    pending.append((store, text, list(attachments or []), merged[0].get("_session_refs", []) if refs else []))
                     if len(pending) > 1:
                         return
 
@@ -688,101 +619,24 @@ class AttachmentInputMixin:
         from ..attachment_media import is_media
         from ...dependencies import model_metadata
 
-        text = str(entry.get("text") or "")
-        media = entry.get("image_paths") or []
-        meta = entry.get("input_meta") or {}
-        paths = meta.get("_input_attachments") or []
-        if config and any(map(is_media, paths)) and isinstance(meta.get("_raw_input_text"), str):
-            vision = bool(model_metadata.resolve_model_capabilities(config).get("supports_vision"))
-            if vision != bool(media):
-                return self._prepare_attachments(
-                    meta["_raw_input_text"], paths, vision, session_refs=meta.get("_session_refs")
-                )
-        return text, media
+        vision = bool(model_metadata.resolve_model_capabilities(config).get("supports_vision")) if config else None
+        return window_actions.queued_input(entry, vision, is_media=is_media, prepare=self._prepare_attachments)
 
     def _prepare_attachments(self, text, paths, supports_vision, *, session_refs=None):
-        """正文只展开需要按路径读取的文件，视觉图片由序列化器逐张标注附件路径。"""
-        from ..attachment_media import is_media
+        return _compose(text, paths, supports_vision, session_refs=session_refs)
 
-        media = [p for p in paths if is_media(p)] if supports_vision else []
-        if not media:
-            return self._build_user_text_with_attachments(text, paths, session_refs=session_refs), []
-        excluded = set(media)
-        files = [p for p in paths if p not in excluded]
-        if files or "[[" in text:
-            text = self._build_user_text_with_attachments(text, files, embedded=media, session_refs=session_refs)
-        return text, media
-
-    def _build_user_text_with_attachments(
-        self, user_text: str, attachments=None, *, embedded=(), session_refs=None
-    ) -> str:
-        """原位展开文件路径，未使用的路径逐行附在末尾。媒体及文本引用已有独立内容。"""
+    def _build_user_text_with_attachments(self, user_text, attachments=None, *, embedded=(), session_refs=None):
         if attachments is None:
-            # 直接从编辑器预览时尚未经过发送入口。只处理草稿，不裁剪展开后的路径或引用正文。
             attachments = self._attachments
             if not session_refs:
-                user_text = _history_text(user_text)
-        # 引用正文最后拼入，避免网页里的 [[...]]、代码缩进被占位符清理误改。
-        from ...utils.input_context import read_context
+                user_text = storage.history_text(user_text)
+        return _compose(user_text, attachments, False, embedded=embedded, session_refs=session_refs)[0]
 
-        contexts, files = [], []
-        embedded_paths = list(embedded)
-        for path in attachments:
-            context = read_context(path)
-            if context is None:
-                files.append(path)
-            else:
-                contexts.append(context)
-                embedded_paths.append(path)
-        user_text, remaining = _expand_file_references(user_text, files, embedded_paths, session_refs)
-        if remaining:
-            user_text = "\n".join(([user_text] if user_text else []) + remaining)
-
-        if contexts:
-            return "\n\n".join(part for part in (user_text, *contexts) if part)
-        return user_text
-
-    def _encode_image_attachments_to_multimodal(
-        self, user_text: str, image_paths: list, model_name: str, *, session_id: str = ""
-    ) -> list | None:
-        """把图片附件编码为 OpenAI multimodal 格式的 user content
-
-        普通发送由编码线程调用，插话可能在主线程执行。无需转码的本地图片直接
-        分块保存为 image_ref。其余媒体沿用 URI 编码路径，落盘失败时保留 image_url。
-
-        Returns:
-            multimodal content 列表（[text, image_url|image_ref, ...]），
-            或 None（编码失败/无图片）。
-        """
-        sid = session_id or getattr(self, "_current_session_id", "") or ""
-        image_blocks = []
+    def _encode_image_attachments_to_multimodal(self, user_text, image_paths, model_name, *, session_id=None):
         from ..attachment_media import extra_media_uris, is_video
-        from ...dependencies import constants
 
-        # 普通图片优先，保持回看时图片落盘副本与本地路径一一对应。
-        for img_path in sorted(image_paths, key=is_video):
-            if os.path.splitext(img_path)[1].lower() in constants.IMAGE_EXTENSIONS:
-                original = persist_original_attachment(img_path, sid)
-                if original is not None:
-                    image_blocks.append(original)
-                    continue
-                uri = _image_path_to_data_uri(img_path)
-                uris = [uri] if uri else []
-            else:
-                uris = list(extra_media_uris(img_path))
-            if not uris:
-                logger.warning(f"[ImageAttach] 媒体解码失败: {img_path}")
-                image_blocks.append({"type": "text", "text": "[该媒体附件解码失败，未传入内容]"})
-                continue
-            if is_video(img_path):
-                image_blocks.append({"type": "text", "text": f"[视频采样：按时间顺序的 {len(uris)} 帧，不含音频]"})
-            for data_uri in uris:
-                from ...dependencies import attachments
-
-                image_blocks.append(attachments.inline_block(data_uri, sid))
-        if not image_blocks:
-            return None
-        logger.info(
-            f"[ImageAttach] 模型 {model_name} 支持视觉，已将 {len(image_blocks)} 张图片注入 multimodal user content"
+        sid = (getattr(self, "_current_session_id", "") or "") if session_id is None else session_id
+        return window_actions.multimodal(
+            user_text, image_paths, sid, is_video=is_video, image=_selected_image,
+            extra_media_uris=extra_media_uris, inline_block=storage.inline_block,
         )
-        return ([{"type": "text", "text": user_text}] if user_text else []) + image_blocks

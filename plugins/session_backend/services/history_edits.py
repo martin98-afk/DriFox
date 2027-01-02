@@ -371,15 +371,87 @@ def _fill_missing_providers(session, configs, preferred, lookup):
     session._provider_backfill_upto = len(messages)
 
 
-def save_local(history, session, *, current_project, worktree, team, closing, providers=None):
-    """Offline fallback only. The active session owns the ID, project, title and pin intent."""
-    if getattr(session, "is_temp", False):
-        return False
+def team_fields(session, *, snapshot=None):
+    """以会话身份限定快照范围。旧窗口可提供自己的快照读取器。"""
+    from ..dependencies import teams, tools_team_members
+
+    team = tools_team_members.session_team_meta(session)
+    if not team:
+        return {}
+    run_id = team["run_id"]
+    try:
+        if snapshot is None:
+            import json
+
+            members = json.dumps(teams().get_team_member_snapshot(run_id=run_id), ensure_ascii=False)
+        else:
+            members = snapshot(run_id)
+    except Exception:
+        # None 让存储保留上次快照，避免团队服务短暂不可用时覆盖恢复数据。
+        logger.warning("[History] 团队成员快照不可用，保留已有记录")
+        members = None
+    return {
+        "team_run_id": run_id,
+        "team_name": team["name"],
+        "agent_name": team["agent"],
+        "team_members": members,
+    }
+
+
+def first_pin(session):
+    return getattr(session, "pin_on_first_save", False) is True
+
+
+def commit_history(
+    history, session, *, persist, project, worktree, intent, flush_mode=None, local_team=None, providers=None
+):
+    """连接只接收保存意图，离线才写本地正文。刷新完成前不确认窗口可释放。"""
+    if intent not in ("save", "close", "restore", "truncate"):
+        raise ValueError("未知的历史操作")
+    if not session or getattr(session, "is_temp", False) or not session.messages:
+        return None
     sid = getattr(session, "session_id", None)
-    if closing and providers:
-        _fill_missing_providers(session, *providers)
-    messages = session.messages if closing else list(session.messages)
-    common = {
+    closing = intent == "close"
+    mode = "save" if closing else intent
+    pin = first_pin(session) and mode == "save"
+    created = False
+    result = None
+    try:
+        if persist is not None:
+            # 旧客户端仍使用 (session_id, created)。False 也可能表示更新成功。
+            if not sid:
+                raise OSError("保存缺少会话标识")
+            saved, created = persist(sid, mode=mode, project=project, worktree_path=worktree or "", pinned=pin)
+            if saved != sid:
+                raise OSError("保存回执与当前会话不符")
+        elif mode == "restore":
+            sid, created = restore(history, session, sid, project, worktree)
+        elif mode == "truncate":
+            sid = save_or_archive_session(history, session, sid, project_fallback=project)
+        elif not save_local(
+            history, session, current_project=project, worktree=worktree,
+            team=local_team(session) if local_team else team_fields(session), closing=closing, providers=providers,
+        ):
+            return None
+        if closing:
+            try:
+                result = flush_history(history, sid, asynchronous=flush_mode == "async")
+            except (OSError, RuntimeError, LookupError):
+                # 进程内连接可能与窗口共享同一会话对象，写入时已消费首次置顶请求。
+                if pin:
+                    session.pin_on_first_save = True
+                raise
+    except (RuntimeError, LookupError) as error:
+        # 已有连接拒绝保存时不能降级为本地写入，否则会用过时正文覆盖其他会话。
+        raise OSError(str(error)) from error
+    if persist is not None and pin:
+        session.pin_on_first_save = False
+    return {"sid": sid, "created": created, "result": result}
+
+
+def history_fields(session, worktree, team):
+    """连接与离线写入共用持久字段；标题、项目和置顶只在相应写入阶段设置。"""
+    return {
         "compaction_state": getattr(session, "compaction_state", {}),
         "compaction_cache": getattr(session, "compaction_cache", {}),
         "system_prompt": getattr(session, "system_prompt", "") or "",
@@ -388,7 +460,18 @@ def save_local(history, session, *, current_project, worktree, team, closing, pr
         **team,
         **usage_for(session),
     }
-    pin = not closing and getattr(session, "pin_on_first_save", False) is True
+
+
+def save_local(history, session, *, current_project, worktree, team, closing, providers=None):
+    """Offline fallback only. The active session owns the ID, project, title and pin intent."""
+    if getattr(session, "is_temp", False):
+        return False
+    sid = getattr(session, "session_id", None)
+    if closing and providers:
+        _fill_missing_providers(session, *providers)
+    messages = session.messages if closing else list(session.messages)
+    common = history_fields(session, worktree, team)
+    pin = not closing and first_pin(session)
     if sid is not None and history.update_session_by_id(sid, messages, **common):
         # 标题生成可能先创建历史，仍要向同一条记录补写置顶位。
         if pin and not history.set_session_pinned(sid, True):

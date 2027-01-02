@@ -61,7 +61,92 @@ def _settle_waiting_followups(window, token, accepted):
                 entry["state"] = "failed"
 
 
+def _payload_for_model(window, entry, model):
+    from ...dependencies import window_actions
+
+    text, images = str(entry.get("text") or ""), entry.get("image_paths") or []
+    if (entry.get("input_meta") or {}).get("_input_attachments") and model:
+        text, images = window._queued_attachments(entry, model)
+    return window_actions.queue_payload(
+        entry, text, images, encode=window._encode_image_attachments_to_multimodal if images else None,
+        model_name=str(model.get("模型名称") or ""),
+    )
+
+
 def _submit_queue_entry(self, entry):
+    """同会话媒体在途时，后面的纯文本也必须按原顺序提交。"""
+    sid = entry["session_id"]
+    jobs = self.__dict__.setdefault("_queue_encoding", {})
+    if sid in jobs:
+        entry["state"] = "preparing"
+        jobs[sid].append(entry)
+        return
+    if not entry.get("image_paths") and not (entry.get("input_meta") or {}).get("_input_attachments"):
+        _publish_queue_entry(self, entry)
+        return
+    jobs[sid] = [entry]
+    _drain_queue_encoding(self, sid)
+
+
+def _drain_queue_encoding(self, sid):
+    from ...dependencies import dispatch
+
+    jobs = self._queue_encoding[sid]
+    while jobs:
+        entry = jobs[0]
+        if not any(item is entry for item in self._pending_message_queue) or entry.get("state") == "failed":
+            jobs.pop(0)
+            continue
+        try:
+            images = entry.get("image_paths") or []
+            if (entry.get("input_meta") or {}).get("_input_attachments"):
+                model = self._get_session_model_config(sid) or {}
+                _, images = self._queued_attachments(entry, model)
+        except Exception:
+            logger.exception("[Queue] 附件分流失败")
+            entry["state"] = "failed"
+            jobs.pop(0)
+            InfoBar.warning(title="附件处理失败", content="消息已保留，可手动插入或删除", parent=self)
+            continue
+        if not images:
+            jobs.pop(0)
+            _publish_queue_entry(self, entry)
+            continue
+        entry["state"] = "preparing"
+        paths = tuple(images)
+
+        def finish(blocks):
+            if getattr(self, "_is_destroyed", False):
+                return
+            jobs.pop(0)
+            if entry.get("state") == "preparing" and any(item is entry for item in self._pending_message_queue):
+                if blocks:
+                    entry["_prepared_media"] = (sid, paths, blocks)
+                    _publish_queue_entry(self, entry)
+                else:
+                    entry["state"] = "failed"
+                    InfoBar.warning(title="附件处理失败", content="消息已保留，可手动插入或删除", parent=self)
+            _drain_queue_encoding(self, sid)
+
+        def encode():
+            try:
+                blocks = self._encode_image_attachments_to_multimodal(
+                    user_text="", image_paths=list(paths), model_name="", session_id=sid
+                )
+            except Exception:
+                logger.exception("[Queue] 附件编码失败")
+                blocks = None
+            dispatch.post(lambda: finish(blocks))
+
+        try:
+            threading.Thread(target=encode, daemon=True, name="queue-media").start()
+        except RuntimeError:
+            finish(None)
+        return
+    self._queue_encoding.pop(sid, None)
+
+
+def _publish_queue_entry(self, entry):
     sid = entry["session_id"]
 
     def settled(sent, error=None, queued=False):
@@ -850,6 +935,7 @@ class ReplyMixin(ConversationHost):
                             user_text=user_text,
                             image_paths=_image_paths,
                             model_name=_model_name,
+                            session_id=_ctx["session_id"] or "",
                         )
                     except Exception:
                         logger.exception("[ImageAttach] 后台编码图片附件失败")
@@ -1378,77 +1464,29 @@ class ReplyMixin(ConversationHost):
         _submit_queue_entry(self, entry)
 
     def _queue_payload(self, entry):
-        text = entry["text"]
-        images = entry["image_paths"]
-        options = dict(entry.get("input_meta") or {})
-        if images or options.get("_input_attachments"):
+        model = {}
+        if entry.get("image_paths") or (entry.get("input_meta") or {}).get("_input_attachments"):
             model = self._get_session_model_config(entry["session_id"]) or {}
-            if options.get("_input_attachments") and model:
-                text, images = self._queued_attachments(entry, model)
-            if images:
-                options["_image_attachments"] = list(images)
-                options["_user_content"] = self._encode_image_attachments_to_multimodal(
-                    user_text=text, image_paths=images, model_name=str(model.get("模型名称") or "")
-                )
-        if entry.get("hook_event"):
-            options["_hook_event"] = entry["hook_event"]
-        if entry.get("turn_prompt"):
-            options["_turn_prompt"] = copy.deepcopy(entry["turn_prompt"])
-        return text, options
+        return _payload_for_model(self, entry, model)
 
     def _on_queue_edit_requested(self, msg_id: str, new_text: str):
-        """排队卡片编辑保存：更新队列条目文本并刷新卡片"""
-        if "\n" not in new_text:
-            new_text = new_text.strip()
-        if not new_text.strip():
-            return
+        from ...dependencies import window_actions
+        from ..bottom_input_area import session_spans
+
         entry = _visible_queue_entry(self, msg_id)
         if entry is not None:
-            previous = copy.deepcopy(entry)
-            meta = entry.get("input_meta")
-            if meta and new_text != entry["text"]:
-                paths = meta.get("_input_attachments")
-                if paths:
-                    suffix = "\n" + "\n".join(paths)
-                    if paths == entry.get("image_paths"):
-                        meta["_raw_input_text"] = new_text
-                    elif new_text.endswith(suffix) and "[[" not in meta["_raw_input_text"]:
-                        meta["_raw_input_text"] = new_text[: -len(suffix)]
-                    else:
-                        entry.pop("input_meta", None)
-                if meta.get("_session_refs"):
-                    # 队列编辑器没有对象格式。只保留原位置与标题均吻合的显式引用。
-                    from ..bottom_input_area import session_spans
-
-                    raw = meta["_raw_input_text"] if paths and entry.get("input_meta") else new_text
-                    refs = [
-                        {"start": pos, "title": link.title, "session_id": link.session_id}
-                        for pos, _, link in session_spans(raw, meta["_session_refs"])
-                    ]
-                    if refs:
-                        entry.setdefault("input_meta", {}).update(_session_refs=refs, _raw_input_text=raw)
-                    elif paths:
-                        meta.pop("_session_refs", None)
-                    else:
-                        entry.pop("input_meta", None)
-            if prompt := entry.get("turn_prompt"):
-                before_text = (previous.get("input_meta") or {}).get("_raw_input_text") or previous["text"]
-                after_text = (entry.get("input_meta") or {}).get("_raw_input_text") or new_text
-                before, after = before_text.split(maxsplit=1), after_text.split(maxsplit=1)
-                if before and after and before[0] == after[0]:
-                    for fields in prompt.values():
-                        fields["remainder"] = after[1] if len(after) > 1 else ""
-                else:
-                    entry.pop("turn_prompt", None)  # 编辑成其他命令/普通文本时不得沿用旧提示词。
-            entry["text"] = new_text
+            candidate = window_actions.edit_draft(entry, new_text, session_spans=session_spans)
+            if candidate is None:
+                return
             if entry.get("state") in ("submitting", "queued"):
                 try:
-                    if not self.backend.edit_queued(entry["session_id"], msg_id, *self._queue_payload(entry)):
+                    if not self.backend.edit_queued(entry["session_id"], msg_id, *self._queue_payload(candidate)):
                         raise RuntimeError("消息可能已开始处理")
                 except Exception as exc:
-                    entry.clear()
-                    entry.update(previous)
                     InfoBar.warning(title="未能修改排队消息", content=str(exc), parent=self)
+                    return
+            entry.clear()
+            entry.update(candidate)
         self._refresh_queue_card()
 
     def _interjection_target(self, session):
@@ -1499,18 +1537,10 @@ class ReplyMixin(ConversationHost):
         expected = entry.get("expected_request_id")
         if expected is None:
             expected = self._interjection_target(session)
-        user_text = str(entry.get("text", ""))
-        image_paths = entry.get("image_paths") or []
-        llm_config = self._get_session_model_config(str(getattr(self, "_current_session_id", "") or "")) or {}
-        if entry.get("input_meta", None) and entry["input_meta"].get("_input_attachments") and llm_config:
-            user_text, image_paths = self._queued_attachments(entry, llm_config)
-        _user_content = None
-        if image_paths:
-            _user_content = self._encode_image_attachments_to_multimodal(
-                user_text=user_text,
-                image_paths=list(image_paths),
-                model_name=str(llm_config.get("模型名称", "") or ""),
-            )
+        llm_config = self._get_session_model_config(session.session_id) or {}
+        user_text, options = _payload_for_model(self, dict(entry, session_id=session.session_id), llm_config)
+        image_paths = options.get("_image_attachments") or []
+        _user_content = options.get("_user_content")
         msg = {
             "role": "user",
             "content": _user_content if _user_content is not None else user_text,
@@ -1890,24 +1920,9 @@ class ReplyMixin(ConversationHost):
                 model_config = dict(self._get_session_model_config(sid) or entry.get("model_config") or {})
             else:
                 model_config = dict(entry.get("model_config") or {})
-            if input_meta.get("_input_attachments") and model_config:
-                text, image_paths = self._queued_attachments(entry, model_config)
-            user_content = None
-            if image_paths:
-                user_content = self._encode_image_attachments_to_multimodal(
-                    user_text=text,
-                    image_paths=image_paths,
-                    model_name=str(model_config.get("模型名称", "") or ""),
-                )
-            payload = dict(input_meta)
-            if entry.get("turn_prompt"):
-                payload["_turn_prompt"] = copy.deepcopy(entry["turn_prompt"])
-            if user_content is not None:
-                payload["_user_content"] = user_content
-            if image_paths:
-                payload["_image_attachments"] = image_paths
-            if entry.get("hook_event"):
-                payload["_hook_event"] = entry["hook_event"]
+            text, payload = _payload_for_model(self, entry, model_config)
+            image_paths = payload.get("_image_attachments")
+            user_content = payload.get("_user_content")
             payload["_turn_id"] = uuid.uuid4().hex
             payload["_llm_config"] = model_config
             payload["allow_blank"] = bool(user_content is not None or image_paths or input_meta)
@@ -1940,8 +1955,6 @@ class ReplyMixin(ConversationHost):
         is_delivery = bool(entry.get("event_id"))
         if is_delivery and not self._can_deliver_session_event(entry):
             return
-        user_text = str(entry.get("text", ""))
-        image_paths = entry.get("image_paths") or []
         hook_event = entry.get("hook_event") or None
         _entry_sid = str(entry.get("session_id") or getattr(self, "_current_session_id", "") or "")
         entry["session_id"] = _entry_sid
@@ -1950,15 +1963,8 @@ class ReplyMixin(ConversationHost):
             llm_config = dict(self._get_session_model_config(_entry_sid) or entry.get("model_config") or {})
         else:
             llm_config = dict(entry.get("model_config") or self._get_session_model_config(_entry_sid) or {})
-        if entry.get("input_meta", None) and entry["input_meta"].get("_input_attachments") and llm_config:
-            user_text, image_paths = self._queued_attachments(entry, llm_config)
-        _user_content = None
-        if image_paths:
-            _user_content = self._encode_image_attachments_to_multimodal(
-                user_text=user_text,
-                image_paths=list(image_paths),
-                model_name=str(llm_config.get("模型名称", "") or ""),
-            )
+        user_text, options = _payload_for_model(self, entry, llm_config)
+        image_paths = options.get("_image_attachments") or []
         # 内部投递只创建 assistant 卡片，消息本身由 engine 写入隐藏 hook 记录。
         turn_id = None if is_delivery else uuid.uuid4().hex
         user_card = None
@@ -2023,19 +2029,9 @@ class ReplyMixin(ConversationHost):
                 return
             if session and self.backend.tool_resources:
                 self.backend.set_session_context(session.session_id)
-            engine_kwargs = {**(entry.get("input_meta") or {}), "_submit_request_id": assistant_card._submit_request_id}
-            if entry.get("turn_prompt"):
-                engine_kwargs["_turn_prompt"] = copy.deepcopy(entry["turn_prompt"])
+            engine_kwargs = dict(options, _submit_request_id=assistant_card._submit_request_id)
             if turn_id:
                 engine_kwargs["_turn_id"] = turn_id
-            if _user_content is not None:
-                engine_kwargs["_user_content"] = _user_content
-            if image_paths:
-                engine_kwargs["_image_attachments"] = list(image_paths)
-            # 系统注入消息（SubAgentFinished / TeamMail 等）保留身份标记，
-            # 否则落库后被当成用户亲口说的话（用户气泡 + 进标题/历史指纹）
-            if hook_event:
-                engine_kwargs["_hook_event"] = hook_event
             if llm_config:
                 engine_kwargs["_llm_config"] = llm_config
             if is_delivery:
@@ -2926,14 +2922,14 @@ class ReplyMixin(ConversationHost):
     def _prepare_background_attachments(self, sid, text, paths):
         config = self._get_session_model_config(sid) or {}
         vision = bool(model_metadata.resolve_model_capabilities(config).get("supports_vision"))
-        extra = {"_raw_input_text": text, "_input_attachments": list(paths)}
+        from ...dependencies import window_actions
+
+        entry = {"session_id": sid, "input_meta": {"_raw_input_text": text, "_input_attachments": list(paths)}}
         text, media = self._prepare_attachments(text, paths, vision)
-        if media:
-            extra["_image_attachments"] = media
-            extra["_user_content"] = self._encode_image_attachments_to_multimodal(
-                user_text=text, image_paths=media, model_name=config.get("模型名称", ""), session_id=sid
-            )
-        return text, extra
+        return window_actions.queue_payload(
+            entry, text, media, encode=self._encode_image_attachments_to_multimodal if media else None,
+            model_name=config.get("模型名称", ""),
+        )
 
     def _handle_action_send(self, payload):
         if payload.get("event_id"):
@@ -3379,6 +3375,9 @@ class ReplyMixin(ConversationHost):
         self._studio_interruption("已停止，草稿已保留。")
         self.__dict__.pop("_navigation_after_send", None)
         _settle_waiting_followups(self, self._reply_token, False)
+        for draft in self.__dict__.get("_queue_encoding", {}).get(_mw_attr(self, "_current_session_id"), ()):
+            if draft.get("state") == "preparing":
+                draft["state"] = "failed"
         self._reply_token = object()
 
         # 🛡️ 记录手动停止时刻（F1 P1-3）：停止后 1s 冷却期内不自动拉起 pending 邮件

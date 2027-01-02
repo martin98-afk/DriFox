@@ -77,6 +77,8 @@ def test_choose_files_preserves_draft_and_undo(ui_app, qtbot, tmp_path, monkeypa
     from PyQt5.QtWidgets import QFileDialog
 
     window = ui_app["chat_window"]
+    # 附件点击按当前项目根目录检查。把合成文件放在测试窗口所属项目内。
+    monkeypatch.setattr(window, "_display_project_workdir", lambda: str(tmp_path))
     qtbot.waitUntil(lambda: not window._initialization_in_progress, timeout=15000)
     edit = window.input_area
     window._clear_attachments()
@@ -320,6 +322,8 @@ def test_inline_attachments_from_editor_to_bubble(ui_app, qtbot, qapp, tmp_path,
     from tests.ui.test_history_first_paint import _reset_to_empty_session
 
     chat = ui_app["chat_window"]
+    # 附件点击按当前项目根目录检查。把合成文件放在测试窗口所属项目内。
+    monkeypatch.setattr(chat, "_display_project_workdir", lambda: str(tmp_path))
     qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=15000)
     _reset_to_empty_session(chat)
     chat._clear_input_area()

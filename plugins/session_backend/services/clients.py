@@ -735,14 +735,9 @@ class Client:
                             root = detector.detect_git(previous_workdir)
                             if root and detector.is_worktree(root):
                                 previous_tree = root
-                        members = None
-                        if previous_team:
-                            import json
-
-                            members = json.dumps(team_manager.get_team_member_snapshot(previous_team["run_id"]), ensure_ascii=False)
                         persist(
                             backend, expected, project=previous_project, worktree_path=previous_tree,
-                            pinned=kwargs.get("pinned", False), team_members=members,
+                            pinned=kwargs.get("pinned"),
                         )
                         previous_saved = True
                 history.flush_async()

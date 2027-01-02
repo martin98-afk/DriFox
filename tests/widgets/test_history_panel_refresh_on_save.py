@@ -74,6 +74,10 @@ class TestRefreshHistoryPanelOnSavePaths:
         if method_name == "_save_current_session_to_history":
             assert _find_calls(method, "_write_session_history")
             method = method_node("_write_session_history")
+        elif method_name == "_create_new_session":
+            # 交互和同步新建都在安装完新会话时通知，不能在异步回执前刷新旧列表。
+            assert _find_calls(method, "_finish_new_session")
+            method = method_node("_finish_new_session")
         calls = _find_calls(method, "_notify_history_data_changed")
         assert calls, (
             f"{method_name} 末尾必须调用 _notify_history_data_changed(...)，"

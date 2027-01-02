@@ -1,6 +1,6 @@
 """跨 Qt / Web 的桌面操作。每个动作仍由调用者已注入的能力授权。"""
 
-from typing import Any, Iterator
+from typing import Any
 
 from . import presentation
 
@@ -44,70 +44,7 @@ def supported(names):
     return tuple(sorted(_CAPS.intersection(names)))
 
 
-# 只投影标量。有密钥、平台副作用、专用保存流程的选项走各自的设置面板。
-_FIELDS = {
-    "common": {
-        "auto_check_update": "自动检查更新",
-        "allow_beta_update": "接收测试版更新",
-        "crash_notify_on_startup": "启动时提示上次崩溃",
-        "enable_single_instance": "单实例运行",
-        "remember_desktop_state": "状态记忆",
-        "llm_notify_enabled": "消息通知",
-        "llm_notify_skip_focused": "窗口聚焦时跳过通知",
-        "llm_notify_sound": "通知音效",
-        "busy_enter_behavior": "生成中回车操作",
-    },
-    "appearance": {
-        "ui_font_size": "界面字号",
-        "ui_compact_tool_area": "紧凑工具区域",
-        "ui_chat_width": "聊天宽度",
-        "ui_message_identity": "消息身份行",
-        "ui_music_volume": "音乐音量",
-        "ui_motion_always_on": "始终启用动效",
-        "tab_panel_mode": "会话栏模式",
-        "ui_sidebar_collapsed": "折叠侧栏",
-        "ui_workbench_visible": "显示工作台",
-    },
-    "tools": {"tool_loading": "工具加载方式"},
-}
-
-
-def _settings(ready, fields_by_group=None) -> "Iterator[dict[str,Any]]":
-    from ..dependencies import base_settings
-
-    cfg = base_settings()
-    for group, fields in (fields_by_group or _FIELDS).items():
-        for key, title in fields.items():
-            item = getattr(cfg, key, None)
-            if item is None:
-                continue
-            value = ready["config.read"](key)
-            if type(value) not in (str, int, bool, float):
-                continue
-            yield dict(
-                key=key,
-                title=title,
-                group=group,
-                value=value,
-                default=item.defaultValue,
-                options=[] if type(value) is bool else list(getattr(item.validator, "options", ())),
-                range=list(getattr(item.validator, "range", ())),
-                restart=item.restart,
-            )
-
-
-def _save(ready, *, key, expected, value, fields_by_group=None):
-    field = next((f for f in _settings(ready, fields_by_group) if f["key"] == key), None)
-    if not field or type(value) is not type(field["value"]):
-        raise ValueError("设置项或类型无效")
-    if type(expected) is not type(value) or expected != field["value"]:
-        raise ValueError("设置已被修改，请重新读取")
-    if field["options"] and value not in field["options"]:
-        raise ValueError("请使用提供的选项")
-    if field["range"] and not field["range"][0] <= value <= field["range"][1]:
-        raise ValueError("超出设置范围")
-    if not ready["config.write"](key, value):
-        raise RuntimeError("未保存设置")
+def _refresh_windows():
     from .ui_core import _resolve_tab_window
 
     manager = _resolve_tab_window()
@@ -116,7 +53,6 @@ def _save(ready, *, key, expected, value, fields_by_group=None):
             refresh = getattr(window, "_on_settings_config_changed", None)
             if refresh:
                 refresh()
-    return ready["config.read"](key)
 
 
 def _title(plugin):
@@ -175,9 +111,17 @@ def invoke(link, action, params):
         return _inventory(ready["plugin.read"])
     if "config.read" in enabled:
         if action == "settings.list":
-            return list(_settings(ready))
+            from ..dependencies import base_settings, ui_settings
+
+            return ui_settings.desktop_fields_v1(base_settings(), ready["config.read"])
         if action == "settings.set" and "config.write" in enabled:
-            return _save(ready, **params)
+            from ..dependencies import base_settings, ui_settings
+
+            def write(key, value):
+                link._live()
+                return ready["config.write"](key, value)
+
+            return ui_settings.save_desktop_v1(base_settings(), ready["config.read"], write, _refresh_windows, **params)
     cap, method = _ACTIONS.get(action, ("", ""))
     if cap not in enabled:
         raise PermissionError(f"未开放桌面操作 {action}")

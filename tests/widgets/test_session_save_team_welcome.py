@@ -157,7 +157,8 @@ class TestWelcomeCardBehavior:
             inst._get_or_create_welcome_card()
         inst.history_manager.get_history_list.assert_not_called()
         inst.history_manager.get_recent_lightweight.assert_not_called()
-        assert len(create.call_args.args) == 3
+        inst.backend.get_agent.assert_not_called()
+        create.assert_called_once_with(inst, mode=inst._initial_welcome_mode(), context_provider=inst._build_ui_context)
         assert "recent_sessions" not in create.call_args.kwargs
         assert "top_by_count" not in create.call_args.kwargs
 

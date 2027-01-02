@@ -26,6 +26,7 @@ from .ui_catalog import (
     layout_allowed_v1 as layout_allowed_v1,
     navigation_v1 as navigation_v1,
 )
+from .app_settings import desktop_fields_v1 as desktop_fields_v1, save_desktop_v1 as save_desktop_v1
 from .preferences import preferences as preferences
 from .assistant_settings import (
     inspect_assistant_v1 as inspect_assistant_v1,

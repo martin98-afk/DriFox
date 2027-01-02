@@ -1,9 +1,9 @@
-"""受信桌面助手的声明式设置查询和写入。仅本地适配器绑定应用行、模型候选和回显。"""
+"""受信桌面助手的声明式设置查询和写入。本地适配器绑定写入、模型候选和回显。"""
 
 import re
 
 from ..dependencies import base_settings
-from . import desktop_plugins, preferences
+from . import app_settings, desktop_plugins, preferences
 
 _PAGE = 10
 
@@ -37,7 +37,7 @@ def _plugin_matches(query):
             yield row
 
 
-def inspect_assistant_v1(*, app_fields, choices, scope="auto", plugin="", query="", page=1):
+def inspect_assistant_v1(*, choices, app_fields=None, sounds=None, scope="auto", plugin="", query="", page=1):
     from . import assistant_models
 
     if not all(isinstance(s, str) and len(s) <= 100 for s in (query, plugin)) or scope not in (
@@ -80,7 +80,8 @@ def inspect_assistant_v1(*, app_fields, choices, scope="auto", plugin="", query=
     elif scope == "plugins":
         data = dict(_page(list(_plugin_matches(query)), page, 40), scope=scope)
     else:
-        rows = [r for r in app_fields() if _match(query, r["key"], r["title"], r.get("hint", ""), r.get("labels", ""))]
+        fields = app_fields() if app_fields else app_settings.assistant_rows(cfg, sounds or {})
+        rows = [r for r in fields if _match(query, r["key"], r["title"], r.get("hint", ""), r.get("labels", ""))]
         if query and scope == "auto":
             rows.extend(_plugin_matches(query))
         data = dict(
@@ -101,16 +102,11 @@ def inspect_assistant_v1(*, app_fields, choices, scope="auto", plugin="", query=
     return data
 
 
-def configure_assistant_v1(*, choices, observe, key, value, expected, plugin="", profile="", label="", description=""):
+def configure_assistant_v1(
+    *, choices, observe, key, value, expected, apply_app=None, plugin="", profile="", label="", description=""
+):
     cfg = base_settings()
-    if cfg.ai_capability_management.value is not True:
-        raise PermissionError("未开启 AI 接管，请在能力管理 → 总览中授权")
-    if (
-        getattr(cfg, "_suppress_save_reason", "")
-        or getattr(cfg, "_closing", False)
-        or getattr(cfg, "_closing_down", False)
-    ):
-        raise RuntimeError("设置正在同步或软件即将退出，请稍后复查")
+    app_settings.require_management(cfg)
     if not isinstance(plugin, str) or not isinstance(key, str) or not key or len(key) > 160:
         raise ValueError("请指定准确的设置项")
 
@@ -133,7 +129,9 @@ def configure_assistant_v1(*, choices, observe, key, value, expected, plugin="",
         from .assistant_model_edits import update_models
 
         return update_models(cfg, plugin, key, profile, expected, value, choices, refresh)
-    if not plugin or not schema:
+    if not plugin:
+        return app_settings.configure_app(cfg, key, expected, value, apply_app)
+    if not schema:
         raise ValueError("未知的可编辑设置")
     actual, expected, value = preferences.save_assistant(plugin, key, expected, value)
     if value != expected:

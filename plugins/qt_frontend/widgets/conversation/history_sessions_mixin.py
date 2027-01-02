@@ -40,12 +40,12 @@ from ..ui_helpers import (
     is_short_cached_history,
     is_widget_alive,
     post_append_user_message,
-    save_or_archive_session,
     setup_user_card_signals,
 )
 from . import message_batches_mixin
 from .session_support import (
     _bottom_notice,
+    _commit_history,
     _edit_session,
     _guard_truncation,
     _HistoryLoadRequest,
@@ -67,39 +67,6 @@ def _restore_after_failed_switch(host, exc):
         host._display_current_session()
         host._resume_session_stream_ui(active.session_id)
     InfoBar.warning("无法打开会话", "请刷新历史列表后重试。", parent=host.window())
-
-
-def _save_local_session(host, session, *, closing: bool) -> bool:
-    """离线窗口统一走同一条更新或新建路径，只允许更新会话自己的记录。"""
-    history = host.history_manager
-    sid = getattr(session, "session_id", None)
-    if sid and sid != host._current_session_id:
-        logger.warning(
-            f"[HistorySave] 纠正过时会话 ID: cached={str(host._current_session_id)[:8]} "
-            f"session={sid[:8]} window={getattr(host, '_window_id', '')}"
-        )
-    host._current_session_id = sid
-    # 关窗可复用最后一次工作树探测，避免在主线程启动 Git。空字符串表示主仓库。
-    worktree = getattr(host, "_last_known_worktree", None) if closing else None
-    if worktree is None:
-        worktree = host._get_current_worktree_path()
-    providers = None
-    if closing:
-        from ...dependencies import model_selection
-
-        fields = ("模型名称", "模型列表", "display_name", "provider_name")
-        catalog = {
-            key: {field: info.get(field) for field in fields}
-            for key, info in (_mw_attr(host, "_valid_configs") or {}).items()
-        }
-        providers = (catalog, _mw_attr(host, "_current_provider_name"), model_selection.history_target)
-    if not history_edits(
-        "save_local", history, session, current_project=host._current_project, worktree=worktree,
-        team=host._team_kwargs_for_session(session), closing=closing, providers=providers,
-    ):
-        return False
-    host._session_dirty = False
-    return True
 
 
 class HistorySessionMixin(ConversationHost):
@@ -914,11 +881,8 @@ class HistorySessionMixin(ConversationHost):
             self._discard_empty_session_history(session)
             return
         try:
-            if self.history_manager and self._persist_authority(session, mode="truncate") is None:
-                self._current_session_id = save_or_archive_session(
-                    self.history_manager, session, self._current_session_id, project_fallback=self._current_project
-                )
-                self._session_dirty = False
+            if self.history_manager:
+                _commit_history(self, session, "truncate")
         except OSError as error:
             logger.warning(f"[History] 截断保存失败，保留编辑以便重试: {session.session_id} {error}")
             if not getattr(self, "_is_destroyed", False):
@@ -2392,7 +2356,7 @@ class HistorySessionMixin(ConversationHost):
 
     def _save_current_session_to_history(self):
         session = self.session_manager.get_current_session()
-        if getattr(session, "is_temp", False) or not self._session_has_history_to_save(session) or not self._session_dirty:
+        if not self._session_has_history_to_save(session) or not self._session_dirty:
             return
 
         try:
@@ -2413,30 +2377,13 @@ class HistorySessionMixin(ConversationHost):
     def _merge_record_metadata_into_session(session, session_record) -> None:
         history_edits("merge_metadata", session, session_record)
 
-    def _persist_authority(self, session, *, mode="save", worktree=None):
+    def _persist_authority(self):
+        """旧版离线窗口没有连接写入口。"""
         backend = _mw_attr(self, "backend")
-        if not callable(getattr(type(backend), "persist_session", None)):
-            return None
-        pinned = getattr(session, "pin_on_first_save", False) is True
-        try:
-            sid, created = backend.persist_session(
-                session.session_id,
-                mode=mode,
-                project=self._current_project,
-                worktree_path=(self._get_current_worktree_path() if worktree is None else worktree) or "",
-                team_members=self._team_kwargs_for_session(session).get("team_members"),
-                pinned=pinned,
-            )
-        except (RuntimeError, LookupError) as error:
-            raise OSError(str(error)) from error
-        self._current_session_id = sid
-        if pinned:
-            session.pin_on_first_save = False
-        self._session_dirty = False
-        return created
+        return backend.persist_session if callable(getattr(type(backend), "persist_session", None)) else None
 
     def _write_session_history(self, session):
-        if self._persist_authority(session) is None and not _save_local_session(self, session, closing=False):
+        if not _commit_history(self, session, "save"):
             return False
         self._update_node_preview()
         self._notify_history_data_changed()
@@ -2455,35 +2402,9 @@ class HistorySessionMixin(ConversationHost):
     def _contains_user_text(messages: List[Dict], text: str) -> bool:
         return session_projection.contains_input(messages, text)
 
-    def _get_team_members_snapshot_json(self, run_id: str = "") -> str:
-        """获取团队成员快照 JSON 字符串（供会话落库，F3 第 2 层）。
-
-        仅团队模式有值；非团队窗口返回空串（避免普通会话写入团队字段）。
-        会话化：成员 id = session_id；run_id 缺省取当前会话投影的 _team_run_id。
-        """
-        rid = str(run_id or getattr(self, "_team_run_id", "") or "")
-        if not rid:
-            return ""
-        try:
-            tm = self._get_team_manager()
-            snapshot = tm.get_team_member_snapshot(run_id=rid)
-            import json as _json
-
-            return _json.dumps(snapshot, ensure_ascii=False)
-        except Exception:
-            return ""
-
     def _team_kwargs_for_session(self, session) -> Dict:
-        """窗口标记仅供显示，保存只认会话自身的团队身份。"""
-        meta = history_edits("team_identity_view", session)["team"]
-        if not meta:
-            return {}
-        return {
-            "team_run_id": meta["run_id"],
-            "team_name": meta["name"],
-            "agent_name": meta["agent"],
-            "team_members": self._get_team_members_snapshot_json(meta["run_id"]),
-        }
+        """旧版本地保存及后台交接共用。"""
+        return history_edits("team_fields", session, snapshot=_mw_attr(self, "_get_team_members_snapshot_json"))
 
     def _auto_save_current_session(self, flush_mode: str = "sync") -> Optional[str]:
         """自动保存当前会话。
@@ -2496,22 +2417,17 @@ class HistorySessionMixin(ConversationHost):
             sync 模式：保持原行为，返回会话标题（无人消费，兼容保留）。
         """
         session = self.session_manager.get_current_session()
-        if getattr(session, "is_temp", False) or not self._session_has_history_to_save(session):
+        if not self._session_has_history_to_save(session):
             return None
 
         if not self._session_dirty:
             return None
 
-        if self._persist_authority(session, worktree=_mw_attr(self, "_last_known_worktree")) is None:
-            if not _save_local_session(self, session, closing=True):
-                return None
-
-        # 关窗只返回本次交给后台的会话 ID，退出则同步写完再取标题。
-        result = history_edits(
-            "flush_history", self.history_manager, self._current_session_id, asynchronous=flush_mode == "async"
-        )
+        receipt = _commit_history(self, session, "close", flush_mode=flush_mode)
+        if not receipt:
+            return None
         self._notify_history_data_changed()
-        return result
+        return receipt["result"]
 
     # ── 会话写回（插件长任务结果并入当前会话）────────────────
 

@@ -40,6 +40,8 @@ def _history_edits(action, *args, **kwargs):
         "empty_session": history_edits.empty_session,
         "save_decision": history_edits.save_decision,
         "temporary_rows": history_edits.temporary_rows,
+        "team_fields": history_edits.team_fields,
+        "commit_history": history_edits.commit_history,
         "save_local": history_edits.save_local,
         "flush_history": history_edits.flush_history,
         "merge_metadata": history_edits.merge_metadata,

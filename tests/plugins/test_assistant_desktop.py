@@ -458,3 +458,117 @@ def test_model_choices_omit_private_and_disabled_values(model_config):
     cfg, _, _ = model_config
     cfg.llm_saved_providers.value["demo"]["模型列表"].extend(["sk-private", "https://private.example", "token:hidden"])
     assert model_selection.assistant_model_choices_v1() == ["MiniMax:DeepSeek-Flash", "MiniMax #2:Other"]
+
+
+@pytest.mark.parametrize("flag", ["_suppress_save_reason", "_closing", "_closing_down"])
+def test_app_write_blocked_during_sync_or_exit(env, monkeypatch, flag):
+    from plugins.qt_frontend.capabilities.frontend_binding import _Connection
+
+    cfg, _ = env
+    monkeypatch.setattr(cfg, flag, True, raising=False)
+    write = Mock()
+    ready = {"config.read": lambda k: getattr(cfg, k).value, "config.write": write}
+    link = _Connection(ready, None, False, features=ready)
+    with pytest.raises(RuntimeError, match="同步"):
+        service.configure(key="ctrl_enter_send", expected=False, value=True)
+    with pytest.raises(RuntimeError, match="同步"):
+        link.desktop("settings.set", key="ui_music_volume", expected=cfg.ui_music_volume.value, value=20)
+    write.assert_not_called()
+    assert cfg.ctrl_enter_send.value is False
+
+
+def test_host_requires_local_writer_and_rechecks_before_apply(env, monkeypatch):
+    from plugins.extension_host.services import app_settings
+    from plugins.qt_frontend.dependencies import ui_settings
+
+    cfg, _ = env
+    params = dict(key="ctrl_enter_send", expected=False, value=True, choices=Mock(), observe=Mock())
+    with pytest.raises(PermissionError, match="桌面"):
+        ui_settings.configure_assistant_v1(**params)
+    apply = Mock()
+    with pytest.raises(RuntimeError, match="回读"):
+        ui_settings.configure_assistant_v1(**params, apply_app=apply)
+    apply.assert_called_once_with("ctrl_enter_send", False, True)
+    apply.reset_mock()
+    original = app_settings._validate
+
+    def revoke(*args):
+        original(*args)
+        cfg.ai_capability_management.value = False
+
+    monkeypatch.setattr(app_settings, "_validate", revoke)
+    with pytest.raises(PermissionError, match="AI"):
+        ui_settings.configure_assistant_v1(**params, apply_app=apply)
+    apply.assert_not_called()
+
+
+def test_app_numeric_and_failed_save_restore(env, monkeypatch):
+    cfg, _ = env
+    monkeypatch.setattr(cfg.ui_music_volume, "value", 30)
+    for expected in [True, "030", "30.0", "30%"]:
+        with pytest.raises(ValueError):
+            service.configure(key="ui_music_volume", expected=expected, value="40")
+    receipt = service.configure(key="ui_music_volume", expected="30", value="40")
+    assert receipt["value"] == 40 and receipt["before"] == 30
+    monkeypatch.setattr(cfg, "save", Mock(side_effect=OSError("disk")))
+    with pytest.raises(OSError):
+        service.configure(key="ui_music_volume", expected=40, value=50)
+    assert cfg.ui_music_volume.value == 40
+
+
+def test_desktop_rechecks_bound_reader_and_connection(env):
+    from plugins.qt_frontend.capabilities.frontend_binding import _Connection
+
+    write = Mock(return_value=True)
+    params = dict(key="ui_music_volume", expected=40, value=1)
+
+    def connect(reader):
+        ready = {"config.read": reader, "config.write": write}
+        return _Connection(ready, None, False, features=ready)
+
+    def reader(*values):
+        pending = iter(values)
+        return lambda key: next(pending) if key == params["key"] else None
+
+    with pytest.raises(ValueError, match="重新读取"):
+        connect(reader(40, 41)).desktop("settings.set", **params)
+    with pytest.raises(ValueError):
+        connect(lambda key: False).desktop("settings.set", key="ctrl_enter_send", expected=False, value=True)
+    with pytest.raises(TypeError):
+        connect(reader()).desktop("settings.set", **params, fields_by_group={})
+
+    def retire(key):
+        if key == params["key"]:
+            link.retire()
+            return 40
+
+    link = connect(retire)
+    with pytest.raises(RuntimeError, match="退出"):
+        link.desktop("settings.set", **params)
+    write.assert_not_called()
+    with pytest.raises(RuntimeError, match="回读"):
+        connect(reader(40, 40, True)).desktop("settings.set", **params)
+    write.assert_called_once_with("ui_music_volume", 1)
+
+
+def test_app_appearance_refresh_only_after_valid_change(env, monkeypatch):
+    from plugins.qt_frontend.utils import design_tokens, theme_mode
+
+    cfg, _ = env
+    monkeypatch.setattr(cfg.ui_font_size, "value", "2")
+    monkeypatch.setattr(cfg.ui_theme_mode, "value", "auto")
+    invalidate = Mock()
+    mode = Mock(side_effect=lambda value: cfg.set(cfg.ui_theme_mode, value, save=True))
+    refresh = Mock()
+    monkeypatch.setattr(design_tokens, "invalidate_font_cache", invalidate)
+    monkeypatch.setattr(theme_mode, "set_mode", mode)
+    monkeypatch.setattr(service, "_refresh_windows", refresh)
+    with pytest.raises(ValueError):
+        service.configure(key="ui_theme_mode", expected="auto", value="invalid")
+    assert not service.configure(key="ui_font_size", expected="2", value="2")["changed"]
+    refresh.assert_not_called()
+    service.configure(key="ui_font_size", expected="2", value="3")
+    invalidate.assert_called_once_with()
+    service.configure(key="ui_theme_mode", expected="auto", value="dark")
+    mode.assert_called_once_with("dark")
+    assert refresh.call_count == 2

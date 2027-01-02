@@ -57,7 +57,7 @@ def register(services):
         "ui_settings",
         ".settings_ui",
         "form_description_v1", "local_form_values_v1", "local_form_action", "save_local_control_v1",
-        "inspect_assistant_v1", "configure_assistant_v1",
+        "inspect_assistant_v1", "configure_assistant_v1", "desktop_fields_v1", "save_desktop_v1",
         "retry_failed_v1", "search_versions_v1",
         "directory_v1", "layout_allowed_v1", "navigation_v1", "entry_group_v1", "command_options_v1", "edit_metadata_v1",
         "discover_skills", "command_catalog_v1", "skill_detail_v1", "hooks_file", "save_server_key",

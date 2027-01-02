@@ -17,7 +17,7 @@ _on_app_about_to_quit 遍历存活窗口调 _auto_save_current_session()（默�
 join 兜底之外的首道保障）。本测试同时断言退出路径保持 sync，防后续误改。
 
 == 断言口径 ==
-AST 源码断言（同 test_session_save_team_welcome.py 风格）。
+检查调用方传参，并从窗口入口验证真实存储已同步提交。
 """
 
 import ast
@@ -26,6 +26,7 @@ import sys
 import pytest
 
 from tests.main_window_source import method_node as _load_method
+from tests.widgets.test_message_card_renderer_pid import deferred_history, history  # noqa: F401
 
 pytest.importorskip("PyQt5.QtWidgets")
 
@@ -88,15 +89,21 @@ class TestQuitPathKeepsSyncFlush:
                 f"（退出路径数据安全优先于流畅性），实际调用: {c}"
             )
 
-    def test_auto_save_sync_branch_keeps_flush(self):
-        """_auto_save_current_session 的 sync 分支必须保留 flush()（退出路径消费）"""
-        method = _load_method("_auto_save_current_session")
-        src = _source(method)
-        assert "flush_mode == 'async'" in src, "async 分支判定缺失（关窗路径依赖）"
-        assert "self.history_manager.flush()" in src, (
-            "sync 分支必须保留同步 flush()——退出路径（_on_app_about_to_quit）"
-            "的数据安全兜底"
-        )
+    def test_auto_save_sync_branch_keeps_flush(self, deferred_history):
+        from unittest.mock import patch
+
+        from tests.widgets.test_message_card_renderer_pid import _assert_saved, _window
+
+        win = _window(deferred_history, "quit-save")
+        with (
+            patch.object(deferred_history, "flush", wraps=deferred_history.flush) as sync,
+            patch.object(deferred_history, "flush_pending_async") as asynchronous,
+        ):
+            title = win._auto_save_current_session()
+            sync.assert_called_once_with()
+            asynchronous.assert_not_called()
+            assert title == deferred_history.get_current_title(0)
+            _assert_saved(win, "quit-save")
 
 
 if __name__ == "__main__":
