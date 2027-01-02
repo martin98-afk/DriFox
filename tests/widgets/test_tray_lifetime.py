@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 from PyQt5 import sip
+from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QWidget
 
 from plugins.qt_frontend import tray_manager
@@ -100,3 +101,34 @@ def test_unregister_deleted_qt_object_and_focus_other_registered_window(tray):
 def test_notification_during_cleanup_is_ignored(tray):
     tray._tray_icon = None
     tray.notify("关闭中", "这条消息不应再弹出")
+
+
+@pytest.mark.parametrize("minimized", [False, True])
+def test_mac_reopen_restores_hidden_or_minimized_main(tray, minimized, monkeypatch):
+    main = tray._tab_manager_window = _window(visible=minimized, minimized=minimized)
+    monkeypatch.setattr(tray_manager.QApplication, "activeWindow", lambda: None)
+    tray._restore_on_mac_activation(Qt.ApplicationInactive)
+    main.activateWindow.assert_not_called()
+    tray._restore_on_mac_activation(Qt.ApplicationActive)
+    (main.showNormal if minimized else main.show).assert_called_once()
+    main.raise_.assert_called_once()
+    main.activateWindow.assert_called_once()
+
+
+def test_mac_activation_leaves_plugin_window_startup_and_shutdown_alone(tray, monkeypatch):
+    main = tray._tab_manager_window = _window(visible=False)
+    monkeypatch.setattr(tray_manager.QApplication, "activeWindow", lambda: _window())
+    tray._restore_on_mac_activation(Qt.ApplicationActive)
+    monkeypatch.setattr(tray_manager.QApplication, "activeWindow", lambda: None)
+    main._first_window_ready = False
+    tray._restore_on_mac_activation(Qt.ApplicationActive)
+    main._first_window_ready = True
+    tray._tray_icon.isVisible.return_value = False
+    tray._restore_on_mac_activation(Qt.ApplicationActive)
+    tray._remove_mac_monitor = remove = Mock()
+    tray.cleanup()
+    tray.cleanup()
+    remove.assert_called_once()
+    tray._restore_on_mac_activation(Qt.ApplicationActive)
+    main.show.assert_not_called()
+    main.activateWindow.assert_not_called()

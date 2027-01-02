@@ -40,7 +40,8 @@ STYLE = """
 .pi-title {font-weight:600;font-size:1em;display:flex;align-items:center;gap:9px;flex:1;min-width:0}
 .pi-title svg {width:21px;height:21px;flex-shrink:0;color:var(--accent)}
 .pi-text {flex:1;min-width:0}
-.pi-label {display:block;font-weight:600}
+.pi-label {display:flex;align-items:center;gap:9px;font-weight:600}
+.pi-label svg {width:21px;height:21px;flex-shrink:0;color:var(--accent)}
 .pi-desc {font-size:.9em;color:var(--text-secondary);line-height:1.55;margin-top:2px;overflow-wrap:anywhere}
 .pi button {border-radius:var(--r-sm,6px);cursor:pointer;padding:8px 15px;border:1px solid var(--border);background:transparent;color:var(--text);font:inherit;white-space:nowrap;font-weight:500;transition:background .16s cubic-bezier(.33,1,.68,1),transform .16s cubic-bezier(.33,1,.68,1),color .16s cubic-bezier(.33,1,.68,1)}
 .pi button:hover {background:var(--hover);transform:translateY(-1px)}
@@ -311,13 +312,13 @@ registerPage('personal', function(row) {
     </div>
     <div class="pi-card" data-setting="auto_sync">
       <div class="pi-line">
-        <div class="pi-text"><div class="pi-label">自动同步</div><div class="pi-desc pi-auto-desc"></div></div>
+        <div class="pi-text"><div class="pi-label"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M12 7v5l4 2"/></svg>自动同步</div><div class="pi-desc pi-auto-desc"></div></div>
         <button class="pi-toggle pi-auto-toggle" role="switch" aria-label="自动同步"></button>
       </div>
     </div>
     <div class="pi-card" data-setting="secret_mode">
       <div class="pi-line">
-        <div class="pi-text"><div class="pi-label">API Key 加密方式</div><div class="pi-desc pi-secret-status" role="status"></div></div>
+        <div class="pi-text"><div class="pi-label"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6M15.5 7.5l2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4"/></svg>API Key 加密方式</div><div class="pi-desc pi-secret-status" role="status"></div></div>
         <button class="pi-toggle pi-secret-toggle" role="switch" aria-label="API Key 加密"></button>
       </div>
       <div class="pi-secret-choices" role="group" aria-label="选择加密方式">

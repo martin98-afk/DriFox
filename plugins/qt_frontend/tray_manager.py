@@ -97,6 +97,7 @@ class TrayManager(QObject):
     _instance = None
     _reply_toaster = None
     _exit_started = None
+    _remove_mac_monitor = None
     _hotkey_generation = 0
 
     @classmethod
@@ -183,7 +184,30 @@ class TrayManager(QObject):
         # ========== Tab 管理器支持 ==========
         self._tab_manager_window = None  # Tab 模式开启时指向 TabManagerWindow
 
+        if QApplication.platformName() == "cocoa":
+            from .mac_tray import monitor_tray_right_click
+
+            self._remove_mac_monitor = monitor_tray_right_click(self._tray_icon)
+            # Qt Cocoa 在 Dock 重开时会强制再次派发 ApplicationActive，即使应用已在前台。
+            QApplication.instance().applicationStateChanged.connect(self._restore_on_mac_activation)
+
         logger.info("TrayManager 初始化完成")
+
+    def _restore_on_mac_activation(self, state) -> None:
+        if state != Qt.ApplicationActive or self._tray_icon is None or not self._tray_icon.isVisible():
+            return
+        window = self._tab_manager_window
+        if not self._is_window_valid(window) or not getattr(window, "_first_window_ready", True):
+            return
+        if window.isVisible() and not window.isMinimized():
+            return
+        # 独立插件窗口、菜单或模态框获得焦点时，不抢回主窗口。
+        if QApplication.activeModalWidget() or QApplication.activePopupWidget():
+            return
+        active = QApplication.activeWindow()
+        if active is not None and active is not window and active.isVisible():
+            return
+        self._show_window(window)
 
     def cleanup(self) -> None:
         """退出前摘除托盘图标（Shell_NotifyIcon 注册）。
@@ -193,6 +217,12 @@ class TrayManager(QObject):
         显式 hide() 让 Shell 注销图标，再 deleteLater 交给事件循环回收；
         各步独立容错，已删除对象（sip.isdeleted）直接跳过。
         """
+        if self._remove_mac_monitor is not None:
+            try:
+                self._remove_mac_monitor()
+            except Exception as exc:
+                logger.warning("注销 macOS 托盘右键监听失败 {}", exc)
+            self._remove_mac_monitor = None
         if self._reply_toaster is not None:
             try:
                 self._reply_toaster.close()
