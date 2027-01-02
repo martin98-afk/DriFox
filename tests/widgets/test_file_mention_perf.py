@@ -231,6 +231,8 @@ class TestLazyRender:
     @staticmethod
     def _make_card(n, prefix="pkg/mod"):
         card = FileMentionCard()
+        # Synthetic file-only fixtures must not depend on sessions left by earlier UI tests.
+        card._collect_session_items = lambda: []
         card._file_cache = [
             {
                 "name": f"f{i}.py",
