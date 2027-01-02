@@ -25,7 +25,7 @@ def register_ui(registry):
         entry_id="shortcut-manager",
         title="快捷键管理",
         widget_class=ShortcutManagerPage,
-        metadata={"search_items": ShortcutManagerPage.search_items},
+        metadata={"search_items": ShortcutManagerPage.search_items, "fill_height": True},
     )
 
     logger.info("[shortcut-manager] UI components registered")
