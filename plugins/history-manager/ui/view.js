@@ -38,7 +38,7 @@ let scrollTimer = null;
 let stateMemberById = new Map();
 let selectedRow = null;
 const memberOwners = new Map();
-const projected = {history:new Map(), member:new Map(), project:new Map()};
+const projected = {history:new Map(), member:new Map(), project:new Map(), label:new Map()};
 let searchIndexPending = false;
 // 状态补丁先到、对应行还没进 state.rows（新会话 / 切 tab 瞬间）时暂存，
 // 下一次 apply(data) 重建索引后重放，避免 patch 静默丢失。
@@ -553,13 +553,13 @@ function stateCountsTitle(item) {
     return parts.join(' · ');
 }
 
-// 项目行状态摘要节点：按 运行→等待→报错 固定顺序显示 符号+数字，0 不显示，全 0 返回 null。
+// 项目和分区状态摘要节点：按 运行→等待→报错 固定顺序显示 符号+数字，0 不显示，全 0 返回 null。
 // 用独立类名（不挂 .run-state）：静态小号符号，避免被 Qt 覆盖层按 14px 帧重画。
 function projectCountBadge(item, box = null) {
     const cells = [['running', item.runCount, '运行中'], ['waiting', item.waitCount, '等待回答'],
         ['error', item.errCount, '出错']];
     if (!cells.some(([, n]) => n > 0)) return null;
-    if (!box) box = el('span', 'project-state-counts');
+    if (!box) box = el('span', item.section ? 'section-state-counts' : 'project-state-counts');
     box.title = stateCountsTitle(item);
     let used = 0;
     for (const [kind, n, label] of cells) {
@@ -578,6 +578,12 @@ function projectCountBadge(item, box = null) {
     }
     while (box.children.length > used) box.lastChild.remove();
     return box;
+}
+
+function setSectionCountDescription(button, item, badge) {
+    button.title = badge ? item.title + ' · ' + badge.title : item.title;
+    if (badge) button.setAttribute('aria-description', badge.title);
+    else button.removeAttribute('aria-description');
 }
 
 function report(error) {
@@ -1110,7 +1116,7 @@ function scheduleResizeColumns(delay = 64) {
         // 同一行可能有多个并列按钮（置顶图钉、更多、新建）。以最左的可见控件为界。
         const edges = new Map();
         for (const part of host.querySelectorAll(
-            '.chat-side, .label-actions, .label > .tool, .reset-filter, .project > .tool, .project-state-counts, .draft-note'
+            '.chat-side, .label-actions, .label > .tool, .reset-filter, .project > .tool, .project-state-counts, .section-state-counts, .draft-note'
         )) {
             const r = part.getBoundingClientRect();
             // 未悬停的普通会话没有按钮，右栏宽度为零。仍要保留行尾的空白和选中背景，
@@ -1164,7 +1170,7 @@ function runStateOverlayState() {
             || r.right <= view.left || r.left >= view.right) continue;
         items.push({
             kind: node.classList.contains('waiting') ? 'waiting' : 'running',
-            ...(node.closest('.chat-side, .project-state-counts')
+            ...(node.closest('.chat-side, .project-state-counts, .section-state-counts')
                 ? {right: Math.round((window.innerWidth - r.right) * 100) / 100}
                 : {x: Math.round(r.left * 100) / 100}),
             y: Math.round(r.top * 100) / 100,
@@ -1414,16 +1420,17 @@ function renderRow(node, item) {
     }
     // 滚动或搜索换词可让同一节点换 ID，按钮回调始终取节点当前绑定的会话。
     if (prev && prev.id !== item.id && node._parts && updateRow(node, item)) return;
-    // 推送只改项目计数时不重建标题和按钮，否则会打断键盘焦点、标题滑动与折叠动效。
-    if (prev && item.kind === 'project' &&
+    // 推送只改计数时不重建标题和按钮，否则会打断键盘焦点、标题滑动与折叠动效。
+    if (prev && (item.section || item.kind === 'project') &&
         (prev.runCount !== item.runCount || prev.waitCount !== item.waitCount || prev.errCount !== item.errCount) &&
         sameTreeItem({...prev, runCount:item.runCount, waitCount:item.waitCount, errCount:item.errCount}, item)) {
-        const button = node.querySelector('.project-name');
-        const current = node.querySelector('.project-state-counts');
+        const button = node.querySelector(item.section ? '.section-toggle' : '.project-name');
+        const current = node.querySelector(item.section ? '.section-state-counts' : '.project-state-counts');
         const badge = projectCountBadge(item, current);
         if (!badge) current?.remove();
         else if (!current) button.after(badge);
-        button.title = badge ? item.id + ' · ' + badge.title : item.id;
+        if (item.section) setSectionCountDescription(button, item, badge);
+        else button.title = badge ? item.id + ' · ' + badge.title : item.id;
         return;
     }
     // 折叠只改按钮状态，保留键盘焦点、拖拽命中和箭头的过渡起点。
@@ -1459,6 +1466,11 @@ function renderRow(node, item) {
             // 折叠箭头用 CSS 边框绘制（不用 SVG）：Servo 下 SVG 旋转/重绘偶发丢帧显示空白
             b.prepend(el('span', 'section-caret'));
             node.append(b);
+            const badge = projectCountBadge(item);
+            if (badge) {
+                node.append(badge);
+                setSectionCountDescription(b, item, badge);
+            }
             node.onpointerdown = e => beginDrag(e, item);
             node.oncontextmenu = e => {
                 e.preventDefault();
@@ -2596,11 +2608,11 @@ function applyStatePatch(payload) {
         if (check && matched !== matchesStatus(item)) regroup = true;
     }
     function beforeChange(row) {
-        if (!row || row.temp || archiving.has(row.id) || affected.has(row) || searchTop !== null) return;
-        const bucket = projectCounts.get(row.project);
-        if (!bucket) return;
+        if (!row || archiving.has(row.id) || affected.has(row) || searchTop !== null) return;
         affected.add(row);
-        addRowCounts(bucket, row, -1);
+        const bucket = !row.temp && projectCounts.get(row.project);
+        if (bucket) addRowCounts(bucket, row, -1);
+        for (const id of rowSections.get(row) || []) addRowCounts(sectionCounts.get(id), row, -1);
     }
     for (const id in rowStates) {
         const row = stateRowById.get(id);
@@ -2637,13 +2649,25 @@ function applyStatePatch(payload) {
         return;
     }
     const projects = new Set();
+    const sections = new Set();
     for (const row of affected) {
-        addRowCounts(projectCounts.get(row.project), row, 1);
-        projects.add(row.project);
+        const bucket = !row.temp && projectCounts.get(row.project);
+        if (bucket) {
+            addRowCounts(bucket, row, 1);
+            projects.add(row.project);
+        }
+        for (const id of rowSections.get(row) || []) {
+            addRowCounts(sectionCounts.get(id), row, 1);
+            sections.add(id);
+        }
     }
     for (const name of projects) {
         const counts = projectCounts.get(name);
         patchProjected('project', name, {runCount:counts.running, waitCount:counts.waiting, errCount:counts.error});
+    }
+    for (const id of sections) {
+        const counts = sectionCounts.get(id);
+        patchProjected('label', id, {runCount:counts.running, waitCount:counts.waiting, errCount:counts.error});
     }
     for (const id of new Set([...Object.keys(rowStates), ...Object.keys(unreadRows)])) {
         const row = stateRowById.get(id);

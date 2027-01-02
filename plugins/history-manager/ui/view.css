@@ -324,10 +324,11 @@ html, body { overflow: hidden; }
     border-color: var(--accent);
 }
 
-/* 项目行状态摘要：该项目下 运行中 / 等待回答 / 出错 会话计数（0 不显示，全 0 不渲染节点）。
+/* 项目和分区状态摘要：运行中 / 等待回答 / 出错 会话计数（0 不显示，全 0 不渲染节点）。
    运行中小环由 Qt 覆盖层按 11px 播放，等待和出错保留静态小点；
    hover/聚焦时摘要让位给置顶/更多/新建按钮，与 .project > .tool 显隐联动。 */
-#root .tree-body .project-state-counts {
+#root .tree-body .project-state-counts,
+#root .tree-body .section-state-counts {
     flex: none;
     display: flex;
     align-items: center;

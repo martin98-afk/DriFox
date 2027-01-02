@@ -46,7 +46,7 @@ def test_folded_project_state_changes(qtbot, monkeypatch):
                 const elapsed = performance.now() - start;
                 document.createElement = create;
                 return [elapsed, buttons.filter(b => !b.isConnected).length,
-                    host.querySelectorAll('.state-count.waiting').length, made];
+                    host.querySelectorAll('.project .state-count.waiting').length, made];
             }})()""")
             assert size == count
             samples.append(elapsed)

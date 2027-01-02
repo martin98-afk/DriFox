@@ -10,6 +10,8 @@ const folds = new Map();
 let stateRowById = new Map();
 const limitedProjects = new Map();
 let projectCounts = new Map();
+const sectionCounts = new Map();
+const rowSections = new Map();
 function stateKind(state) {
     if (!state || state === 'idle') return '';
     if (state === 'question') return 'waiting';
@@ -87,8 +89,6 @@ function sectionLabel(id, title, folded, extra) {
 // 超出部分由「展开更多」逐页追加。
 function recentChatRows(rows) {
     const out = [];
-    // 置顶区已展示的会话不再占用最近名额；折叠置顶区时仍可从最近进入。
-    if (!prefs.collapsed.includes('pins')) rows = rows.filter(row => !row.pinned);
     const total = rows.length;
     const limit = Math.max(RECENT_LIMIT, recentLimit);
     const visible = rows.slice(0, limit);
@@ -159,6 +159,8 @@ function treeRows() {
     const groups = new Map(projects.map(name => [name, []]));
     const countsByProject = projectStateCounts();
     projectCounts = countsByProject;
+    sectionCounts.clear();
+    rowSections.clear();
     placements.clear();
     containerKeys.clear();
     for (const section of prefs.sections) {
@@ -196,14 +198,29 @@ function treeRows() {
         else home.push(key);
     }
     const result = [];
-    const recentRows = recentChatRows([...temp, ...sortedChats(recent, 'recent')]);
+    // 置顶区已展示的会话不再占用最近名额；折叠置顶区时仍可从最近进入。
+    const orderedRecent = [...temp, ...sortedChats(recent, 'recent')];
+    const recentCandidates = folded('pins') ? orderedRecent : orderedRecent.filter(row => !row.pinned);
+    const recentRows = recentChatRows(recentCandidates);
     const continuing = merged && !folded('recent') && prefs.sort === 'recent';
     const recentIds = new Set(recentRows.filter(row => row.kind === 'history').map(row => row.id));
     if (merged) rest = sortedChats(rest, 'merged');
     containerKeys.set('projects', home);
 
+    // 统计归属用未分页的源行，不能累加项目徽章（它包含已移到别处分区的会话）。
+    function countSectionRow(id, row) {
+        let ids = rowSections.get(row);
+        if (!ids) rowSections.set(row, ids = []);
+        ids.push(id);
+        let bucket = sectionCounts.get(id);
+        if (!bucket) sectionCounts.set(id, bucket = {running:0, waiting:0, error:0});
+        addRowCounts(bucket, row, 1);
+    }
     function addSection(id, title, rows, extra) {
-        result.push(sectionLabel(id, title, folded(id), extra));
+        const counts = sectionCounts.get(id);
+        result.push(sectionLabel(id, title, folded(id), {
+            runCount:counts?.running || 0, waitCount:counts?.waiting || 0, errCount:counts?.error || 0, ...extra,
+        }));
         const visible = folded(id) && !folds.has('section:' + id) ? [] : rows;
         for (const row of visible) {
             row.sectionId = id;
@@ -239,20 +256,24 @@ function treeRows() {
     for (const id of sectionIds()) {
         const rows = [];
         if (id === 'recent') {
+            for (const row of recentCandidates) countSectionRow(id, row);
             addSection(id, '最近', recentRows);
         } else if (id === 'projects') {
-            if (folded(id) && !folds.has('section:' + id)) {
-                addSection(id, !merged ? '项目' : continuing ? '更早' : '全部会话', rows, {filter:state.filter});
-                continue;
-            }
+            const show = !folded(id) || folds.has('section:' + id);
             if (merged) {
                 const remaining = continuing ? rest.filter(row => !recentIds.has(row.id)) : rest;
-                pushChatRows(rows, remaining, true);
-                if (continuing && !remaining.length && recentRows.length) {
-                    rows.push({id:'end', kind:'empty', title:'没有更早的会话'});
+                for (const row of remaining) countSectionRow(id, row);
+                if (show) {
+                    pushChatRows(rows, remaining, true);
+                    if (continuing && !remaining.length && recentRows.length) {
+                        rows.push({id:'end', kind:'empty', title:'没有更早的会话'});
+                    }
                 }
             } else {
-                for (const key of home) addProject(rows, key);
+                for (const key of home) {
+                    for (const row of groups.get(key.slice(8))) countSectionRow(id, row);
+                    if (show) addProject(rows, key);
+                }
             }
             addSection(id, !merged ? '项目' : continuing ? '更早' : '全部会话', rows, {filter:state.filter});
         } else {
@@ -264,8 +285,14 @@ function treeRows() {
             }
             containerKeys.set(id, keys);
             for (const key of keys) {
-                if (isProjectKey(key)) addProject(rows, key);
-                else pushChatRows(rows, [stateRowById.get(key)], true, id);
+                if (isProjectKey(key)) {
+                    for (const row of groups.get(key.slice(8))) countSectionRow(id, row);
+                    addProject(rows, key);
+                } else {
+                    const row = stateRowById.get(key);
+                    countSectionRow(id, row);
+                    pushChatRows(rows, [row], true, id);
+                }
             }
             if (!rows.length) {
                 if (pins) continue;

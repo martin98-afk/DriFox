@@ -92,29 +92,30 @@ def test_team_state_delta_counts_once_and_falls_back_to_leader(qtbot, monkeypatc
     page.emit("state", {"rows": {"a": "thinking", "t:P": "question"}, "members": {"m1": "question", "m2": "error"}})
     qtbot.waitUntil(lambda: js(counts) == [1, 1, 1])
 
-    def project_rings():
+    def summary_rings():
         return [rect for kind, rect, right in page._run_state_overlay._placements
                 if kind == "running" and rect.width() == 11 and right is not None]
 
-    dot = "document.querySelector('.state-count.running .state-dot')"
-    qtbot.waitUntil(lambda: len(project_rings()) == 1, timeout=2000)
+    dot = "document.querySelector('.project .state-count.running .state-dot')"
+    # 最近、项目分区和项目行各有一个环；悬停项目行只隐藏该行的环。
+    qtbot.waitUntil(lambda: len(summary_rings()) == 3, timeout=2000)
     assert js(f"getComputedStyle({dot}).borderTopColor") == "rgba(0, 0, 0, 0)"
     page.run_js("""
         const row = host.querySelector('.project');
         row.classList.add('pointer-hover');
         row.dispatchEvent(new Event('pointerover', {bubbles:true}));
     """)
-    qtbot.waitUntil(lambda: not project_rings())
+    qtbot.waitUntil(lambda: len(summary_rings()) == 2)
     page.run_js("""
         host.querySelector('.project').classList.remove('pointer-hover');
         host.dispatchEvent(new Event('pointerleave'));
     """)
-    qtbot.waitUntil(lambda: len(project_rings()) == 1)
+    qtbot.waitUntil(lambda: len(summary_rings()) == 3)
     page.emit("state", {"members": {"m1": "", "m2": ""}})
     qtbot.waitUntil(lambda: js(counts) == [1, 1, 0])
     page.emit("state", {"rows": {"t:P": "", "a": ""}})
     qtbot.waitUntil(lambda: js(counts) == [0, 0, 0])
-    qtbot.waitUntil(lambda: not project_rings())
+    qtbot.waitUntil(lambda: not summary_rings())
 
 
 def test_project_state_badge_rendered_and_hidden_on_hover():
