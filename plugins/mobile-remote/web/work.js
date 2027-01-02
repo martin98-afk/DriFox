@@ -82,7 +82,7 @@ function syncInlineWork() {
   const work = inlineWork;
   if (!work || !sessionId || switching || document.hidden || !online) return;
   const last = messages.at(-1);
-  const mark = [last?.index, last?.role, busy, runId].join(':');
+  const mark = [messageVersion, last?.index, last?.role, busy, runId].join(':');
   if (work.controller || (work.attempt === mark && Date.now() < work.next) || (work.mark === mark && !busy)) return;
   work.attempt = mark;
   const controller = work.controller = new AbortController();
@@ -97,7 +97,8 @@ function syncInlineWork() {
     // 工作记录短时不可用不影响正文、流式回复和输入。
   }).finally(() => {
     work.controller = null;
-    work.next = Date.now() + 6000;
+    // Changed revisions still fetch immediately. A quiet in-flight tool gets a slow fallback.
+    work.next = Date.now() + (messageVersion ? 15000 : 6000);
     if (work === inlineWork && work.mark === mark) syncInlineWork();
   });
 }

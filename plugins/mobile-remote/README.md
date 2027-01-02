@@ -130,6 +130,13 @@ Tailscale 设备登录独立于 DriFox 的模型、同步及 MCP OAuth。浏览�
 - 带附件的消息通过已鉴权的 POST /api/send-files 提交 window_id、session_id、text 和 files（每项为 name 与 Base64 编码的 data）。插件将文件保存到自身数据目录的 uploads 子目录，再通过能力池 session.send 交给指定会话。宿主拒收时清理该批文件；已接收的文件保留供会话再次读取，需要释放空间时可在电脑上删除已不用的附件。
 - 回归测试命令为 `python -m pytest -q tests/plugins/test_mobile_remote*.py`。
 
+### 实时同步与会话思考强度
+
+- 聊天客户端可以在 `GET /api/state?view=chat` 带上上次正文快照的 `message_version`。目标会话的版本未变时，`snapshot.messages_unchanged` 为真，正文和历史分页继续使用客户端现有副本；切换会话或没有本地副本时不要传该版本。旧宿主仍返回完整最近消息。
+- SSE 的 `session_state` 会通知后台会话开始、等待交互和结束；收到后重新读取轻量状态。中间正文仍由 `/api/live` 游标续传；事件流不可达时自动回退状态轮询。
+- 在网页点输入区的模型名，在模型面板选择「思考强度」。档位由电脑按当前模型确认，只改此会话的后续请求，可随时切回「跟随模型默认」。不支持分级思考的模型不显示入口。
+- 已鉴权客户端可用 `GET /api/effort?window_id=…&session_id=…` 读取档位，再用 `POST /api/effort` 提交 `window_id`、`session_id`、返回的 `provider` 和 `model`、以及 `effort`。空档位恢复继承；会话的模型已变化时返回冲突，不误改新模型。
+
 ### 其他前端如何接入提问与审批
 
 使用已配对设备的 Bearer 凭证。服务需要电脑端运行，当前网页和其他客户端使用同一份会话状态。

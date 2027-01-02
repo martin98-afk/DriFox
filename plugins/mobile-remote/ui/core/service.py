@@ -16,7 +16,7 @@ import time
 from typing import Any, Dict, List, Tuple
 
 from .bridge import active_window_id, permission_snapshot, question_snapshot, subscribe_activity
-from .bridge import current_window, history_projects, live_text, runtime_states
+from .bridge import current_window, history_projects, live_text, message_version, runtime_states, subscribe_states
 from .bridge import snapshot as read_snapshot
 from .bridge import windows as list_windows
 from .auth import AuthStore
@@ -89,6 +89,7 @@ class RemoteService:
         self._dirty_final: set[str] = set()
         self._last: Dict[str, Tuple[int, int]] = {}
         self._subscribed = False
+        self._subscribed_states = False
         self._projects: Dict[str, str] = {}
         self._projects_until = 0.0
         self.host = "127.0.0.1"
@@ -175,6 +176,8 @@ class RemoteService:
             self._watch_thread.start()
         if not self._subscribed:
             self._subscribed = self.host_call(subscribe_activity, self._on_activity)
+        if not self._subscribed_states:
+            self._subscribed_states = self.host_call(subscribe_states, self._on_session_state)
         return True, f"已启动，监听 {self.host}:{self.port}"
 
     def stop(self) -> None:
@@ -185,12 +188,14 @@ class RemoteService:
             self._watch_thread = None
         self._stop.set()
         self.live.close()
-        if callable(self._subscribed):
-            close, self._subscribed = self._subscribed, False
-            try:
-                self.host_call(close)
-            except Exception:
-                pass  # 宿主卸载时可能已统一退订。
+        for name in ("_subscribed", "_subscribed_states"):
+            close = getattr(self, name)
+            if callable(close):
+                setattr(self, name, False)
+                try:
+                    self.host_call(close)
+                except Exception:
+                    pass  # 宿主卸载时可能已统一退订。
         self.tunnel.stop()
         self.auth.invalidate_code()
         if httpd is not None:
@@ -235,6 +240,7 @@ class RemoteService:
         chat: bool = False,
         follow: bool = False,
         live_position: tuple[str, int] | None = None,
+        known_version: str = "",
     ) -> Dict[str, Any]:
         rows = list_windows()
         current = current_window()
@@ -258,12 +264,18 @@ class RemoteService:
         chosen_window = row["window_id"] if row else ""
         snap: Dict[str, Any] = {}
         if chosen:
-            try:
-                snap = read_snapshot(chosen_window, session_id=chosen, **({"chat": True} if chat else {}))
-            except TypeError:
-                snap = read_snapshot(chosen_window)
-                if snap.get("session_id") != chosen:
-                    snap = {}
+            version = message_version(chosen_window, chosen) if chat else ""
+            if version and version == known_version:
+                snap = {"session_id": chosen, "name": row["title"], "message_version": version, "messages_unchanged": True}
+            else:
+                try:
+                    snap = read_snapshot(chosen_window, session_id=chosen, **({"chat": True} if chat else {}))
+                except TypeError:
+                    snap = read_snapshot(chosen_window)
+                    if snap.get("session_id") != chosen:
+                        snap = {}
+                if version and snap.get("session_id") == chosen:
+                    snap["message_version"] = version
         pending: Dict[str, Any] = {}
         streaming = False
         live_part = None
@@ -320,6 +332,10 @@ class RemoteService:
         }
 
     # ──────────────────── 事件 ────────────────────
+
+    def _on_session_state(self, payload: Any) -> None:
+        if self.running() and isinstance(payload, dict) and (sid := payload.get("session_id")):
+            self.hub.publish({"type": "session_state", "session_id": sid, "state": payload.get("state", "")})
 
     def _on_activity(self, payload: Any) -> None:
         """MainThread 回调：只做标记与入队，禁止阻塞。"""

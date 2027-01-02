@@ -1065,15 +1065,10 @@ class ModelSelectionMixin(ConversationHost):
         effort = ""
         values = []
         if self._current_model_name:
-            caps = model_metadata.resolve_capabilities_for_model(
-                self._current_model_name, self._current_provider_def_name()
-            )
-            if caps.get("supports_thinking") and caps.get("thinking_param") == "reasoning_effort":
-                config = self._get_current_model_config()
-                raw_effort = config.get("思考等级", "")
-                if raw_effort and self._is_thinking_enabled(config.get("思考模式", True)):
-                    values = caps.get("reasoning_effort_values") or []
-                    effort = model_metadata.normalize_reasoning_effort(raw_effort, values)
+            from ...session_effort import describe
+
+            data = describe(None, self._get_session_model_config(self._displayed_session_id))
+            effort, values = data["value"], data["values"]
         self.effort_btn.set_level(effort, values)
         self.effort_btn.setVisible(bool(effort))
 
@@ -1088,26 +1083,27 @@ class ModelSelectionMixin(ConversationHost):
         """点击思考强度胶囊 → 在模型支持的等级间循环轮换（low→medium→high→…→low）。
 
         轮换顺序取 models.dev 的 reasoning_effort_values（强度升序），
-        新等级写入 model_overrides 持久化，下次请求自动生效。
+        新等级仅覆盖当前会话，下次请求自动生效。
         """
         if not self._current_model_name:
             return
-        caps = model_metadata.resolve_capabilities_for_model(
-            self._current_model_name, self._current_provider_def_name()
-        )
-        values = [str(v) for v in (caps.get("reasoning_effort_values") or [])]
+        from ...session_effort import describe, set_effort
+
+        config = self._get_session_model_config(self._displayed_session_id)
+        data = describe(None, config)
+        values, current = data["values"], data["value"]
         if not values:
-            # 无等级可选值 → 无可轮换，忽略点击
             return
-        config = self._get_current_model_config()
-        current = str(config.get("思考等级", "") or "")
         lowers = [v.lower() for v in values]
         try:
             idx = lowers.index(current.lower())
         except ValueError:
             idx = (len(values) - 1) // 2  # 保存值无效 → 从中间等级开始轮换
         next_effort = values[(idx + 1) % len(values)]
-        self._save_model_override("思考等级", next_effort)
+        session = self.backend.session_by_id(self._displayed_session_id) if self.backend else None
+        if session is None or set_effort(session, config, data["provider"], data["model"], next_effort):
+            return
+        self._session_dirty = True
         self._update_settings_effort_btn()
         logger.info(f"[EffortCycle] {self._current_model_name}: {current or '?'} -> {next_effort}")
 

@@ -8,6 +8,7 @@ let leftEdge = null;
 let pendingKey = '', runId = '', busy = false, generation = 0, revision = 0;
 let timer, stream, lastPacket = 0, switching = false, online = false;
 let stateTag = '', statePath = '', reading = null, queued = false, failures = 0;
+let messageVersion = '', refreshScheduled = false;
 let displayFailed = false;
 const actionsPending = new Set();
 const sendingSessions = new Set();
@@ -297,11 +298,18 @@ function applyPart(current, part) {
   current.position = {cursor:part.cursor, offset:part.offset};
   current.pendingChars = part.pending_chars || 0;
   current.updated = Date.now();
-  paintOutput();
+  if (!current.frame) current.frame = requestAnimationFrame(() => {
+    current.frame = 0;
+    if (current === output) paintOutput();
+  });
 }
 async function followOutput() {
-  if (output || document.hidden || !token || !sessionId) return;
-  const current = output = {
+  if ((output && !output.done) || document.hidden || !token || !sessionId) return;
+  if (output?.done) {
+    output.done = false;
+    output.controller = new AbortController();
+  }
+  const current = output ||= {
     sid:sessionId, text:'', pendingChars:0, controller:new AbortController(),
     position:{cursor:'', offset:0}, updated:Date.now()
   };
@@ -329,15 +337,17 @@ async function followOutput() {
       if (current.position !== position) continue;
       if (!part.running) {
         stateTag = '';
-        await refresh();
-        break;
+        // Let the next authoritative snapshot own the hand-off. A failed request
+        // must not erase the last displayed partial response.
+        refresh();
+        return;
       }
       applyPart(current, part);
     }
   } catch {
     if (current === output) stateTag = '';
   } finally {
-    if (current === output) { clearOutput(); stateTag = ''; }
+    if (current === output) { current.done = true; stateTag = ''; }
   }
 }
 let readingLatest = true;
@@ -550,7 +560,9 @@ async function readState(controller) {
   try {
     const position = output && Date.now() - output.updated >= 1000 ? output.position : null;
     const sync = position ? '&sync_live=1&' + new URLSearchParams(position) : '';
-    const path = '/api/state?view=chat' + sync + (following ? '&follow=1' : chosen ? '&session_id=' + encodeURIComponent(chosen) : '');
+    const known = messageVersion && !switching && (following || chosen === sessionId);
+    const version = known ? '&message_version=' + encodeURIComponent(messageVersion) : '';
+    const path = '/api/state?view=chat' + version + sync + (following ? '&follow=1' : chosen ? '&session_id=' + encodeURIComponent(chosen) : '');
     const data = await api(path, undefined, online && !switching && path === statePath ? stateTag : '', controller);
     if (request !== revision || !token) return;
     failures = 0;
@@ -623,12 +635,16 @@ async function readState(controller) {
     }
     const saved = changed && positions.get(sessionId);
     if (changed) leftEdge = saved?.leftEdge ?? null;
-    const older = leftEdge === null ? [] : (saved?.rows || messages).filter(m => m.index >= leftEdge && m.index < snap.offset);
-    const tail = snap.messages || [];
-    if (older.length && tail.length && older.at(-1).index + 1 !== tail[0].index) {
-      leftEdge = null;
-      renderMessages(tail, true);
-    } else renderMessages([...older,...tail], changed);
+    const unchanged = !changed && snap.messages_unchanged && snap.message_version === messageVersion;
+    const tail = unchanged ? messages : (snap.messages || []);
+    if (!unchanged) {
+      const older = leftEdge === null ? [] : (saved?.rows || messages).filter(m => m.index >= leftEdge && m.index < snap.offset);
+      if (older.length && tail.length && older.at(-1).index + 1 !== tail[0].index) {
+        leftEdge = null;
+        renderMessages(tail, true);
+      } else renderMessages([...older,...tail], changed);
+      messageVersion = snap.message_version || '';
+    }
     if (typeof syncInlineWork === 'function' && !(win?.desktop && initial)) syncInlineWork();
     const empty = $('messageRows').querySelector('.empty');
     if (empty && win && !tail.length) {
@@ -674,7 +690,6 @@ async function readState(controller) {
       // 已连接时给一次短暂抖动留出恢复机会。真实断网和首次加载失败即时提示。
       if (online && !switching && navigator.onLine !== false && failures === 1) return;
       online = false;
-      clearOutput();
       $('retryBtn').textContent = '立即重试';
       $('offlineText').textContent = err.message + '。自动重连中，草稿已保留。';
       $('offline').hidden = false;
@@ -731,9 +746,18 @@ async function submitAction(button, path, body) {
   }
 }
 
+function scheduleRefresh() {
+  if (refreshScheduled) return;
+  refreshScheduled = true;
+  queueMicrotask(() => { refreshScheduled = false; refresh(); });
+}
 function handleEvent(event) {
-  if (event.type === 'windows') queueSidebar();
-  if (event.type === 'changed' && event.session_id === sessionId) { refresh(); return; }
+  if (event.type === 'windows' || event.type === 'session_state') queueSidebar();
+  // Other sessions can also raise or clear the attention counter without opening the drawer.
+  if (event.type === 'session_state' || (event.type === 'changed' && event.session_id === sessionId)) {
+    scheduleRefresh();
+    return;
+  }
   if (event.type === 'message' && event.session_id === sessionId) {
     const m = event.message;
     if (!m || !Number.isInteger(m.index)) return;
@@ -743,8 +767,9 @@ function handleEvent(event) {
     const next = [...messages.filter(old => old.index !== m.index), m].sort((a,b) => a.index-b.index);
     renderMessages(leftEdge === null ? next.slice(-60) : next, false);
   } else if (event.type === 'windows' || (event.type === 'activity' &&
-             (event.event?.session_id === sessionId || ['permission','question','question_closed','permission_closed'].includes(event.event?.event_type)))) {
-    refresh();
+             (event.event?.session_id === sessionId || (!event.event?.session_id &&
+              ['permission','question','question_closed','permission_closed'].includes(event.event?.event_type))))) {
+    scheduleRefresh();
   }
 }
 
@@ -759,7 +784,7 @@ async function listen(epoch) {
     const decoder = new TextDecoder();
     let chunk = '';
     stateTag = '';
-    await refresh();
+    refresh();
     while (epoch === generation) {
       const {done, value} = await reader.read();
       if (done || epoch !== generation || stream !== controller) break;
@@ -788,7 +813,7 @@ function logout(message = '') {
   stream = null;
   reading?.controller.abort();
   reading = null;
-  stateTag = statePath = '';
+  stateTag = statePath = messageVersion = '';
   failures = 0;
   displayFailed = false;
   busy = switching = queued = false;
@@ -853,7 +878,7 @@ function enter() {
     }
     // 收到响应头不代表事件能穿过代理。只有持续收到心跳的空闲页才降低快照频率。
     const now = Date.now();
-    if (busy || failures || !lastPacket || now - lastPacket >= 1500 || now - lastCheck >= 6000) {
+    if (failures || !lastPacket || now - lastPacket >= 2500 || now - lastCheck >= 6000) {
       lastCheck = now;
       await refresh();
     }
@@ -1187,6 +1212,43 @@ function paintModels() {
   if (!items.length) list.append(node('p', q ? '没有匹配项，换个关键词试试' : '此服务商暂无可用模型','empty'));
   list.scrollTop = 0;
 }
+function paintEffort(target, effort) {
+  target.effort = effort;
+  const select = $('effortSelect');
+  $('effortRow').hidden = !effort?.values?.length;
+  select.replaceChildren();
+  if (!effort?.values?.length) return;
+  const labels = {minimal:'极低',low:'低',medium:'中',high:'高',xhigh:'超高',max:'最高',none:'不思考'};
+  const label = value => labels[value] || value;
+  select.add(new Option(effort.value && !effort.override ? '跟随模型 · ' + label(effort.value) : '跟随模型默认', ''));
+  for (const value of effort.values) select.add(new Option(label(value), value));
+  select.value = effort.override || '';
+}
+$('effortSelect').onchange = async () => {
+  const t = modelTarget, select = $('effortSelect');
+  if (!t?.effort || t.saving || t.window_id !== windowId || t.session_id !== sessionId) return;
+  t.saving = true;
+  select.disabled = $('modelApply').disabled = true;
+  try {
+    const result = await api('/api/effort',{window_id:t.window_id,session_id:t.session_id,
+      provider:t.effort.provider,model:t.effort.model,effort:select.value});
+    if (t !== modelTarget) return;
+    paintEffort(t, result.effort);
+    $('modelStatus').className = '';
+    $('modelStatus').textContent = '思考强度已更新，下次回复生效';
+  } catch (err) {
+    if (t !== modelTarget) return;
+    select.value = t.effort.override || '';
+    $('modelStatus').className = 'error';
+    $('modelStatus').textContent = err.message;
+  } finally {
+    if (t === modelTarget) {
+      t.saving = false;
+      select.disabled = false;
+      $('modelApply').disabled = !t.name || (t.name === t.current && t.provider === t.currentProvider);
+    }
+  }
+};
 async function loadModels() {
   const target = modelTarget = {window_id:windowId,session_id:sessionId,filter:'',providers:[]};
   $('providers').replaceChildren();
@@ -1196,6 +1258,12 @@ async function loadModels() {
   $('modelStatus').className = '';
   $('modelStatus').textContent = '正在读取模型…';
   $('modelSearch').value = '';
+  $('effortSelect').disabled = false;
+  paintEffort(target, null);
+  const scope = new URLSearchParams({window_id:target.window_id,session_id:target.session_id});
+  api('/api/effort?' + scope).then(data => {
+    if (target === modelTarget && $('modelSheet').open) paintEffort(target, data.effort);
+  }).catch(() => { /* Old hosts and models without effort keep the selector hidden. */ });
   try {
     const data = await api('/api/models?' + new URLSearchParams({window_id:windowId,session_id:sessionId,catalog:1}));
     if (modelTarget !== target || !$('modelSheet').open) return;
@@ -1238,6 +1306,7 @@ $('modelApply').onclick = async () => {
   const t = modelTarget;
   if (!t || t.saving || !t.name || t.window_id !== windowId || t.session_id !== sessionId) return;
   t.saving = true;
+  $('effortSelect').disabled = true;
   $('modelApply').disabled = true;
   $('modelApply').textContent = '应用中…';
   try {
@@ -1258,6 +1327,7 @@ $('modelApply').onclick = async () => {
     t.saving = false;
     $('modelApply').textContent = '重试';
     $('modelApply').disabled = false;
+    $('effortSelect').disabled = false;
   }
 };
 

@@ -1723,8 +1723,12 @@ class OpenAIChatToolWindow(
                     if target:
                         cfg = self._resolve_model_config_for(*target)
                         if cfg:
-                            return cfg
-        return self._get_current_model_config()
+                            from .session_effort import effective_config
+
+                            return effective_config(session, cfg)
+        from .session_effort import effective_config
+
+        return effective_config(session, self._get_current_model_config())
 
     def _model_overrides_for(self, provider_name: str, model_name: str) -> Dict:
         """按「provider_name||模型名」取 llm_model_overrides（兼容旧纯模型名 key）。"""

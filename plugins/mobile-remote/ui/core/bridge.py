@@ -256,6 +256,35 @@ def snapshot(
     }
 
 
+def message_version(window_id: str, session_id: str) -> str:
+    read = _cap("session.read")
+    if not read:
+        return ""
+    try:
+        meta = read(window_id, session_id, version_only=True)
+    except Exception:  # Older hosts lack the fast probe.
+        return ""
+    if isinstance(meta, dict) and meta.get("session_id") == session_id:
+        return str(meta.get("message_version") or "")
+    return ""
+
+
+def session_effort(window_id: str, session_id: str, effort=None, provider="", model="") -> dict:
+    setter = _cap("model.set")
+    if not setter:
+        return {"ok": False, "error": "电脑端不支持会话思考强度"}
+    try:
+        result = setter(
+            window_id=window_id, session_id=session_id, effort_only=True, effort=effort,
+            config_id=provider, model=model,
+        )
+    except TypeError:
+        result = None
+    if not isinstance(result, dict) or (result.get("ok") and "effort" not in result):
+        return {"ok": False, "error": "请更新并重启电脑端以调整思考强度"}
+    return result
+
+
 def _window_session_id(window_id: str) -> str:
     for row in windows():
         if row["window_id"] == window_id:
@@ -641,6 +670,14 @@ def subscribe_activity(callback):
     try:
         return act["subscribe"](callback)
     except Exception:  # noqa: BLE001
+        return False
+
+
+def subscribe_states(callback):
+    act = _cap("conversation.activity")
+    try:
+        return act["subscribe_states"](callback) if act else False
+    except Exception:
         return False
 
 

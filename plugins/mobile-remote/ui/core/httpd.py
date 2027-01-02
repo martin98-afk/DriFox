@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Dict
 from urllib.parse import parse_qs, urlparse
 
-from .bridge import change_model, model_choices
+from .bridge import change_model, model_choices, session_effort
 from .bridge import create_session, focus_session, history_page, projects, sidebar_data, sidebar_script
 from .bridge import interrupt as _interrupt
 from .bridge import windows as _windows
@@ -283,9 +283,16 @@ class _Handler(BaseHTTPRequestHandler):
                     chat,
                     self._query_one("follow") == "1",
                     position,
+                    self._query_one("message_version") if chat else "",
                 ),
                 conditional=True,
             )
+            return
+        if route == "/api/effort":
+            if not self._authed():
+                return
+            result = self.service.host_call(session_effort, self._query_one("window_id"), self._query_one("session_id"))
+            self._json(result, 200 if result["ok"] else 409)
             return
         if route == "/api/models":
             if not self._authed():
@@ -397,6 +404,15 @@ class _Handler(BaseHTTPRequestHandler):
         call = self.service.host_call
         if not window_id or not session_id:
             self._json({"ok": False, "error": "窗口或会话信息已过期，请刷新设备页面"}, 409)
+            return
+
+        if route == "/api/effort":
+            effort, provider, model = (body.get(k) for k in ("effort", "provider", "model"))
+            if not isinstance(effort, str) or not all(isinstance(s, str) and s for s in (provider, model)):
+                self._json({"ok": False, "error": "思考强度或模型标识无效"}, 400)
+                return
+            result = call(session_effort, window_id, session_id, effort, provider, model)
+            self._json(result, 200 if result["ok"] else 409)
             return
 
         if route == "/api/model":

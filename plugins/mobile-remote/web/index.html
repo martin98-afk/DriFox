@@ -11,9 +11,9 @@
   <link rel="stylesheet" href="/chat.css?v=101">
   <link rel="stylesheet" href="/files.css?v=101">
   <script defer src="/pair.js?v=093"></script>
-  <script defer src="/work.js?v=095"></script>
+  <script defer src="/work.js?v=096"></script>
   <script defer src="/tree.js"></script>
-  <script defer src="/chat.js?v=100"></script>
+  <script defer src="/chat.js?v=101"></script>
   <script defer src="/files.js?v=101"></script>
 </head>
 <body>
@@ -150,6 +150,10 @@
     <label class="find" data-icon="search"><input id="modelSearch" type="search" placeholder="搜索模型或服务商" aria-label="搜索模型或服务商" autocomplete="off"></label>
     <div id="providers" class="filter-row" aria-label="服务商"></div>
     <div id="modelList" class="scroll-list"></div>
+    <div id="effortRow" class="panel-foot" hidden>
+      <label for="effortSelect">思考强度 · 当前会话</label>
+      <select id="effortSelect" class="tool-btn" aria-describedby="modelStatus"></select>
+    </div>
     <div class="panel-foot"><p id="modelStatus" role="status"></p><button class="primary" id="modelApply" disabled>应用到此会话</button></div>
   </dialog>
   <dialog id="projectSheet" aria-labelledby="projectTitle">

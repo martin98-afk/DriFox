@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any, Dict
+from uuid import uuid4
 
 from loguru import logger
 
@@ -278,7 +279,10 @@ def _session_read(host: Any):
     给副本而非对象：插件无法直接 mutate 会话（改会话走 session.write / manage）。
     """
 
-    def read(window_id: str = "", session_id: str = "", *, runtime_only: bool = False, identity_only: bool = False) -> dict:
+    def read(
+        window_id: str = "", session_id: str = "", *, runtime_only: bool = False,
+        identity_only: bool = False, version_only: bool = False,
+    ) -> dict:
         target_host = host
         if str(window_id or "").strip():
             target_host = _resolve_window_by_id(str(window_id))
@@ -301,6 +305,16 @@ def _session_read(host: Any):
         session_id = str(getattr(session, "session_id", "") or "")
         if identity_only:
             return {"session_id": session_id}
+        if version_only:
+            if not want_sid or session_id != want_sid or not backend.owns_session(want_sid):
+                return {}
+            version = getattr(session, "_messages_version", None)
+            if not isinstance(version, int):
+                return {}
+            epoch = getattr(session, "_message_version_epoch", None)
+            if epoch is None:
+                epoch = session._message_version_epoch = uuid4().hex
+            return {"session_id": session_id, "message_version": f"{epoch}:{version}"}
         if runtime_only:
             # 仅借阅此客户端持有的会话，不绑定前台、不创建 runner、不返回推理和审批载荷。
             if not want_sid or session_id != want_sid or not backend.owns_session(want_sid):

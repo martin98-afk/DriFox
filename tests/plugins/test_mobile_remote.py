@@ -627,6 +627,88 @@ def test_authorized_state_etag_checked_only_after_auth(remote, monkeypatch):
         thread.join()
 
 
+def test_chat_message_version_skips_full_read_until_changed(remote, monkeypatch):
+    versions = {"a": "a:1", "b": "b:1"}
+    reads = []
+
+    def read(wid, sid, *, runtime_only=False, version_only=False):
+        if runtime_only:
+            return {}
+        if version_only:
+            return dict(session_id=sid, message_version=versions[sid])
+        reads.append(sid)
+        return dict(session_id=sid, messages=[dict(role="assistant", content=versions[sid])])
+
+    caps = {
+        "conversation.activity": {"sessions": lambda: [dict(window_id="w", session_id="a")]},
+        "session.list": lambda **kw: [dict(session_id="b")],
+        "session.read": read,
+    }
+    monkeypatch.setattr(bridge, "_cap", caps.get)
+    _, request = remote
+    base = "/api/state?view=chat&session_id="
+    assert request(base + "a")["snapshot"]["message_version"] == "a:1"
+    unchanged = request(base + "a&message_version=a%3A1")["snapshot"]
+    assert unchanged["messages_unchanged"] and "messages" not in unchanged
+    assert reads == ["a"]
+    assert request(base + "b&message_version=a%3A1")["snapshot"]["messages"][0]["content"] == "b:1"
+    versions["a"] = "a:2"
+    assert request(base + "a&message_version=a%3A1")["snapshot"]["messages"][0]["content"] == "a:2"
+    assert reads == ["a", "b", "a"]
+
+
+def test_effort_route_preserves_model_identity_and_default(remote, monkeypatch):
+    calls = []
+
+    def model_set(**kw):
+        calls.append(kw)
+        return {"ok": True, "effort": {"values": ["low", "high"], "value": "low", "override": ""}}
+
+    monkeypatch.setattr(bridge, "_cap", {"model.set": model_set}.get)
+    _, request = remote
+    keys = dict(window_id="w", session_id="background")
+    assert request("/api/effort?window_id=w&session_id=background")["effort"]["value"] == "low"
+    assert request("/api/effort", dict(keys, provider="p", model="m", effort=""))["ok"]
+    assert calls == [
+        dict(keys, effort_only=True, effort=None, config_id="", model=""),
+        dict(keys, effort_only=True, effort="", config_id="p", model="m"),
+    ]
+    assert not request("/api/effort", dict(keys, provider="p", model="m", effort=1))["ok"]
+
+
+def test_effort_host_applies_only_to_next_config_and_target_session(monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.model_backend.core.modelmeta import model_capabilities
+    from plugins.qt_frontend import session_effort
+    from plugins.qt_frontend.capabilities import conversation
+
+    monkeypatch.setattr(session_effort, "model_metadata", model_capabilities)
+    front, background = (SimpleNamespace(metadata={}) for _ in range(2))
+    sessions = {"front": front, "background": background}
+    config = {
+        "config_id": "p", "模型名称": "m", "思考等级": "low",
+        "声明_支持思考": True, "声明_思考参数": "reasoning_effort", "声明_思考强度": ["low", "high"],
+    }
+    backend = SimpleNamespace(owns_session=sessions.__contains__, session_by_id=sessions.get,
+                              get_current_session=lambda: front)
+    host = SimpleNamespace(backend=backend, _get_session_model_config=lambda sid: session_effort.effective_config(
+        sessions[sid], config
+    ))
+    monkeypatch.setattr(conversation.ui_core, "_live_session", lambda wid, sid: host if wid == "w" else None)
+    set_model = conversation._model_set(host)
+    keys = dict(window_id="w", session_id="background", config_id="p", model="m", effort_only=True)
+    in_flight = host._get_session_model_config("background")
+    assert set_model(**keys, effort="high")["effort"]["value"] == "high"
+    assert in_flight["思考等级"] == host._get_session_model_config("front")["思考等级"] == "low"
+    assert host._get_session_model_config("background")["思考等级"] == "high"
+    assert not set_model(**dict(keys, model="stale"), effort="low")["ok"]
+    assert not set_model(**keys, effort="unknown")["ok"]
+    assert session_effort.effective_config(background, dict(config, config_id="other"))["思考等级"] == "low"
+    assert set_model(**keys, effort="")["effort"]["value"] == "low"
+    assert not background.metadata and not front.metadata
+
+
 def test_chat_recovers_stalled_body_and_reports_pending_delivery(remote, monkeypatch):
     state = dict(session_id="a", request_id="r", running=True, text="", pending_chars=8, reasoning="私有")
     caps = {
@@ -810,14 +892,25 @@ def test_lifecycle_releases_activity_subscription_and_live_readers(monkeypatch, 
     svc = service.RemoteService()
     monkeypatch.setattr(svc.auth, "data_dir", lambda: tmp_path)
     closed = []
+    listeners = []
     monkeypatch.setattr(service, "subscribe_activity", lambda callback: lambda: closed.append(callback))
+
+    def subscribe(callback):
+        listeners.append(callback)
+        return lambda: closed.append(callback)
+
+    monkeypatch.setattr(service, "subscribe_states", subscribe)
     for _ in range(2):
         assert svc.start(port=0)[0]
+        q = svc.hub.subscribe(chat=True)
+        listeners[-1](dict(session_id="background", state="question"))
+        assert q.get_nowait() == dict(type="session_state", session_id="background", state="question")
+        svc.hub.unsubscribe(q)
         live = svc.live
         live.track("viewed")
         svc.stop()
         assert not live.targets() and live.read("viewed", "", 0, lambda: True) is None
-    assert closed == [svc._on_activity] * 2
+    assert closed == [svc._on_activity, svc._on_session_state] * 2
 
 
 def test_restart_closes_old_proxy_keepalive_connection(tmp_path, monkeypatch):
