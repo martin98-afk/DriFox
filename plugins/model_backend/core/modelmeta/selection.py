@@ -102,6 +102,40 @@ def frontend_selector_projection(configs: dict, current: str, *, has_saved: bool
     }
 
 
+
+def approval_model_tree() -> list:
+    """Names-only projection for the approval picker, retaining legacy fallback.
+
+    Neither the raw provider directory nor saved provider records (with secrets)
+    are sent to the frontend. The existing model directory supplies visible names.
+    """
+    from ...capabilities.model_meta import directory
+
+    snapshot = directory(None)(catalog=True, names_only=True)
+    tree = []
+    seen = set()
+    for provider in snapshot["providers"]:
+        display = str(provider.get("display_name") or provider.get("id") or "").strip()
+        cid = str(provider.get("id") or "").strip()
+        if not display or not cid or display in seen:
+            continue
+        seen.add(display)
+        tree.append((display, [
+            (str(item["name"]).strip(), bool(item.get("is_current")))
+            for item in snapshot["catalog"].get(cid, [])
+            if isinstance(item, dict) and str(item.get("name") or "").strip()
+        ]))
+    if tree:
+        return tree
+    for info in (base_settings().llm_saved_providers.value or {}).values():
+        if isinstance(info, dict):
+            display = str(info.get("display_name") or info.get("provider_name") or "").strip()
+            model = str(info.get("模型名称") or "").strip()
+            if display and model:
+                tree.append((display, [(model, False)]))
+    return tree
+
+
 def _model_overrides(overrides: dict, provider: str, model: str) -> dict:
     if not model:
         return {}

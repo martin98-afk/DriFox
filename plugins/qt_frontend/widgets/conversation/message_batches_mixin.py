@@ -2230,37 +2230,23 @@ class MessageBatchMixin(ConversationHost):
                 )
                 return
 
-            # 从 ToolResources 获取当前会话的文件操作记录
-            if not self.backend.tool_resources:
-                InfoBar.warning(
-                    "提示",
-                    "工具执行器未初始化",
-                    parent=TabManagerWindow.get_instance() or self.window(),
-                    position=InfoBarPosition.TOP_RIGHT,
-                )
-                return
+            # 通过原有窗口作用域命令读取后端权威变更记录。存储查询与
+            # HTML 生成均在同一后台任务完成，前端不再构造自己的记录器。
+            backend = self.backend
 
-            from ...dependencies import file_operation_recorder
-
-            file_recorder = file_operation_recorder.FileOperationRecorder(self.session_store)
-
-            # 获取当前会话的所有文件操作
-            operations = file_recorder.get_all_operations_for_session(session_id)
-
-            if not operations:
-                InfoBar.warning(
-                    "提示",
-                    "当前会话没有文件修改记录",
-                    parent=TabManagerWindow.get_instance() or self.window(),
-                    position=InfoBarPosition.TOP_RIGHT,
-                )
-                return
+            def load_operations(sid):
+                recorder = backend.file_recorder if backend is not None else None
+                if recorder is None:
+                    raise ValueError("工具执行器未初始化")
+                return recorder.get_all_operations_for_session(sid)
 
             from ..diff_report_task import DiffReportQueue
 
             if not hasattr(self, "_session_diff_reports"):
                 self._session_diff_reports = DiffReportQueue(self)
-            self._session_diff_reports.request(self, session_id, operations, working_tree=True)
+            self._session_diff_reports.request(
+                self, session_id, working_tree=True, load_operations=load_operations
+            )
 
         except ImportError as e:
             logger.error(f"[DiffViewer] 导入模块失败: {e}")
@@ -3865,13 +3851,7 @@ class MessageBatchMixin(ConversationHost):
 
     def _get_load_msg_extras_fn(self):
         """message_extras 懒读函数（探测式：引擎不支持时返回 None）。"""
-        try:
-            from ...dependencies import session_queries
-
-            storage = session_queries()
-        except Exception:
-            return None
-        fn = getattr(storage, "load_msg_extras", None)
+        fn = getattr(getattr(self, "backend", None), "load_message_extras", None)
         return fn if callable(fn) else None
 
     def _current_session_id_for_extras(self) -> str:

@@ -93,3 +93,56 @@ def test_model_editor_catalog_and_refresh_projection(monkeypatch):
     assert result["meta"]["status"] == "ok"
     assert result["meta"]["ts"]
     assert editor_settings.failed_fetch_status()["status"] == "unreachable"
+
+
+def test_catalog_projection_and_single_flight_refresh(monkeypatch):
+    from plugins.model_backend.core.modelmeta import models_dev_sync
+
+    data = SimpleNamespace(model_capabilities={"model": {"private": "do not project"}},
+                           provider_models={"demo": ["model"]}, fetched_at=1, from_cache=True)
+    monkeypatch.setattr(models_dev_sync, "get_dynamic_models", lambda: data)
+    pending = []
+    requests = []
+
+    def join(callback):
+        pending.append(callback)
+        return True
+
+    def request(**kwargs):
+        requests.append(kwargs)
+        return False
+
+    monkeypatch.setattr(models_dev_sync, "join_pending_refresh", join)
+    monkeypatch.setattr(models_dev_sync, "refresh_dynamic_models_async", request)
+    result = []
+    editor_settings.refresh_catalog(result.append, prefer_cached=True)
+    assert len(pending) == 1 and not result and not requests
+    pending[0](data)
+    assert result[-1] == {"count": 1, "dynamic_count": 1, "has_cache": True,
+                          "fetched_at": 1, "from_cache": True, "ok": False}
+    assert "private" not in repr(result)
+    monkeypatch.setattr(models_dev_sync, "join_pending_refresh", lambda _: False)
+    editor_settings.refresh_catalog(result.append, prefer_cached=True)
+    assert len(result) == 2 and not requests
+    editor_settings.refresh_catalog(result.append, force=True)
+    assert len(requests) == 1 and requests[0]["force"] and requests[0]["join_if_busy"]
+    data.from_cache = False
+    requests[0]["on_done"](data)
+    assert result[-1]["ok"] is True
+
+
+def test_approval_model_tree_is_names_only_and_preserves_fallback(monkeypatch):
+    from plugins.model_backend.capabilities import model_meta
+    from plugins.model_backend.core.modelmeta import selection
+
+    monkeypatch.setattr(model_meta, "directory", lambda _host: lambda **_: {
+        "providers": [{"id": "a", "display_name": "A", "API_KEY": "secret"},
+                      {"id": "b", "display_name": "A"}],
+        "catalog": {"a": [{"name": "m", "is_current": True, "API_KEY": "secret"}]},
+    })
+    assert selection.approval_model_tree() == [("A", [("m", True)])]
+    monkeypatch.setattr(model_meta, "directory", lambda _host: lambda **_: {"providers": [], "catalog": {}})
+    monkeypatch.setattr(selection, "base_settings", lambda: SimpleNamespace(
+        llm_saved_providers=SimpleNamespace(value={"a": {
+            "provider_name": "A", "模型名称": "old", "API_KEY": "secret"}})))
+    assert selection.approval_model_tree() == [("A", [("old", False)])]

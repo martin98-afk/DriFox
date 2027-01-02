@@ -9,7 +9,6 @@ service.event_service:session_events
 service.extension_host:bind_imports
 service.extension_host:builtin_reloaders
 service.extension_host:capabilities
-service.extension_host:component_items
 service.extension_host:component_switches
 service.extension_host:config_schemas
 service.extension_host:desktop_runtime
@@ -22,11 +21,11 @@ service.extension_host:ui_catalog
 service.extension_host:ui_control
 service.extension_host:ui_sources
 service.extension_host:ui_startup
-service.foundation:ca_bundle
 service.foundation:config_items
 service.foundation:configuration
 service.foundation:constants
 service.foundation:deferred_task_queue
+service.foundation:desktop_process
 service.foundation:dispatch
 service.foundation:event_bus
 service.foundation:events
@@ -36,11 +35,8 @@ service.foundation:git_worktree
 service.foundation:http_client
 service.foundation:identities
 service.foundation:info_bar_guard
-service.foundation:logging_setup
-service.foundation:memory_governor
 service.foundation:paths
 service.foundation:perf_jsonl
-service.foundation:perf_probe
 service.foundation:project_meta
 service.foundation:resources
 service.foundation:rss_sampler
@@ -48,7 +44,6 @@ service.foundation:safe_mode
 service.foundation:scene_pixmap_cache
 service.foundation:secret_store
 service.foundation:settings
-service.foundation:startup
 service.foundation:startup_manager
 service.foundation:startup_probe
 service.foundation:state
@@ -56,7 +51,6 @@ service.foundation:terminal_launcher
 service.foundation:tokens
 service.foundation:update_proxy
 service.foundation:usage
-service.foundation:veh_minidump
 service.hook_service:hook_events
 service.integrations:cloud_settings
 service.integrations:deployer
@@ -67,10 +61,7 @@ service.integrations:repository
 service.integrations:session_handler
 service.integrations:sync
 service.model_service:editor_settings
-service.model_service:model_catalog
-service.model_service:model_meta
 service.model_service:model_metadata
-service.model_service:model_refresh
 service.model_service:model_selection
 service.model_service:prepare_draft
 service.model_service:provider_catalog
@@ -97,7 +88,6 @@ service.session_storage:history
 service.session_storage:image_utils
 service.session_storage:prepare
 service.session_storage:project_transfer
-service.session_storage:queries
 service.session_storage:session_auto_archive
 service.session_storage:session_files
 service.session_storage:session_preview
@@ -113,7 +103,6 @@ service.tool_service:report_member_activity
 service.tool_service:results
 service.tool_service:sandbox
 service.tool_service:sandbox_config
-service.tool_service:schemas
 service.tool_service:security_settings
 service.tool_service:settings_action
 service.tool_service:subscribe_reloads
@@ -122,6 +111,4 @@ service.tool_service:teams
 service.tool_service:template_types
 service.tool_service:templates
 service.tool_service:tool_arg_lines
-service.tool_service:tool_metadata
-service.tool_service:tool_names
 service.tool_service:tool_permission_controller

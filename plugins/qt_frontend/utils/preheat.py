@@ -276,12 +276,6 @@ def _preheat_session_store():
         raise RuntimeError("会话数据库初始化失败")
 
 
-def _preheat_session_storage():
-    from ..dependencies import session_queries
-
-    session_queries()
-
-
 def preheat_process_level(*, store_ready: bool = False) -> None:
     """进程级预热入口（主线程调用；进程内幂等）。"""
     global _done
@@ -293,8 +287,7 @@ def preheat_process_level(*, store_ready: bool = False) -> None:
         # 桌面已在后台确认开库成功，避免在首窗前同步再发一次 IPC。
         if not store_ready:
             _preheat_session_store()
-        _preheat_session_storage()
-        logger.info(f"[Preheat] 进程级预热完成 {(time.perf_counter() - t0) * 1000:.0f}ms（会话存储与查询）")
+        logger.info(f"[Preheat] 进程级预热完成 {(time.perf_counter() - t0) * 1000:.0f}ms（会话存储）")
     except Exception:  # noqa: BLE001
         _done = False
         # 预热失败不阻塞启动（首窗构造路径会自然重建这些单例）

@@ -891,7 +891,7 @@ class ContextPipelinePage(SettingsWebPage):
     ) -> list[dict[str, Any]]:
         """列出未由所属插件提供的已安装层，并说明加载状态或 ID 冲突。"""
         try:
-            from ....dependencies import component_items
+            from ....dependencies import component_switches
             from ....dependencies import plugin_catalog
 
             manager = plugin_catalog
@@ -901,7 +901,7 @@ class ContextPipelinePage(SettingsWebPage):
                 if not plugin.has_component("context_tiers"):
                     continue
                 disabled_items = set(manager.disabled_items(plugin.name, "context_tiers"))
-                for item in component_items.list_component_items(plugin.name, "context_tiers", plugin.path):
+                for item in component_switches.declared_context_items(plugin.name):
                     plugin_source = f"plugin:{plugin.name}"
                     registered_source = registered_sources.get(item.id, "")
                     if registered_source == plugin_source:

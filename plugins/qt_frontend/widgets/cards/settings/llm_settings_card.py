@@ -1166,12 +1166,14 @@ class _ProviderListBridge(QObject):
         self._warming_registry = False
         self._registry_ready.connect(self._resume_icon_warmup, Qt.QueuedConnection)
 
-        from ....dependencies import model_refresh
-        from ....dispatch import watch_channel
+        from ....dependencies import editor_settings
+        from ....dispatch import _OwnerCleanup, watch_channel
 
         self._refresh_queued = False
         watch_channel(self, self.cfg.llm_saved_providers.valueChanged, self._schedule_refresh)
-        watch_channel(self, model_refresh().refresh_finished, self._schedule_refresh)
+        # Use the Qt dispatcher's owned cleanup slot instead of a bare Python
+        # callback: the bridge can be collected before its deferred Qt destruction.
+        _OwnerCleanup(self, editor_settings.subscribe_provider_refresh(self._schedule_refresh))
 
     def _schedule_refresh(self, *_):
         if not self._is_deleting and not self._refresh_queued:
@@ -2019,25 +2021,12 @@ class CapabilityActions:
         return component_switches
 
     def _component_items(self, plugin: str, component: str) -> list:
-        """某组件下的细项（含被停用的，从禁用集补回）"""
-        from ....dependencies import component_items
-
+        """Qt/Web 共用宿主的稳定组件行。"""
         try:
-            items = list(component_items.list_component_items(plugin, component))
+            return self._component_switches().visible_component_items(plugin, component)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[LLMSettingsCard] 枚举细项失败 {plugin}:{component}: {e}")
             return []
-        try:
-            disabled = self._component_switches().disabled_items(plugin, component)
-        except Exception:  # noqa: BLE001
-            disabled = []
-        if disabled:
-            have = {it.id for it in items}
-            for name in disabled:
-                if name not in have:
-                    items.append(component_items.ComponentItem(id=name))
-            items.sort(key=lambda it: it.id)
-        return items
 
     def _component_item_children(self, plugin: str, component: str) -> list:
         try:
@@ -2070,18 +2059,15 @@ class CapabilityActions:
             pm = self._component_switches()
             if key.startswith("comp:"):
                 _, plugin, component = key.split(":", 2)
-                if bool(pm.is_component_enabled(plugin, component)) == value:
+                if not pm.apply_component_toggle(plugin, component, value):
                     return
-                pm.set_component_enabled(plugin, component, value)
             elif key.startswith("item:"):
                 _, plugin, component, item_id = key.split(":", 3)
-                if bool(pm.is_item_enabled(plugin, component, item_id)) == value:
+                changed, enabling_parent = pm.apply_item_toggle(plugin, component, item_id, value)
+                if not changed:
                     return
-                if value and not pm.is_component_enabled(plugin, component):
-                    # 组件整类关着时打开细项 → 连带开启组件，否则「开了没反应」
-                    pm.set_component_enabled(plugin, component, True)
+                if enabling_parent:
                     self._push_component_value(f"comp:{plugin}:{component}", True)
-                pm.set_item_enabled(plugin, component, item_id, value)
             else:
                 return
         except Exception as e:  # noqa: BLE001 - 写失败必须把开关拉回去
@@ -3204,13 +3190,12 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         fetched_at = None
         has_cache = False
         try:
-            from ....dependencies import model_catalog
+            from ....dependencies import editor_settings
 
-            result = model_catalog.get_dynamic_models()
-            caps = getattr(result, "model_capabilities", {}) or {}
-            count = len(caps)
-            fetched_at = getattr(result, "fetched_at", None)
-            has_cache = bool(caps or (getattr(result, "provider_models", {}) or {}))
+            status = editor_settings.catalog_status()
+            count = status["count"]
+            fetched_at = status["fetched_at"]
+            has_cache = status["has_cache"]
         except Exception:  # noqa: BLE001 - 目录状态失败不影响供应商页
             pass
         busy = bool(self.__dict__.get("_catalog_busy", False))
@@ -3242,15 +3227,13 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._catalog_busy = True
         self._refresh_provider_catalog_ui(refresh_items=False)
         try:
-            from ....dependencies import model_catalog
+            from ....dependencies import editor_settings
 
-            started = model_catalog.refresh_dynamic_models_async(force=True, on_done=self._on_catalog_worker_done)
+            editor_settings.refresh_catalog(self._on_catalog_worker_done, force=True)
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[ProviderPage] 启动模型缓存刷新失败: {e}")
             self._on_model_catalog_refreshed(None)
             return
-        if not started:
-            self._wait_catalog_refresh()
 
     def _on_catalog_worker_done(self, result) -> None:
         """后台线程回调：经信号转回主线程处理。"""
@@ -3259,26 +3242,11 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         except RuntimeError:
             pass
 
-    def _wait_catalog_refresh(self, attempt: int = 0) -> None:
-        """订阅其他窗口发起的刷新，兼容旧定时回调的参数。"""
-        if not self.__dict__.get("_catalog_busy"):
-            return
-        try:
-            from ....dependencies import model_catalog
-
-            if model_catalog.join_pending_refresh(self._on_catalog_worker_done):
-                return
-            # 从启动请求返回到订阅之间，已有任务可能刚好完成。
-            result = model_catalog.get_dynamic_models()
-        except Exception:
-            result = None
-        self._on_model_catalog_refreshed(result)
-
     def _on_model_catalog_refreshed(self, result) -> None:
         if not self.__dict__.get("_catalog_busy"):
             return
         self._catalog_busy = False
-        ok = getattr(result, "fetched_at", None) is not None and not getattr(result, "from_cache", False)
+        ok = bool(result and result["ok"])
         catalog = self._refresh_provider_catalog_ui()
         form = self.__dict__.get("_active_provider_form")
         if form is not None and hasattr(form, "refresh_after_catalog_update"):

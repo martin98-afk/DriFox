@@ -871,11 +871,9 @@ class OpenAIChatToolWindow(
         # 排 create_new_session（含 openai 包 import ~1.9s 重活，T2 画像）之后，
         # 不抢主线程。三个会话分支都会触发 openai import，约束对全部分支名声明
         # （未注册的分支名约束自动失效）。
-        from .dependencies import schemas
-
         q.register(
             "register_plugin_tools",
-            lambda: self._safe_timer_call(schemas.ensure_plugin_tools_loaded),
+            lambda: self._safe_timer_call(tools_registry().prepare),
             priority="idle",
             delay_ms=0,
         )
@@ -896,7 +894,6 @@ class OpenAIChatToolWindow(
         self.history_manager = self.backend.history_manager
         if subscribe := getattr(self.history_manager, "subscribe", None):
             subscribe(self._on_history_revision)
-        self.session_store = self.backend.session_store
         self.session_manager = self.backend.session_manager
         # 会话卡片缓存只保存轻量状态快照，不再保存整组 QWidget / QWebEngineView 对象
         self._session_card_cache: Dict[str, Dict[str, Any]] = {}
@@ -1001,9 +998,9 @@ class OpenAIChatToolWindow(
         self._reg_sig(base_usage().coding_plan_ready, self._on_coding_plan_result)
         # ★ 模型列表定时刷新（P1-12 / 波7）：进程级单例，跨窗口共一份 active 集。
         # 首次调用须在主线程（QTimer 归属主线程）；active 集由配置重建。
-        from .dependencies import model_refresh
+        from .dependencies import editor_settings
 
-        model_refresh().start()
+        editor_settings.start_provider_refresh()
         # 线程安全桥接：models.dev 动态数据后台刷新结果回主线程
         self._models_dev_ready.connect(self._on_models_dev_ready)
         # 分支检测信号/缓存已随工作树插件化迁入 plugins/worktree-manager（BranchChip per-window 状态）
@@ -2049,7 +2046,11 @@ class OpenAIChatToolWindow(
     def _do_clean_subagent_logs(self):
         """执行子智能体日志清理（保留14天）"""
         try:
-            store = self.backend.session_store if self.backend else None
+            cleanup = getattr(self.backend, "cleanup_subagent_history", None)
+            if callable(cleanup):
+                cleanup()
+                return
+            store = getattr(self.backend, "session_store", None)
             if store:
                 if callable(submit_cleanup := getattr(store, "schedule_subagent_cleanup_async", None)):
                     submit_cleanup(14)

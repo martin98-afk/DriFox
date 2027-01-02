@@ -1,10 +1,11 @@
 """界面仅获得展示数据和渲染回调，不能修改注册表或取出实现。"""
 
+import json
 from copy import deepcopy
 from dataclasses import dataclass
 from threading import Lock
 
-from ..toolkit.registry import DANGER_DANGEROUS, ToolRegistry
+from ..toolkit.registry import DEFAULT_FALLBACK_ICON, DANGER_DANGEROUS, ToolRegistry
 
 
 @dataclass(frozen=True)
@@ -114,6 +115,80 @@ class Catalog:
                 ],
             })
         return {"version": version, "groups": result, "default_toggles": {row.name: True for row in entries}}
+
+    def prepare(self):
+        """Finish the existing lazy tool catalog warm-up (no schema returned)."""
+        from ..toolkit import _ensure_plugin_tools_loaded
+
+        _ensure_plugin_tools_loaded()
+
+    def plugin_usage(self, plugin_names):
+        """Project installed plugin tools into counts for the component page.
+
+        The schema compaction rule (including parent-only visibility) belongs
+        to this domain. Never pass a schema or registration object to the UI
+        merely to calculate its size.
+        """
+        from ..dependencies import base_tokens
+        from ..toolkit import compact_tool_schemas
+
+        self.prepare()
+        _, entries = ToolRegistry.get_instance().versioned_entries()
+        sources = {f"plugin:{name}": set() for name in plugin_names}
+        for entry in entries:
+            names = sources.get(entry.source)
+            if names is not None:
+                names.add(entry.name)
+        wanted = set().union(*sources.values())
+        counts = {}
+        for schema in compact_tool_schemas([entry.schema for entry in entries]):
+            name = schema["function"]["name"]
+            if name in wanted:
+                tokens, visible = counts.get(name, (0, 0))
+                size = base_tokens.estimate_tokens(json.dumps(schema, ensure_ascii=False, sort_keys=True))
+                counts[name] = tokens + size, visible + 1
+        result = {}
+        for plugin in plugin_names:
+            names = sources[f"plugin:{plugin}"]
+            tokens = visible = 0
+            for name in names:
+                size, count = counts.get(name, (0, 0))
+                tokens += size
+                visible += count
+            result[plugin] = tokens, len(names), visible
+        return result
+
+    def presentation(self, tool_name: str):
+        """Resolve legacy names for cards shared by native and web renderers.
+
+        The only metadata crossing the presentation contract is the two
+        declared display flags. Historical aliases identify the registration;
+        render_mode retains the original-name lookup semantics.
+        """
+        from ..toolkit.tool_name_mapper import ToolNameMapper
+
+        native = ToolNameMapper.to_native(tool_name) or ""
+        registry = ToolRegistry.get_instance()
+        entry = registry.get(native)
+        metadata = entry.metadata if entry else {}
+        return {
+            "native_name": native,
+            "registered": entry is not None,
+            "subagent_task": bool(metadata and metadata.get("subagent_task")),
+            "reconstruct_diff": bool(metadata and metadata.get("reconstruct_diff")),
+            "render_mode": registry.get_render_mode(tool_name),
+        }
+
+    def icon_for(self, tool_name: str, operation=None):
+        """Apply declared operation icon before the static registration icon."""
+        registry = ToolRegistry.get_instance()
+        entry = registry.get(tool_name)
+        if entry is None:
+            return DEFAULT_FALLBACK_ICON
+        icons = (entry.metadata or {}).get("operation_icons")
+        if isinstance(icons, dict) and isinstance(operation, str) and operation in icons:
+            return icons[operation]
+        return entry.icon
 
     def version(self, *args, **kwargs):
         return ToolRegistry.get_instance().version(*args, **kwargs)

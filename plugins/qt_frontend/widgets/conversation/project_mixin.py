@@ -476,8 +476,9 @@ class ProjectMixin(ConversationHost):
                 return {name: {"sessions": row["sessions"], "worktrees": row["worktrees"]}
                         for name, row in directory(projects).items()}
             # 会话数（SQL COUNT DISTINCT session_id 去重统计）
-            if self.backend and self.backend.session_store:
-                session_counts = self.backend.session_store.get_session_counts()
+            store = getattr(self.backend, "session_store", None)
+            if store:
+                session_counts = store.get_session_counts()
                 for p, c in session_counts.items():
                     if p in meta_map:
                         meta_map[p]["sessions"] = c
@@ -1137,7 +1138,7 @@ class ProjectMixin(ConversationHost):
             save_path += ".drifox_project"
 
         root_dir = ""
-        if self.backend and self.backend.session_store:
+        if self.backend:
             root_dir = self._build_project_root_dir_map([project_name]).get(project_name, "")
         self._export_thread = _ProjectExportThread(self.history_manager, project_name, root_dir, save_path)
         self._export_thread.exportDone.connect(

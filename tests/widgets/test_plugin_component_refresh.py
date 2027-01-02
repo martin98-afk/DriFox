@@ -6,7 +6,9 @@ from unittest.mock import Mock
 import pytest
 from PyQt5 import sip
 
+from plugins.extension_host import component_items
 from plugins.extension_host.component_items import ComponentItem
+from plugins.extension_host.services import desktop_plugins
 from plugins.qt_frontend import dependencies
 from plugins.qt_frontend.widgets.cards.settings import plugin_components_card as widgets
 
@@ -26,15 +28,13 @@ def catalog(monkeypatch, qtbot):
         disabled_items=lambda name, comp: [k.split(":", 2)[2] for k in disabled if k.startswith(f"{name}:{comp}:")],
         item_filter=lambda name, comp: lambda item: f"{name}:{comp}:{item}" not in disabled,
     )
-    registry = SimpleNamespace(
-        ComponentItem=ComponentItem,
-        supports_items=lambda _: True,
-        list_component_items=lambda *_: items,
-        build_item_index=lambda: {p.name: {"tools": items} for p in plugins},
-        invalidate_item_index=Mock(),
-    )
-    monkeypatch.setattr(dependencies, "component_switches", switches)
-    monkeypatch.setattr(widgets, "component_items", registry)
+    # Exercise the actual backend component projection; only fixtures replace
+    # the manager and file/registration enumeration, never the selection rule.
+    monkeypatch.setattr(desktop_plugins, "_manager", lambda: switches)
+    monkeypatch.setattr(dependencies, "component_switches", desktop_plugins)
+    monkeypatch.setattr(component_items, "list_component_items", lambda *_: items)
+    monkeypatch.setattr(component_items, "build_item_index", lambda: {p.name: {"tools": items} for p in plugins})
+    monkeypatch.setattr(component_items, "invalidate_item_index", Mock())
     monkeypatch.setattr(widgets, "_prime_tool_counts", lambda *_: None)
     monkeypatch.setattr(widgets, "estimate_component_tokens", lambda *_: (0, len(items), len(items)))
     monkeypatch.setattr(widgets, "_tokens_cache", {})

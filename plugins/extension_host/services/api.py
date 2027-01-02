@@ -50,14 +50,19 @@ def register(services):
     publish_module(
         "component_switches",
         ".desktop_plugins",
-        "get_enabled_plugins",
+        "component_entries",
+        "visible_component_items",
+        "declared_context_items",
+        "component_item_hits",
+        "supports_items",
+        "invalidate_item_index",
         "disabled_keys",
         "disabled_items",
         "is_component_enabled",
         "is_item_enabled",
         "item_filter",
-        "set_component_enabled",
-        "set_item_enabled",
+        "apply_component_toggle",
+        "apply_item_toggle",
     )
     publish_module(
         "mcp_sources",

@@ -492,6 +492,22 @@ class Client:
 
     def command(self, name, *args, **kwargs):
         backend = self.backend
+        if name == "record_composer_history":
+            text, attachments = args
+            store = backend.session_store
+            refs = kwargs.get("session_refs")
+            if refs:
+                return store.add_input_history(text, attachments, session_refs=refs)
+            return store.add_input_history(text, attachments)
+        if name == "cleanup_subagent_history":
+            # Retention is a backend policy, not an arbitrary frontend storage operation.
+            store = backend.session_store
+            schedule = getattr(store, "schedule_subagent_cleanup", None)
+            if callable(schedule):
+                schedule(14)
+            else:
+                store.clear_old_subagent_tasks(14)
+            return True
         if name == "team_template_action":
             from .team_templates import template_action
 
@@ -1057,6 +1073,19 @@ class Client:
         backend = self.backend
         if name in _READS:
             return _READS[name](backend, *args, **kwargs)
+        if name == "composer_history":
+            # Desktop input recall is app-local and intentionally shared between its windows.
+            return backend.session_store.get_input_history()
+        if name == "message_extras":
+            sid, indices = args
+            if not sid or sid != backend._ui_session_id or not backend.owns_session(sid):
+                raise PermissionError("会话已切换")
+            if not isinstance(indices, (list, tuple)) or not indices or any(
+                type(index) is not int or index < 0 for index in indices
+            ):
+                raise ValueError("无效消息索引")
+            load = getattr(backend.session_store, "load_msg_extras", None)
+            return load(sid, list(dict.fromkeys(indices))) if callable(load) else {}
         if name == "active_view":
             from ..capabilities.session import frontend_view
 

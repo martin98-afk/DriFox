@@ -291,3 +291,39 @@ def test_session_report_uses_disk_instead_of_after_snapshot(qtbot, monkeypatch, 
     qtbot.waitUntil(lambda: bool(viewer.call_count))
     html = viewer.call_args.args[1]
     assert "working_0" in html and "snapshot_0" not in html and not isinstance(html, SnapshotReport)
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_session_report_entry_uses_scoped_backend_off_gui_thread(qtbot, monkeypatch, owner, changes, cancel):
+    from types import SimpleNamespace
+    from plugins.qt_frontend.widgets.conversation.message_batches_mixin import MessageBatchMixin
+
+    started, release = Event(), Event()
+    main_thread = get_ident()
+    calls = []
+
+    def operations(sid):
+        calls.append(sid)
+        assert get_ident() != main_thread
+        started.set()
+        assert release.wait(5)
+        return changes[0]["operations"]
+
+    owner.backend = SimpleNamespace(file_recorder=SimpleNamespace(get_all_operations_for_session=operations))
+    owner.session_store = Mock(side_effect=AssertionError("前端不得构造存储记录器"))
+    viewer = Mock()
+    monkeypatch.setattr(ui_helpers, "show_diff_viewer", viewer)
+    try:
+        MessageBatchMixin._open_diff_viewer(owner)
+        qtbot.waitUntil(started.is_set)
+        MessageBatchMixin._open_diff_viewer(owner)
+        assert calls == ["test"]
+        if cancel:
+            owner._current_session_id = "another"
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: not owner._session_diff_reports._pending)
+    if cancel:
+        viewer.assert_not_called()
+    else:
+        viewer.assert_called_once()
+        assert "working_0" in viewer.call_args.args[1]

@@ -1790,18 +1790,10 @@ def _render_tool_streaming_block(
     """
     # MCP 工具名清理
     is_mcp = tool_name.startswith("mcp__")
-    # 子智能体任务：与 render_tool_block 统一走 registry metadata 声明
-    # （插件注册 metadata["subagent_task"]=True；工具已由 task 更名为 subagent_para，
-    #   历史消息中的旧名 task 经 ToolNameMapper.to_native 归一化后命中）
-    try:
-        from ..dependencies import tools_registry
-        from ..dependencies import tool_names
+    # 通过同一工具域展示投影区分子任务。
+    from .render_helpers import _tool_presentation
 
-        _native = tool_names.ToolNameMapper.to_native(tool_name)
-        _sub_reg = tools_registry().get(_native)
-        is_sub_agent_task = bool(_sub_reg and _sub_reg.metadata and _sub_reg.metadata.get("subagent_task"))
-    except Exception:
-        is_sub_agent_task = False
+    is_sub_agent_task = _tool_presentation(tool_name)["subagent_task"]
     display_name = tool_name or ""
     if is_mcp:
         display_name = "__".join(display_name.split("__")[2:])

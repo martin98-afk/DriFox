@@ -324,7 +324,10 @@ def fake_pm(monkeypatch):
 
 def test_component_switches_use_scoped_operations():
     service = LLMSettingsCard._component_switches()
-    assert callable(service.set_item_enabled)
+    assert callable(service.apply_item_toggle)
+    assert not hasattr(service, "set_item_enabled")
+    assert not hasattr(service, "get_enabled_plugins")
+    assert not hasattr(service, "build_item_index")
     assert not hasattr(service, "get_instance")
     assert not hasattr(service, "reload_plugin_targeted")
 

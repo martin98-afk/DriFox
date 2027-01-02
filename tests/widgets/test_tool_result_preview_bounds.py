@@ -7,15 +7,16 @@ from html import escape
 import orjson
 import pytest
 
-from plugins.qt_frontend import dependencies
 from plugins.qt_frontend.widgets import render_helpers as renderer
+from plugins.tool_backend import toolkit
 from plugins.tool_backend.toolkit.registry import ToolRegistry
 
 
 @pytest.fixture
 def registry(qapp, monkeypatch):
     reg = ToolRegistry()
-    monkeypatch.setattr(dependencies, "tools_registry", lambda: reg)
+    monkeypatch.setattr(ToolRegistry, "_instance", reg)
+    monkeypatch.setattr(toolkit, "_ensure_plugin_tools_loaded", lambda: None)
     monkeypatch.setattr(renderer, "_ICON_HTML_CACHE", {})
     monkeypatch.setattr(renderer, "_ICON_HTML_CACHE_VER", -1)
     return reg

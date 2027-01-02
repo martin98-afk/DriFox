@@ -73,9 +73,9 @@ warnings.filterwarnings("ignore")
 # 必须早于任何网络库 import，也早于业务代码里任何 ssl.create_default_context()；
 # 幂等且不覆盖用户显式配置，详见 plugins/foundation/utils/ca_bundle.py。
 try:
-    from .dependencies import ca_bundle
+    from .dependencies import desktop_process
 
-    ca_bundle.ensure_ca_bundle()
+    desktop_process.prepare_transport()
 except Exception:
     pass
 
@@ -211,13 +211,12 @@ sys.path.insert(0, project_root)
 # Intel 核显驱动崩溃发生在 native 层，Python traceback 看不到调用链；
 # 此捕获器在致命异常时自动落 logs/crash/*.dmp + 模块!RVA 级 C 栈日志。
 # 回退：DRIFOX_NO_VEH=1 跳过安装。确认驱动修复稳定后可移除本段。
-if os.name == "nt":
-    try:
-        from .dependencies import veh_minidump
+try:
+    from .dependencies import desktop_process
 
-        veh_minidump.install()
-    except Exception:
-        pass  # 捕获器失败绝不阻塞启动
+    desktop_process.install_native_crash_capture()
+except Exception:
+    pass  # 捕获器失败绝不阻塞启动
 
 
 def _warm_windows_platform():
@@ -253,49 +252,24 @@ def main(*, runtime, instance="Drifox"):
     from PyQt5.QtCore import Qt, QTimer
     from PyQt5.QtWidgets import QApplication
 
-    # 启动分段打点：壳前各段（巨型 import / 主窗口构造）历史上有累计 ~3s
-    # 的无日志空窗，逐段 DEBUG 打点便于定位后续优化目标（行为零变更）
-    # [PERF PROBE] 探针句柄：main() 内一次性取得，供 _smark 同步分段耗时。
-    # 导入失败（诊断设施不得阻断启动）时降级为 None，_smark 静默跳过。
-    try:
-        from .dependencies import perf_probe
-    except Exception:  # noqa: BLE001
-        perf_probe = None
+    # Qt 仅报告各表现阶段的时间；日志、footprint 和探针策略归 foundation。
+    from .dependencies import desktop_process
 
     _sm_seg = time.perf_counter()
 
     def _smark(label: str, level: str = "debug") -> None:
-        """启动分段打点。
-
-        [T29 C1] level 参数：关键分界点（壳可见 / import 完成 / 首窗就绪）用
-        "info" 提升可见性——普通用户的默认日志级别即可看到启动耗时分布，
-        无需开 DEBUG。
-        """
         nonlocal _sm_seg
         _now = time.perf_counter()
-        msg = f"[StartupMark] {label} 耗时 {(_now - _sm_seg) * 1000:.0f}ms"
-        # [MEM] 附真实物理占用（源码运行默认开，DRIFOX_STARTUP_PROBE=0 可关）。
-        # 局部 import：_smark 的定义早于 main() 内的探针导入；诊断绝不能阻断启动。
+        elapsed_ms = (_now - _sm_seg) * 1000.0
         try:
-            from .dependencies import startup_probe
-
-            if startup_probe.trace_enabled():
-                msg += f" fp={startup_probe.footprint_mb():.0f}MB"
+            msg = desktop_process.startup_milestone(label, elapsed_ms, important=level == "info")
         except Exception:
-            pass
-        if level == "info":
-            logger.info(msg)
-        else:
-            logger.debug(msg)
-        # [PERF PROBE] 探针开启时把同一分段耗时写入 JSONL（默认关闭零开销：
-        # record_span 关闭态首行直接 return，不做 perf_counter / 不建目录）。
-        if perf_probe is not None:
-            try:
-                perf_probe.record_span(f"startup.{label}", (_now - _sm_seg) * 1000.0)
-            except Exception:  # noqa: BLE001 - 诊断不得反噬启动
-                pass
-        # P3：stderr 直写同款行（含 fp= 后缀，与日志行完全一致）。setup_logging
-        # 前的点位靠它进 stderr；之后的点位双写（stderr+文件），仅源码运行发生。
+            # 日志接口不可用时启动仍需继续，并保留最早期 stderr 打点。
+            msg = f"[StartupMark] {label} 耗时 {elapsed_ms:.0f}ms"
+            if level == "info":
+                logger.info(msg)
+            else:
+                logger.debug(msg)
         _startup_stderr_write(msg + "\n")
         _sm_seg = _now
 
@@ -372,11 +346,10 @@ def main(*, runtime, instance="Drifox"):
     # 仅当 DRIFOX_PERF_PROBE=1 且 DRIFOX_PERF_PROBE_MEM=1 时起后台 daemon 线程，
     # 按 DRIFOX_PERF_PROBE_MEM_MS（默认 2000ms）落一行 RSS 到 .perf_out/。
     # 关闭态 start_mem_sampler() 立即返回 None：不开线程、不建目录、零副作用。
-    if perf_probe is not None:
-        try:
-            perf_probe.start_mem_sampler()
-        except Exception:  # noqa: BLE001 - 诊断设施绝不能阻断启动
-            pass
+    try:
+        desktop_process.start_memory_sampling()
+    except Exception:
+        pass  # 诊断设施绝不能阻断启动
 
     # 🐕 主线程阻塞看门狗：后台线程在阻塞持续期抓主线程栈，指名「让帧后等待」
     # 类警告背后的真正占用者（心跳 QTimer 阻塞期不跳，主线程自证不可能）。
@@ -393,23 +366,11 @@ def main(*, runtime, instance="Drifox"):
             _watchdog_threshold_ms = 500
         main_thread_watchdog.install_watchdog(_watchdog_threshold_ms)
 
-    # 🧵/🧹 埋点启动挂载（thread-dumper / gc-gen2 统计）已收拢进
-    # plugins.foundation.infra.telemetry.startup（TELEMETRY-1），逐项自带 env 门控。
-    from .dependencies import base_startup
-
-    # 🧵 全线程周期 dump（T12/G7）：DRIFOX_CPU_TRACE=1 时每 60s 落一行
-    # thread_dump（线程名→栈深），供主线程原生/GIL 等待归因；默认零行为。
+    # foundation 按原有门控独立安装线程/GC 诊断设施。
     try:
-        base_startup.start_thread_dumper()
-    except Exception:  # noqa: BLE001 - 诊断设施绝不能阻断启动
-        pass
-
-    # 🧹 GC gen2 统计（T11/B5）：DRIFOX_GC_TRACE=1 时注册 gc.callbacks，记录
-    # gen2 回收耗时与回收量（长跑 vm 级抖动归因）；默认零注册零行为。
-    try:
-        base_startup.start_gc_tracer()
-    except Exception:  # noqa: BLE001 - 诊断设施绝不能阻断启动
-        pass
+        desktop_process.start_runtime_tracing()
+    except Exception:
+        pass  # 诊断设施绝不能阻断启动
 
     # 🎡 SpinBox 滚轮守卫：数字框不再吃滚轮改值（误改要等失焦才落盘，
     # 用户几乎无感）。滚轮转交外层滚动容器，页面照常滚动；插件里的 SpinBox
@@ -441,27 +402,10 @@ def main(*, runtime, instance="Drifox"):
 
     def _prepare_log_files():
         try:
-            from .dependencies import logging_setup
-            from .dependencies import base_paths
-
-            logging_setup.setup_logging(base_paths.get_app_data_dir() / "logs", mem_diag_enabled=MEM_DIAG_ENABLED)
+            desktop_process.prepare_log_files(mem_diag_enabled=MEM_DIAG_ENABLED)
         except Exception:
-            # 日志系统自身失败不能拖垮启动，但绝不能静默：2026-10-28 出现
-            # POSIX semaphore 耗尽（Errno 28），setup_logging 抛出后被这里的
-            # pass 吞掉 → 应用照常运行但零日志，事后完全无证据可查。
-            # 落 stderr（打包版由 bootloader 转发）+ 数据目录留痕。
-            _tb = traceback.format_exc()
-            sys.stderr.write(f"[EarlyForensics] setup_logging 失败:\n{_tb}\n")
-            sys.stderr.flush()
-            try:
-                from .dependencies import base_paths
-
-                _diag = base_paths.get_app_data_dir() / "logs" / "logging_setup_failed.log"
-                _diag.parent.mkdir(parents=True, exist_ok=True)
-                with open(_diag, "a", encoding="utf-8") as _df:
-                    _df.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n{_tb}")
-            except Exception:
-                pass
+            # 仅处理接口本身不可用；正常日志配置与失败留痕由 foundation 承担。
+            sys.stderr.write(f"[EarlyForensics] 日志服务不可用:\n{traceback.format_exc()}\n")
 
     def _setup_early_forensics(*, logs_ready=False):
         """在主线程安装崩溃捕获和 Qt 消息钩子，保留独立启动路径的同步兜底。"""
@@ -552,11 +496,7 @@ def main(*, runtime, instance="Drifox"):
             logger.exception("[DeferredStartup] 启动备份清理线程失败")
         _mark("backup_limit_cleanup(dispatch)")
 
-        from .dependencies import rss_sampler as _rss_sampler_service
-        from .dependencies import perf_jsonl
-
-        diagnostics = perf_jsonl.env_flag("DRIFOX_HANDLE_TRACE") or perf_jsonl.env_flag("DRIFOX_GOVERNOR_TRACE")
-        _rss_sampler_service.rss_sampler.ensure_started(interval_s=3 if diagnostics else 15)
+        desktop_process.start_pressure_monitor()
 
         try:
             from .contracts.message_layout import selected_mode
@@ -570,17 +510,17 @@ def main(*, runtime, instance="Drifox"):
         def _log_models_dev(result):
             if result is None:
                 return
-            dynamic_count = sum(len(v) for v in result.provider_models.values())
+            dynamic_count = result["dynamic_count"]
             logger.info(
                 f"[DeferredStartup] models.dev 同步完成: {dynamic_count} 个动态模型, "
-                f"from_cache={result.from_cache}, fetched_at={result.fetched_at}"
+                f"from_cache={result['from_cache']}, fetched_at={result['fetched_at']}"
             )
 
         try:
-            from .dependencies import model_catalog
+            from .dependencies import editor_settings
 
             # 和窗口共用一次后台刷新，避免重复下载、解析和持有整份目录。
-            model_catalog.refresh_dynamic_models_async(on_done=_log_models_dev, join_if_busy=True)
+            editor_settings.refresh_catalog(_log_models_dev)
         except Exception:
             logger.exception("[DeferredStartup] 启动 models.dev 后台同步线程失败")
 
@@ -1068,9 +1008,9 @@ def main(*, runtime, instance="Drifox"):
     # ── 模型刷新服务：退出前停表（后台线程为 daemon，不阻塞退出）──
     def _teardown_model_refresh():
         try:
-            from .dependencies import model_refresh
+            from .dependencies import editor_settings
 
-            model_refresh(stop_if_started=True)
+            editor_settings.stop_provider_refresh()
         except Exception:
             logger.warning("[M2] 退出时停止模型刷新服务失败", exc_info=True)
 

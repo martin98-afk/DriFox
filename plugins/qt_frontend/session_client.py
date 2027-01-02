@@ -11,7 +11,7 @@ from PyQt5 import sip
 from PyQt5.QtCore import QObject, pyqtSignal
 
 from .dependencies import (
-    session_queries, agents, engine_memory, shared_history, backend_connect,
+    agents, engine_memory, shared_history, backend_connect,
 )
 
 
@@ -261,7 +261,27 @@ class SessionClient(QObject):
     agent_manager = property(lambda self: agents())
     memory_manager = property(lambda self: engine_memory() if self._read("memory_ready") else None)
     history_manager = property(lambda self: shared_history())
-    session_store = property(lambda self: session_queries())
+
+    def get_input_history_async(self, settled):
+        return self._transport.command(self._key, "query_composer_history", settled)
+
+    def add_input_history(self, text, attachments, *, session_refs=None):
+        return self._transport.command(
+            self._key, "record_composer_history", text, attachments, session_refs=session_refs
+        )
+
+    def load_message_extras(self, sid, indices):
+        # Do not invalidate the current activation projection to fetch a card's fields.
+        return self._transport.state(self._key, "message_extras", sid, indices)
+
+    def cleanup_subagent_history(self):
+        def settled(result, error):
+            if error is not None:
+                from loguru import logger
+
+                logger.warning(f"[Cleanup] 子代理日志清理异常: {error}")
+
+        return self._transport.command(self._key, "submit_subagent_history_cleanup", settled)
 
     def project_directory(self, projects):
         return shared_history().frontend_project_directory(list(projects))

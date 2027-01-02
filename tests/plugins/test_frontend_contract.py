@@ -133,7 +133,7 @@ def test_excerpt_uses_the_open_session_and_never_exposes_internal_messages():
 
 def test_local_session_adapter_cannot_retrieve_execution_objects(local_session_client):
     client, backend = local_session_client
-    for name in ("backend", "engine", "runner", "worker", "window"):
+    for name in ("backend", "engine", "runner", "worker", "window", "session_store"):
         assert not hasattr(client, name)
     for name in ("backend", "tool_resources", "window"):
         with pytest.raises(ValueError):
@@ -144,6 +144,29 @@ def test_local_session_adapter_cannot_retrieve_execution_objects(local_session_c
         assert snapshot is None or isinstance(snapshot, dict)
         json.dumps(snapshot)
     assert client.tool_resources is None or client.tool_resources is not backend.tool_resources
+
+
+def test_message_extras_only_reads_indices_owned_by_selected_session(local_session_client, monkeypatch):
+    from unittest.mock import Mock
+    from types import SimpleNamespace
+
+    client, backend = local_session_client
+    read = Mock(return_value={2: {"arguments": "visible"}})
+    store = SimpleNamespace(load_msg_extras=read)
+    monkeypatch.setattr(type(backend), "session_store", property(lambda _self: store))
+    monkeypatch.setattr(backend, "_ui_session_id", "selected")
+    monkeypatch.setattr(backend, "owns_session", lambda sid: sid == "selected")
+    with pytest.raises(PermissionError):
+        client.load_message_extras("another", [2])
+    with pytest.raises(ValueError):
+        client.load_message_extras("selected", None)
+    read.assert_not_called()
+    assert client.load_message_extras("selected", [2, 2]) == {2: {"arguments": "visible"}}
+    read.assert_called_once_with("selected", [2])
+    monkeypatch.setattr(backend, "owns_session", lambda _sid: False)
+    with pytest.raises(PermissionError):
+        client.load_message_extras("selected", [2])
+    read.assert_called_once()
 
 
 def test_local_frontend_reads_subagent_data_via_message_service():

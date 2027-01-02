@@ -110,3 +110,91 @@ def merge_fetched_models(existing, fetched, current_model, disabled) -> dict:
 
 def failed_fetch_status() -> dict:
     return {"ts": now_ts_str(), "status": STATUS_UNREACHABLE}
+
+
+def _catalog_snapshot(result) -> dict:
+    """Only status/counts cross the presentation contract, never raw metadata maps."""
+    caps = getattr(result, "model_capabilities", {}) or {}
+    providers = getattr(result, "provider_models", {}) or {}
+    fetched_at = getattr(result, "fetched_at", None)
+    from_cache = bool(getattr(result, "from_cache", False))
+    return {
+        "count": len(caps),
+        "dynamic_count": sum(len(models) for models in providers.values()),
+        "has_cache": bool(caps or providers),
+        "fetched_at": fetched_at,
+        "from_cache": from_cache,
+        "ok": fetched_at is not None and not from_cache,
+    }
+
+
+def catalog_status() -> dict:
+    from . import models_dev_sync
+
+    return _catalog_snapshot(models_dev_sync.get_dynamic_models())
+
+
+def refresh_catalog(on_done, *, force=False, prefer_cached=False) -> None:
+    """One desktop/settings workflow; join existing work and deliver a small status.
+
+    Only the explicit manual refresh forces a network request. A new conversation
+    prefers the current cache, but joins an already running refresh first.
+    The existing single-flight service owns all request/disk/cache decisions.
+    """
+    from . import models_dev_sync
+
+    def finished(result):
+        on_done(_catalog_snapshot(result))
+
+    if prefer_cached and not force:
+        if models_dev_sync.join_pending_refresh(finished):
+            return
+        snapshot = catalog_status()
+        if snapshot["has_cache"]:
+            on_done(snapshot)
+            return
+    models_dev_sync.refresh_dynamic_models_async(force=force, on_done=finished, join_if_busy=True)
+
+
+def start_provider_refresh() -> None:
+    from .model_refresh_service import ModelRefreshService
+
+    ModelRefreshService.get_instance().start()
+
+
+def stop_provider_refresh() -> None:
+    from .model_refresh_service import ModelRefreshService
+
+    if ModelRefreshService._instance is not None:
+        ModelRefreshService._instance.stop()
+
+
+def subscribe_provider_refresh(on_changed):
+    """Subscribe only to a change notification, not a mutable refresh service."""
+    from weakref import WeakMethod
+    from .model_refresh_service import ModelRefreshService
+
+    channel = ModelRefreshService.get_instance().refresh_finished
+    token = None
+
+    def unsubscribe(*_):
+        nonlocal token
+        if token is not None:
+            current, token = token, None
+            channel.disconnect(current)
+
+    try:
+        # A deferred Qt destruction may follow collection of the Python owner.
+        # Retire the channel token when its weak target dies, too.
+        callback = WeakMethod(on_changed, unsubscribe)
+    except TypeError:
+        def callback():
+            return on_changed
+
+    def changed(*_):
+        handler = callback()
+        if handler is not None:
+            handler()
+
+    token = channel.connect(changed)
+    return unsubscribe

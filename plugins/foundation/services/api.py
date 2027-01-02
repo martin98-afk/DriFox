@@ -82,6 +82,17 @@ def register(services):
     services.provide("usage", _usage)
     publish_module("ca_bundle", "..utils.ca_bundle", "ensure_ca_bundle")
     publish_module(
+        "desktop_process",
+        "..utils.desktop_process",
+        "prepare_transport",
+        "install_native_crash_capture",
+        "start_memory_sampling",
+        "start_runtime_tracing",
+        "start_pressure_monitor",
+        "startup_milestone",
+        "prepare_log_files",
+    )
+    publish_module(
         "configuration",
         "..utils.config",
         "DEFAULT_DARK_THEME",

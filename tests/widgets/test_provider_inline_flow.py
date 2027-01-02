@@ -506,7 +506,6 @@ def test_model_catalog_payload_and_manual_refresh(qapp, monkeypatch):
         "_model_catalog_payload",
         "refresh_model_catalog",
         "_on_catalog_worker_done",
-        "_wait_catalog_refresh",
         "_on_model_catalog_refreshed",
         "_refresh_provider_catalog_ui",
         "_provider_bridge",
@@ -529,7 +528,8 @@ def test_model_catalog_payload_and_manual_refresh(qapp, monkeypatch):
     monkeypatch.setattr(mds, "get_dynamic_models", _fake_get)
     captured = {}
 
-    def _fake_refresh(force=False, on_done=None):
+    def _fake_refresh(force=False, on_done=None, *, join_if_busy=False):
+        assert join_if_busy
         captured["force"] = force
         captured["on_done"] = on_done
         return True

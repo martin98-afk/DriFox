@@ -712,15 +712,10 @@ def _tool_title_color(name: str) -> str:
     if name and name.startswith("mcp__"):
         return Colors.TOOL_TITLE_MCP
     if name:
-        try:
-            from ..dependencies import tools_registry
-            from ..dependencies import tool_names
+        from .render_helpers import _tool_presentation
 
-            reg = tools_registry().get(tool_names.ToolNameMapper.to_native(name))
-            if reg and reg.metadata and reg.metadata.get("subagent_task"):
-                return Colors.TOOL_TITLE_SUBAGENT
-        except Exception:
-            pass
+        if _tool_presentation(name)["subagent_task"]:
+            return Colors.TOOL_TITLE_SUBAGENT
     return Colors.TOOL_TITLE
 
 
@@ -2029,8 +2024,7 @@ def _tool_icon_pixmap(tool_name: str, args_raw: str, size: int = 16) -> Optional
     if not _HAS_QRC_ICONS or not _HAS_QT_SVG:
         return None
     try:
-        from ..dependencies import tools_tool_metadata
-        from .render_helpers import _get_tool_icon_name, _qrc_icon_exists, get_tool_qrc_prefix
+        from .render_helpers import _DEFAULT_TOOL_ICON, _get_tool_icon_name, _qrc_icon_exists, get_tool_qrc_prefix
 
         args: Dict[str, Any] = {}
         try:
@@ -2042,7 +2036,7 @@ def _tool_icon_pixmap(tool_name: str, args_raw: str, size: int = 16) -> Optional
         icon_name = _get_tool_icon_name(tool_name, args)
         prefix = get_tool_qrc_prefix()
         if not _qrc_icon_exists(prefix, icon_name):
-            icon_name = tools_tool_metadata.DEFAULT_FALLBACK_ICON
+            icon_name = _DEFAULT_TOOL_ICON
         return _qrc_icon_pixmap(icon_name, size)
     except Exception:
         return None

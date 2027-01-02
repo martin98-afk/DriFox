@@ -311,25 +311,26 @@ class TestSideEffectOnlyRow:
 def test_tool_summary_projects_registry_once(monkeypatch):
     from types import SimpleNamespace
 
-    from plugins.qt_frontend import dependencies
     from plugins.qt_frontend.widgets.cards.settings import plugin_components_card as card
+    from plugins.tool_backend import toolkit
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
 
     entries = [
         SimpleNamespace(name=name, source=f"plugin:{owner}", schema={"function": {"name": name}})
         for name, owner in [("read", "a"), ("hidden", "a"), ("edit", "b"), ("other", "c")]
     ]
     registry = MagicMock()
-    registry.list.return_value = entries
-    schemas = MagicMock()
-    schemas.compact_tool_schemas.side_effect = lambda items: items[:1] + items[2:]
-    monkeypatch.setattr(dependencies, "tools_registry", lambda: registry)
-    monkeypatch.setattr(dependencies, "schemas", schemas)
+    registry.versioned_entries.return_value = (1, entries)
+    compact = MagicMock(side_effect=lambda items: items[:1] + items[2:])
+    monkeypatch.setattr(ToolRegistry, "get_instance", lambda: registry)
+    monkeypatch.setattr(toolkit, "_ensure_plugin_tools_loaded", lambda: None)
+    monkeypatch.setattr(toolkit, "compact_tool_schemas", compact)
     monkeypatch.setattr(card, "_tokens_cache", {})
     rows = [(name, False, "", ["tools"]) for name in "abcd"]
     for _ in range(2):
         card._prime_tool_counts(rows, lambda name: name != "c")
-    registry.list.assert_called_once()
-    schemas.compact_tool_schemas.assert_called_once()
+    registry.versioned_entries.assert_called_once()
+    compact.assert_called_once()
     assert ("c", "tools") not in card._tokens_cache
     assert card.estimate_component_tokens("d", "tools") == (0, 0, 0)
     for name in "ab":

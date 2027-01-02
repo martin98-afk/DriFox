@@ -55,19 +55,19 @@ def test_pinned_draft_first_save_and_reuse(flow, monkeypatch):
     assert not draft.pin_on_first_save
     assert read["pinned_draft"]() == ""
     assert host.history_manager.get_pin_state(sid) is True
-    assert host.session_store.get_session(sid)["pinned"]
+    assert host.history_manager.get_session_header(sid)["pinned"]
     assert host.history_manager.set_session_pinned(sid, False)
     host.backend.edit_session(
         draft, "replace_messages", messages=[*draft.messages, {"role": "assistant", "content": "回复"}]
     )
     host._write_session_history(draft)
     assert host.history_manager.get_pin_state(sid) is False
-    assert not host.session_store.get_session(sid)["pinned"]
+    assert not host.history_manager.get_session_header(sid)["pinned"]
     assert host._rename_history_session_by_id(sid, "重命名后")
-    assert host.session_store.get_session(sid)["title"] == "重命名后"
+    assert host.history_manager.get_session_header(sid)["title"] == "重命名后"
     assert draft.user_edited_title
     assert not host._rename_history_session_by_id(sid, "超" * 513)
-    assert host.session_store.get_session(sid)["title"] == "重命名后"
+    assert host.history_manager.get_session_header(sid)["title"] == "重命名后"
     assert draft.topic_summary == "重命名后"
     assert manage["new_pinned"]()
     assert read["pinned_draft"]() != sid
@@ -113,7 +113,7 @@ def test_custom_section_draft_first_save_and_reuse(flow, qtbot, monkeypatch):
     assert not page._data()["sectionDraft"]
     assert not read["section_draft"]()
     assert page._data()["preferences"]["sections"][0]["items"] == [sid]
-    assert not host.session_store.get_session(sid)["pinned"]
+    assert not host.history_manager.get_session_header(sid)["pinned"]
 
 
 @pytest.mark.ui
@@ -143,7 +143,7 @@ def test_pin_survives_switch_before_first_user_event(flow, monkeypatch):
     assert header["title"] == "手动草稿名" and header["user_edited_title"]
     assert not host.history_manager.rename_session(sid, "迟到的自动标题", manual=False)
     assert host.history_manager.get_pin_state(sid) is True
-    assert host.session_store.get_session(sid)["pinned"]
+    assert host.history_manager.get_session_header(sid)["pinned"]
     assert host.history_manager.set_session_pinned(sid, False)
     runner.engine.emit("messages_updated", [*runner.session.messages, {"role": "assistant", "content": "回复"}])
     runner.engine.emit("stream_finished", "回复")

@@ -22,11 +22,13 @@ def catalog(monkeypatch, qapp):
     service = SimpleNamespace(
         get_dynamic_models=Mock(return_value=cache),
         refresh_dynamic_models_async=Mock(return_value=False),
-        join_pending_refresh=Mock(return_value=True),
         warning=Mock(),
         success=Mock(),
     )
-    monkeypatch.setattr(dependencies, "model_catalog", service)
+    from plugins.model_backend.core.modelmeta import models_dev_sync
+
+    monkeypatch.setattr(models_dev_sync, "get_dynamic_models", service.get_dynamic_models)
+    monkeypatch.setattr(models_dev_sync, "refresh_dynamic_models_async", service.refresh_dynamic_models_async)
     monkeypatch.setattr(InfoBar, "warning", service.warning)
     monkeypatch.setattr(InfoBar, "success", service.success)
     card = LLMSettingsCard.__new__(LLMSettingsCard)
@@ -51,9 +53,9 @@ def test_catalog_subscribes_to_existing_refresh_and_finishes_once(catalog):
     card.refresh_model_catalog()
     card.refresh_model_catalog()
     service.refresh_dynamic_models_async.assert_called_once()
-    service.join_pending_refresh.assert_called_once()
+    assert service.refresh_dynamic_models_async.call_args.kwargs["join_if_busy"] is True
     assert card._catalog_busy
-    done = service.join_pending_refresh.call_args.args[0]
+    done = service.refresh_dynamic_models_async.call_args.kwargs["on_done"]
     cache = service.get_dynamic_models.return_value
     cache.from_cache = False
     done(cache)

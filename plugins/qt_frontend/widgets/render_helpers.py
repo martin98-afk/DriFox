@@ -12,7 +12,6 @@ from itertools import zip_longest
 import orjson as json
 from loguru import logger
 
-from ..dependencies import tools_tool_metadata
 from ..utils.design_tokens import Colors, chat_font_family, scale_font_size
 
 # 行内 diff 高亮子系统已抽取至 plugins/qt_frontend/utils/diff_highlight（消除 utils→widgets 反向依赖）。
@@ -753,6 +752,19 @@ def _render_diff_preview(diff_text: str) -> str:
     return "".join(rows)
 
 
+_DEFAULT_TOOL_ICON = "工具"  # 主程序 qrc 的最终回退图标。
+
+
+def _tool_presentation(tool_name: str) -> dict:
+    try:
+        from ..dependencies import tools_registry
+
+        return tools_registry().presentation(tool_name)
+    except Exception:
+        return {"native_name": tool_name or "", "registered": False, "subagent_task": False,
+                "reconstruct_diff": False, "render_mode": ""}
+
+
 def _get_tool_icon_name(tool_name: str, tool_args: dict | None = None) -> str:
     """根据工具名（必要时结合 tool_args）查找图标文件名（不含扩展名）
 
@@ -762,17 +774,9 @@ def _get_tool_icon_name(tool_name: str, tool_args: dict | None = None) -> str:
     try:
         from ..dependencies import tools_registry
 
-        reg = tools_registry().get(tool_name)
-        if reg is not None and tool_args:
-            op_icons = reg.metadata.get("operation_icons") if reg.metadata else None
-            # 类型守门：坏元数据（非 dict）回退静态图标，不抛异常
-            if isinstance(op_icons, dict):
-                operation = tool_args.get("operation", "")
-                if operation in op_icons:
-                    return op_icons[operation]
-        return tools_registry().get_icon(tool_name)
+        return tools_registry().icon_for(tool_name, (tool_args or {}).get("operation"))
     except Exception:
-        return tools_tool_metadata.DEFAULT_FALLBACK_ICON
+        return _DEFAULT_TOOL_ICON
 
 
 def _get_tool_cn_name(tool_name: str) -> str:
@@ -901,9 +905,9 @@ def _tool_icon_payload(
     # 强制回退到 DEFAULT_FALLBACK_ICON，避免 WebEngineView 显示破图。
     if not _qrc_icon_exists(prefix, icon_name):
         logger.debug(
-            f"[icon] qrc {prefix}/{icon_name}.svg 不存在，回退到 {tools_tool_metadata.DEFAULT_FALLBACK_ICON}"
+            f"[icon] qrc {prefix}/{icon_name}.svg 不存在，回退到 {_DEFAULT_TOOL_ICON}"
         )
-        icon_name = tools_tool_metadata.DEFAULT_FALLBACK_ICON
+        icon_name = _DEFAULT_TOOL_ICON
     # HTML 内不能引用 qrc:（Servo 取图失败、QtWebEngine 按 CORS 拦截），内联为 data URI
     uri = qrc_icon_data_uri(icon_name, is_light=is_light)
     if not uri:
@@ -1078,13 +1082,7 @@ def _render_inline_tool(
         natural_preview = natural_preview[len(cn_name) :].lstrip()
     # 预览里的路径片段可点（read/grep/list/glob 这类单行卡只有 preview 承载路径）。
     # 只有编辑类工具带 tool_call_id（宿主据此反查 diff），其余工具不带。
-    _native = tool_name or ""
-    try:
-        from ..dependencies import tool_names
-
-        _native = tool_names.ToolNameMapper.to_native(tool_name)
-    except Exception:
-        pass
+    _native = _tool_presentation(tool_name)["native_name"]
     _link_call_id = tool_call_id or "" if _native in _DIFF_LINK_TOOLS else ""
     preview_html = (
         _linkify_path(natural_preview, _tool_path_arg(tool_args), _link_call_id)
@@ -1208,15 +1206,8 @@ def _keep_in_content_tools() -> frozenset:
 
 
 def _reg_metadata_flag(tool_name: str, key: str) -> bool:
-    """查询工具注册声明的 metadata 布尔标记（未注册/异常返回 False）"""
-    try:
-        from ..dependencies import tools_registry
-        from ..dependencies import tool_names
-
-        reg = tools_registry().get(tool_names.ToolNameMapper.to_native(tool_name))
-        return bool(reg and reg.metadata and reg.metadata.get(key))
-    except Exception:
-        return False
+    """仅查询工具域公开的卡片标记。"""
+    return key in ("subagent_task", "reconstruct_diff") and bool(_tool_presentation(tool_name).get(key))
 
 
 def _tool_block_key(tool_name: str, tool_args: dict, result: str | None, success: bool | None) -> str:
@@ -1260,28 +1251,11 @@ def render_tool_block(
     # 检测是否为 MCP 工具（mcp__ 前缀，动态发现工具；固定工具走 registry 图标）
     is_mcp_tool = tool_name.startswith("mcp__")
 
-    # 子智能体任务检测：插件注册 metadata["subagent_task"]=True 声明（表格语义 + 图标配色）
-    # 历史消息中的旧名 task（现为 subagent_para 的 alias）经 to_native 归一化后命中
-    _native = tool_name or ""
-    try:
-        from ..dependencies import tools_registry
-        from ..dependencies import tool_names
-
-        _native = tool_names.ToolNameMapper.to_native(tool_name)
-        _sub_reg = tools_registry().get(_native)
-        is_sub_agent_task = bool(_sub_reg and _sub_reg.metadata and _sub_reg.metadata.get("subagent_task"))
-    except Exception:
-        _sub_reg = None
-        is_sub_agent_task = False
-
-    # to_native 首次调用会加载插件工具，必须在查询展示模式之前执行。
-    # 参数展示型工具 → 紧凑单行卡片（无折叠、无 body；render_mode="inline"，read 风格）
-    try:
-        from ..dependencies import tools_registry
-
-        render_mode = tools_registry().get_render_mode(tool_name)
-    except Exception:
-        render_mode = ""
+    # 历史别名、注册状态及卡片标记均由工具域统一投影。
+    presentation = _tool_presentation(tool_name)
+    _native = presentation["native_name"]
+    is_sub_agent_task = presentation["subagent_task"]
+    render_mode = presentation["render_mode"]
     # render_mode="expand"：禁用折叠框 — 完整卡但无 cm-collapsible 折叠交互，body 始终展开
     no_collapse = render_mode == "expand"
     if render_mode == "none":
@@ -1362,7 +1336,7 @@ def render_tool_block(
     # 插件声明的点击目标（registry.metadata["preview_target"]）：点击标记打在
     # 右侧预览文字上——标题说的是「做了什么」，预览才是目标对象本身。
     preview_target = ""
-    if _sub_reg and success is not False:
+    if presentation["registered"] and success is not False:
         from ..dependencies import tools_registry
 
         preview_target = tools_registry().preview_target(_native, tool_args, result) or ""
@@ -1372,7 +1346,6 @@ def render_tool_block(
     preview_span = ""
     # 只有编辑类工具（edit / multi_edit / write）的路径才带 tool_call_id：宿主据此
     # 反查该次调用的 diff 交给接管方渲染差异。其余工具带 call_id 只会让宿主白查一遍。
-    # _native 在上面的 try 里赋值，异常时未定义 → 回退到原始工具名。
     _link_call_id = tool_call_id or "" if _native in _DIFF_LINK_TOOLS else ""
     if preview_text:
         # 右侧必须单行：路径换行会撑破 header 行高，和下一块工具卡叠在一起

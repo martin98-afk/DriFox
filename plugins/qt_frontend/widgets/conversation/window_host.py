@@ -119,7 +119,6 @@ if TYPE_CHECKING:
         insertResponse: pyqtSignal
         node_preview = _window().node_preview
         session_manager: SessionList | None
-        session_store = _window().session_store
         title_edit = _window().title_edit
 
         # AttachmentInputMixin

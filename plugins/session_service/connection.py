@@ -430,6 +430,7 @@ class SessionViews:
                 "workspace_team_scope", "create_session", "select", "session_todos", "sync_startup_workdir",
                 "apply_shared_project",
                 "start_team_navigation", "leave_team_navigation", "team_template_action",
+                "composer_history", "cleanup_subagent_history",
             )
 
             def complete(reply):
@@ -579,6 +580,12 @@ class SessionViews:
                 return False
             if sessions[index].session_id != expected:
                 return False
+        if name == "query_composer_history":
+            (settled,) = args
+            return self._request("state", token, "composer_history", (), {}, settled=settled)
+        if name == "submit_subagent_history_cleanup":
+            (settled,) = args
+            return self._request("command", token, "cleanup_subagent_history", (), {}, settled=settled)
         if name == "query_history_pinned":
             settled, sid = args
             return self._request("state", token, "is_session_pinned", (sid,), {}, settled=settled)

@@ -455,7 +455,7 @@ class ModelSelectionMixin(ConversationHost):
         """各窗口共用模块级目录。若后台仍在加载，订阅同一轮结果，不额外持有旧目录。"""
         from weakref import ref
 
-        from ...dependencies import model_catalog
+        from ...dependencies import editor_settings
 
         window = ref(self)
 
@@ -467,13 +467,7 @@ class ModelSelectionMixin(ConversationHost):
                 except RuntimeError:
                     pass  # Qt 窗口已销毁
 
-        if model_catalog.join_pending_refresh(_on_done):
-            return
-        cached = model_catalog.get_dynamic_models()
-        if cached.provider_models or cached.model_capabilities:
-            self._models_dev_ready.emit(cached)
-            return
-        model_catalog.refresh_dynamic_models_async(on_done=_on_done, join_if_busy=True)
+        editor_settings.refresh_catalog(_on_done, prefer_cached=True)
 
     def _on_add_provider_from_card(self):
         """从模型选择浮层点击「新建供应商」 - 直达设置 › 供应商 › 供应商墙"""

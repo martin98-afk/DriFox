@@ -257,7 +257,8 @@ if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
 
 
-def test_delayed_initial_history_does_not_block_send_or_overwrite_new_input(monkeypatch):
+@pytest.mark.parametrize("send_before_initial_read", [False, True])
+def test_delayed_initial_history_does_not_block_send_or_overwrite_new_input(monkeypatch, send_before_initial_read):
     from types import SimpleNamespace
     from unittest.mock import Mock
     from threading import Lock
@@ -272,9 +273,11 @@ def test_delayed_initial_history_does_not_block_send_or_overwrite_new_input(monk
     mixin = module.AttachmentInputMixin
     host = SimpleNamespace(session_store=store, input_area=SimpleNamespace(load_history=Mock()),
                            _merge_input_history_cache=mixin._merge_input_history_cache)
-    mixin._load_input_history(host)
-    assert len(reads) == 1 and host._input_history_cache == []
+    if not send_before_initial_read:
+        mixin._load_input_history(host)
+        assert len(reads) == 1 and host._input_history_cache == []
     mixin._record_input_history(host, "新输入", [])
+    assert len(reads) == 1
     reads[0]([{"text": "旧输入", "attachments": []}], None)
     assert [row["text"] for row in host._input_history_cache] == ["新输入", "旧输入"]
     store.get_input_history.assert_not_called()

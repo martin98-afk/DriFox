@@ -57,6 +57,7 @@ def register(services):
         "restore_frontend_selection",
         "frontend_model_options",
         "frontend_selector_projection",
+        "approval_model_tree",
     )
     publish_module(
         "provider_models",
@@ -101,6 +102,11 @@ def register(services):
         "switched_models",
         "merge_fetched_models",
         "failed_fetch_status",
+        "catalog_status",
+        "refresh_catalog",
+        "start_provider_refresh",
+        "stop_provider_refresh",
+        "subscribe_provider_refresh",
     )
     publish_module(
         "model_discovery",

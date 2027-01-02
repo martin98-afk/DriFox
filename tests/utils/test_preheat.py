@@ -13,16 +13,15 @@ def test_preheat_idempotent_and_warms_targets(qapp, tmp_path, monkeypatch):
     """preheat_process_level：幂等（二次调用直接返回）且预热目标全部落地
 
     [T7 H1] tools 全量注册已移出 preheat（DeferredTaskQueue 延迟执行），
-    预热目标只剩 SessionStore/StorageRegistry 两项。
+    预热目标只剩后端会话存储就绪。
     """
     import plugins.qt_frontend.utils.preheat as preheat
 
     # 隔离：单例计数器复位（import 后首测态）
     monkeypatch.setattr(preheat, "_done", False, raising=False)
 
-    calls = {"session_store": 0, "session_storage": 0}
+    calls = {"session_store": 0}
     real_store = preheat._preheat_session_store
-    real_storage = preheat._preheat_session_storage
 
     def wrap(key, real):
         def inner():
@@ -32,19 +31,18 @@ def test_preheat_idempotent_and_warms_targets(qapp, tmp_path, monkeypatch):
         return inner
 
     monkeypatch.setattr(preheat, "_preheat_session_store", wrap("session_store", real_store))
-    monkeypatch.setattr(preheat, "_preheat_session_storage", wrap("session_storage", real_storage))
 
     t0 = time.perf_counter()
     preheat.preheat_process_level()
     first_ms = (time.perf_counter() - t0) * 1000
 
     # 预热目标全部触达（且不含 tools 项：进程内无 _preheat_tools 属性）
-    assert calls == {"session_store": 1, "session_storage": 1}
+    assert calls == {"session_store": 1}
     assert not hasattr(preheat, "_preheat_tools"), "tools 注册不应在 preheat 关键路径"
 
     # 幂等：二次调用直接返回（内部不再触达预热项）
     preheat.preheat_process_level()
-    assert calls == {"session_store": 1, "session_storage": 1}, "二次调用重复预热"
+    assert calls == {"session_store": 1}, "二次调用重复预热"
 
     assert first_ms < 3000, f"预热耗时 {first_ms:.0f}ms 异常（预热过重反噬风险）"
 

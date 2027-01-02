@@ -104,6 +104,13 @@ class AttachmentInputMixin:
     _attach_container: QWidget
     _attach_layout: QLayout
 
+    def _composer_history_port(self):
+        backend = getattr(self, "backend", None)
+        if callable(getattr(backend, "get_input_history_async", None)):
+            return backend
+        # Preserve compatibility for embedded hosts and isolated unit fixtures.
+        return getattr(self, "session_store", None)
+
     def _load_input_history(self, retry: int = 0):
         """从数据库加载输入历史到输入框
 
@@ -111,7 +118,7 @@ class AttachmentInputMixin:
         不把失败当空历史吞掉（启动瞬时故障后上下键历史为空，直至用户发消息
         才恢复）。至多重试 2 次，发送路径 _record_input_history 的重拉天然兜底。
         """
-        store = getattr(self, "session_store", None)
+        store = AttachmentInputMixin._composer_history_port(self)
         if not store or getattr(self, "_is_destroyed", False):
             return
         cache = getattr(self, "_input_history_cache", None)
@@ -153,7 +160,7 @@ class AttachmentInputMixin:
                 if self.__dict__.get("_input_history_read_pending") is not token:
                     return
                 self._input_history_read_pending = None
-                if getattr(self, "session_store", None) is not store:
+                if AttachmentInputMixin._composer_history_port(self) is not store:
                     return
                 if not getattr(self, "_input_history_unseeded", False):
                     if cache is None or getattr(self, "_input_history_cache", None) is not cache:
@@ -207,24 +214,31 @@ class AttachmentInputMixin:
         - UI 缓存由内存镜像维护（_merge_input_history_cache，与存储层
           相邻去重/最新在前/50 条上限同口径），即时更新零等待
         - 后台线程按实例串行提交输入记录，由后端写入
-        - 镜像未就绪（启动加载失败/未完成）时本次回退原同步路径并回填
-          镜像，语义与旧实现一致，下次发送起零 SQL
+        - 镜像未就绪时远端查询异步补种；仅旧本地引擎使用同步兼容路径
         """
         try:
             cache = getattr(self, "_input_history_cache", None)
-            store = self.session_store if hasattr(self, "session_store") else None
+            store = AttachmentInputMixin._composer_history_port(self)
             if cache is None:
-                # 镜像未就绪：同步查一次回填（原 _load_input_history 失败链路兜底）
                 if not store:
                     return
-                try:
-                    history = store.get_input_history()
-                except Exception as exc:
-                    logger.warning(f"[InputHistory] 暂时无法补读历史: {exc}")
-                    history = None
-                # 读取故障不能阻止新输入进入镜像及后台写队列。
-                self._input_history_unseeded = history is None
-                cache = list(history or [])
+                if callable(getattr(store, "get_input_history_async", None)):
+                    # 首次输入不等待远端读取。回调合并届时的最新镜像，
+                    # 旧结果不能覆盖等待期间的输入或阻塞键盘交互。
+                    AttachmentInputMixin._load_input_history(self)
+                    cache = getattr(self, "_input_history_cache", None)
+                    if cache is None:
+                        self._input_history_unseeded = True
+                        cache = []
+                else:
+                    # 仅旧本地引擎兼容同步读取。
+                    try:
+                        history = store.get_input_history()
+                    except Exception as exc:
+                        logger.warning(f"[InputHistory] 暂时无法补读历史: {exc}")
+                        history = None
+                    self._input_history_unseeded = history is None
+                    cache = list(history or [])
             refs = []
             text = _history_text(text)
             if isinstance(getattr(self.input_area, "_session_refs", None), list):

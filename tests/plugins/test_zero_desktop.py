@@ -329,6 +329,15 @@ def test_qt_only_declares_scoped_desktop_queries_and_actions():
             "service.runtime_service:register_executor",
             "service.runtime_service:remove_executors",
             "service.tool_service:lsp_manager",
+            "service.model_service:transport_choices",
+            "service.model_service:model_catalog",
+            "service.model_service:model_meta",
+            "service.model_service:model_refresh",
+            "service.extension_host:component_items",
+            "service.session_storage:queries",
+            "service.tool_service:schemas",
+            "service.tool_service:tool_names",
+            "service.tool_service:tool_metadata",
         }
     )
     assert {
@@ -339,7 +348,8 @@ def test_qt_only_declares_scoped_desktop_queries_and_actions():
         "service.extension_host:mcp_sources",
         "service.model_service:provider_catalog",
         "service.context_service:context_editor",
-        "service.model_service:transport_choices",
+        "service.model_service:editor_settings",
+        "service.foundation:desktop_process",
         "service.tool_service:lsp_settings",
     } <= grants
 

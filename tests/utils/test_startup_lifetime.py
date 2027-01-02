@@ -163,18 +163,16 @@ def test_early_import_retries_once_after_services(qapp, qtbot, monkeypatch, seco
 
 def test_preheat_can_retry_and_skip_already_confirmed_store(monkeypatch):
     store = Mock(side_effect=[OSError(), None])
-    queries = Mock()
     monkeypatch.setattr(preheat, "_preheat_session_store", store)
-    monkeypatch.setattr(preheat, "_preheat_session_storage", queries)
     monkeypatch.setattr(preheat, "_done", False)
     preheat.preheat_process_level()
     assert not preheat._done
     preheat.preheat_process_level()
     preheat.preheat_process_level()
-    assert store.call_count == 2 and queries.call_count == 1
+    assert store.call_count == 2
     preheat._done = False
     preheat.preheat_process_level(store_ready=True)
-    assert store.call_count == queries.call_count == 2
+    assert store.call_count == 2
 
 
 def test_shutdown_inside_batch_cancels_the_remaining_fast_steps(qapp, monkeypatch):
@@ -387,8 +385,14 @@ from drifox_zero import configure
 configure(Path.cwd())
 os.environ["DRIFOX_STARTUP_PROBE"] = "1"
 os.environ["DRIFOX_WATCHDOG"] = "1"
-from plugins.qt_frontend import dependencies
-del dependencies.perf_probe
+# The optional diagnostics probe now belongs to the foundation desktop lifecycle.
+# Simulate an unavailable optional implementation at the new owner, rather than
+# deleting a Qt link which no longer exists.
+from plugins.foundation.infra.telemetry import perf_probe
+def missing_probe(*args, **kwargs):
+    raise ImportError("optional performance probe unavailable")
+perf_probe.start_mem_sampler = missing_probe
+perf_probe.record_span = missing_probe
 from plugins.qt_frontend.utils import main_thread_watchdog
 write = os.write
 def closed(fd, data):

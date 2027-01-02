@@ -69,7 +69,6 @@ def _desktop(restore):
     configure(Path.cwd(), mode="desktop")
     from drifox_zero.process_pool import start_process
     from plugins.qt_frontend.dependencies import (
-        session_queries,
         backend_connect,
         dispatch,
         engine_memory,
@@ -81,7 +80,8 @@ def _desktop(restore):
     from PyQt5.QtWidgets import QApplication
     from plugins.qt_frontend.dispatch import install_dispatcher
     from plugins.qt_frontend.session_client import SessionClient
-    from plugins.qt_frontend.utils.preheat import _preheat_session_store, _preheat_session_storage
+    from plugins.qt_frontend.utils.preheat import _preheat_session_store
+    from plugins.session_storage.connection import engine
     from plugins.integrations.local_service.session_handler import APIHistoryManager, APISessionHandler
     from plugins.session_storage.capabilities.db_guard import PluginDBProxy
     from plugins.storage_backend.store.session_store import SessionStore
@@ -109,16 +109,15 @@ def _desktop(restore):
 
         threading.Thread(target=preheat, daemon=True).start()
         assert dispatch.wait_for(lambda: bool(boot), 12000)
-        _preheat_session_storage()
         desktop = backend_connect()
         clients = [SessionClient(scope, app, transport=desktop) for scope in ("one", "two")]
         for client in clients:
             client.initialize(workdir=str(Path.home()))
         history = clients[0].history_manager
-        engine = clients[1].session_store
+        assert not hasattr(clients[1], "session_store")
         assert history is clients[1].history_manager
         assert engine.is_initialized and prepare_history()
-        engine.schedule_subagent_cleanup(14)
+        clients[1].cleanup_subagent_history()
         with pytest.raises(PermissionError):
             DatabaseManager().connect(str(Path.home() / "sessions.db"))
         assert not any(hasattr(engine, key) for key in ("_db", "store", "session_repo", "save", "execute_sql"))
@@ -145,7 +144,7 @@ def _desktop(restore):
             assert plugin.ensure_schema(["CREATE TABLE IF NOT EXISTS plugin_phase2_notes (text TEXT)"])[0]
             assert plugin.execute_immediate("INSERT INTO plugin_phase2_notes VALUES (?)", ("记录",))[0]
             assert not plugin.execute("SELECT title FROM sessions")[0]
-            assert engine.add_input_history("历史输入")
+            assert clients[1].add_input_history("历史输入", [])
             api = APIHistoryManager(history)
             handler = APISessionHandler(lambda: None)
             created = handler.create_session(title="空接口会话")
@@ -242,7 +241,13 @@ def _desktop(restore):
         data["rows"] = sorted(row["session_id"] for row in history.get_history_list())
         data["project"] = memory.get_project_workspaces("测试")
         data["header"] = history.get_session_header("keep")
-        data["input"] = engine.get_input_history()[0]["text"]
+        composer = []
+        clients[1].get_input_history_async(lambda rows, error: composer.append((rows, error)))
+        assert dispatch.wait_for(lambda: bool(composer), 8000)
+        assert composer[0][1] is None
+        data["input"] = composer[0][0][0]["text"]
+        with pytest.raises(PermissionError):
+            clients[1].load_message_extras("unowned", [0])
         data["notes"] = plugin.query("SELECT text FROM plugin_phase2_notes")
         data["messages"] = history.get_session_messages("keep")
         export = history.frontend_export_record({
@@ -305,7 +310,7 @@ def _desktop(restore):
     with pytest.raises((ConnectionError, PermissionError, RuntimeError, KeyError, OSError)):
         shared_history().delete_history_by_id("keep")
     with pytest.raises((ConnectionError, PermissionError, RuntimeError, KeyError, OSError)):
-        session_queries().get_input_history()
+        engine.get_input_history()
     with pytest.raises((ConnectionError, PermissionError, RuntimeError, KeyError, OSError)):
         browser.query_history()
     data["frontend_access"] = events

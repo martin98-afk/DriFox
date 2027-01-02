@@ -14,7 +14,7 @@ from loguru import logger
 from ....dependencies import dispatch, sandbox, sandbox_config
 from ....utils.design_tokens import Colors, font_size_css
 from ....utils.appearance import get_font_family_css
-from .model_picker import ModelPickerRow, build_model_tree
+from .model_picker import ModelPickerRow
 
 from ....qt.controls import ComboBox, Pivot, RadioButton, SpinBox
 from ....qt.cards import ExpandGroupSettingCard, PushSettingCard, SwitchSettingCard
@@ -695,29 +695,10 @@ class SecurityCenterCard(QWidget):
 
     @staticmethod
     def _load_approval_model_tree() -> list:
-        """审核模型两级下拉的服务商树（provider.list × model.enumerate 内存态）。
+        """审核模型下拉只消费模型域的可见名称投影。"""
+        from ....dependencies import model_selection
 
-        走能力层而非磁盘 SavedProviders：密钥模式下磁盘里的模型名可能尚未落盘，
-        且用户刚加的服务商只在窗口内存态可见。能力层拿不到活跃窗口时（设置
-        弹窗先于会话窗口存在）回退磁盘配置，保证下拉至少能列出已存服务商。
-        """
-        from ....dependencies import model_meta
-
-        directory = model_meta.directory(None)(catalog=True, names_only=True)
-        tree = build_model_tree(lambda: directory["providers"], lambda cid: directory["catalog"].get(cid, []))
-        if tree:
-            return tree
-        from ....dependencies import base_settings
-
-        tree = []
-        for info in (base_settings().llm_saved_providers.value or {}).values():
-            if not isinstance(info, dict):
-                continue
-            display = str(info.get("display_name") or info.get("provider_name") or "").strip()
-            model = str(info.get("模型名称") or "").strip()
-            if display and model:
-                tree.append((display, [(model, False)]))
-        return tree
+        return model_selection.approval_model_tree()
 
     @staticmethod
     def _set_combo_by_data(combo, data):

@@ -20,13 +20,9 @@ SwitchButton 每次打开设置全量销毁重建」。现在的策略：
   不再每次 toggle 都遍历全部插件。
 """
 
-import json
-from typing import Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 
 from loguru import logger
-
-# estimate_tokens 内部有 lru_cache：同一段文本重复估算几乎零成本
-from ....dependencies import base_tokens
 
 from PyQt5 import sip
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
@@ -41,7 +37,6 @@ from ....qt.cards import CardWidget, ExpandSettingCard
 from ....qt.controls import PushButton, SearchLineEdit, SwitchButton, TransparentToolButton
 from ....utils.app_icon import AppIcon
 
-from ....dependencies import component_items
 from drifox_zero.kernel import COMPONENT_ORDER
 from .expand_height_mixin import DynamicHeightExpandCardMixin
 from ....utils.design_tokens import Colors, SwitchStyles, font_size_css, scale_font_size, set_style_sheet_if_changed
@@ -137,36 +132,10 @@ def invalidate_token_cache() -> None:
 
 
 def _tool_counts(plugin_names: set[str]) -> dict[str, tuple[int, int, int]]:
-    """同一批统计共享注册表和投影，只保存计数，不持有工具对象或 schema。"""
-    from ....dependencies import schemas as _schemas_service
+    """设置页仅消费工具域的 token/注册数量投影。"""
     from ....dependencies import tools_registry
 
-    _schemas_service.ensure_plugin_tools_loaded()
-    entries = tools_registry().list()
-    names_by_source = {f"plugin:{name}": set() for name in plugin_names}
-    for entry in entries:
-        names = names_by_source.get(entry.source)
-        if names is not None:
-            names.add(entry.name)
-    schemas = _schemas_service.compact_tool_schemas([entry.schema for entry in entries])
-    wanted = set().union(*names_by_source.values())
-    counts = {}
-    for schema in schemas:
-        name = schema["function"]["name"]
-        if name in wanted:
-            tokens, visible = counts.get(name, (0, 0))
-            size = base_tokens.estimate_tokens(json.dumps(schema, ensure_ascii=False, sort_keys=True))
-            counts[name] = tokens + size, visible + 1
-    results = {}
-    for plugin in plugin_names:
-        names = names_by_source[f"plugin:{plugin}"]
-        tokens = visible = 0
-        for name in names:
-            size, count = counts.get(name, (0, 0))
-            tokens += size
-            visible += count
-        results[plugin] = tokens, len(names), visible
-    return results
+    return tools_registry().plugin_usage(plugin_names)
 
 
 def _estimate_tools_tokens(plugin_name: str) -> tuple:
@@ -212,13 +181,17 @@ def estimate_component_tokens(plugin_name: str, component: str) -> tuple:
     return result
 
 
+def _supports_items(component):
+    from ....dependencies import component_switches
+    return component_switches.supports_items(component)
+
+
 def _component_display_name(component: str) -> str:
     """组件显示名：中文映射优先，未知组件回退原名"""
     return _COMPONENT_CN.get(component, component)
 
 
 def _order_key(comp: str) -> int:
-    """组件排序键：按 COMPONENT_ORDER，未知组件排最后"""
     try:
         return COMPONENT_ORDER.index(comp)
     except ValueError:
@@ -254,7 +227,7 @@ class ItemRow(QWidget):
 
     toggled = pyqtSignal(str, bool)  # (item_id, enabled)
 
-    def __init__(self, item: component_items.ComponentItem, enabled: bool, parent=None):
+    def __init__(self, item: Any, enabled: bool, parent=None):
         super().__init__(parent)
         self._item_id = item.id
         self._match_text = _item_text(item)
@@ -379,10 +352,10 @@ class ComponentRow(CardWidget):
         self._items_widget.setVisible(False)
         outer.addWidget(self._items_widget)
 
-        self._expand_btn.setVisible(component_items.supports_items(component))
+        self._expand_btn.setVisible(_supports_items(component))
         self._building = False
         # 整行可点：设置手型光标提示可交互（仅对支持细项的组件）
-        if component_items.supports_items(component):
+        if _supports_items(component):
             self.setCursor(Qt.PointingHandCursor)
 
     # ── 整行点击展开 / 折叠 ──
@@ -399,7 +372,7 @@ class ComponentRow(CardWidget):
 
     def mouseReleaseEvent(self, e):
         """点击卡片任意位置切换细项展开（开关与展开按钮除外）"""
-        if e.button() == Qt.LeftButton and component_items.supports_items(self._component) and not self._side_effect_only:
+        if e.button() == Qt.LeftButton and _supports_items(self._component) and not self._side_effect_only:
             if not self._hit_interactive_child(e.pos()):
                 self._expand_btn.setChecked(not self._expand_btn.isChecked())
         super().mouseReleaseEvent(e)
@@ -445,7 +418,7 @@ class ComponentRow(CardWidget):
         """
         self._items_stale = True
 
-    def load_items(self, items: List[component_items.ComponentItem], enabled_fn) -> None:
+    def load_items(self, items: List[Any], enabled_fn) -> None:
         """搜索输入连续命中相同细项时保留控件，清单变更时仍重新构建。"""
         self._items_stale = False
         snapshot = tuple(items)
@@ -490,7 +463,7 @@ class ComponentRow(CardWidget):
             self._item_rows[it.id] = row
         self._items_loaded = True
 
-    def reload_items(self, items: List[component_items.ComponentItem], enabled_fn) -> None:
+    def reload_items(self, items: List[Any], enabled_fn) -> None:
         """整类开关后同步所有细项状态，再由调用方恢复搜索过滤。"""
         self.load_items(items, enabled_fn)
         self.set_all_items_visible()
@@ -563,12 +536,12 @@ class ComponentRow(CardWidget):
             return
         self._side_effect_only = side_effect_only
         self.switch.setVisible(not side_effect_only)
-        self._expand_btn.setVisible(not side_effect_only and component_items.supports_items(self._component))
+        self._expand_btn.setVisible(not side_effect_only and _supports_items(self._component))
         self._token_label.setToolTip(_SIDE_EFFECT_ONLY_TIP if side_effect_only else "")
         self._render_tokens()
         if side_effect_only:
             self.setCursor(Qt.ArrowCursor)
-        elif component_items.supports_items(self._component):
+        elif _supports_items(self._component):
             self.setCursor(Qt.PointingHandCursor)
         else:
             self.setCursor(Qt.ArrowCursor)
@@ -668,12 +641,12 @@ class PluginSectionWidget(QWidget):
     def component_row(self, component: str) -> Optional[ComponentRow]:
         return self._rows.get(component)
 
-    def load_component_items(self, component: str, items: List[component_items.ComponentItem], enabled_fn):
+    def load_component_items(self, component: str, items: List[Any], enabled_fn):
         row = self.component_row(component)
         if row is not None:
             row.load_items(items, enabled_fn)
 
-    def reload_component_items(self, component: str, items: List[component_items.ComponentItem], enabled_fn):
+    def reload_component_items(self, component: str, items: List[Any], enabled_fn):
         """重建细项行；只对已展开的组件做（未展开时构建几十行纯属浪费）"""
         row = self.component_row(component)
         if row is not None and row.is_expanded:
@@ -780,17 +753,7 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
 
         只保留本卡负责的组件（self._components）；一个都不含的插件不出现。
         """
-        pm = self._pm()
-        plugins = sorted(pm.get_enabled_plugins(), key=lambda p: (not p.is_system, p.name.lower()))
-        entries = []
-        for plugin in plugins:
-            comps = [c for c, v in plugin.components.items() if v and c in self._components]
-            if not comps:
-                continue
-            entries.append(
-                (plugin.name, plugin.is_system, plugin.description or "", tuple(sorted(comps, key=_order_key)))
-            )
-        return entries
+        return self._pm().component_entries(self._components)
 
     def _signature(self, entries=None) -> tuple:
         """复用本轮清单和不可变禁用集，显示来源和描述变更同样需要刷新。"""
@@ -821,17 +784,9 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         kw = keyword.lower()
         visible: List[tuple] = []
         item_hits: Dict[str, Dict[str, Set[str]]] = {}
-        # 只有关键词足够长才做细项匹配（否则命中过多且要付索引构建成本）
-        index = component_items.build_item_index() if len(kw) >= _ITEM_SEARCH_MIN_LEN else {}
-        disabled = {}
-        if len(kw) >= _ITEM_SEARCH_MIN_LEN:
-            # 被停用的工具不会注册，用户仍能通过稳定名称找到并重新打开它。
-            for key in self._sig[1] if self._sig else ():
-                if not isinstance(key, str):
-                    continue
-                parts = key.split(":", 2)
-                if len(parts) == 3 and kw in parts[2].lower():
-                    disabled.setdefault((parts[0], parts[1]), set()).add(parts[2])
+        index = self._pm().component_item_hits(
+            kw, self._components, self._sig[1] if self._sig else ()
+        ) if len(kw) >= _ITEM_SEARCH_MIN_LEN else {}
 
         for entry in self._entries:
             name, _is_system, desc, comps = entry
@@ -847,8 +802,7 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
                     matched.append(comp)
                     continue
                 # 细项命中
-                ids = {it.id for it in index.get(name, {}).get(comp, ()) if kw in _item_text(it)}
-                ids.update(disabled.get((name, comp), ()))
+                ids = index.get(name, {}).get(comp, set())
                 if ids:
                     matched.append(comp)
                     hits[comp] = ids
@@ -880,7 +834,7 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         self._token += 1
         if force or signature != self._sig:
             if self._sig is not None:
-                component_items.invalidate_item_index()
+                self._pm().invalidate_item_index()
                 invalidate_token_cache()
             old = {entry[0]: entry for entry in self._entries}
             current = {entry[0]: entry for entry in entries}
@@ -1019,27 +973,9 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             elif row.is_expanded and row.is_stale:
                 self._ensure_items_loaded(section, name, comp, pm)
 
-    def _component_items(self, plugin_name: str, component: str) -> List[component_items.ComponentItem]:
-        """细项列表 + 被单独停用而枚举不到的那些项
-
-        ⚠️ 后半段不能漏：工具的细项过滤发生在**注册期**（plugin_tool_loader 在
-        register 时就跳过被停用的），被停用的工具根本不进 registry，自然也枚举
-        不到。不把配置里记录的停用项补回来的话，用户关掉某个工具后它就从列表
-        里蒸发了——想再打开只能手改配置文件。
-        """
-
-        items = list(component_items.list_component_items(plugin_name, component))
-        try:
-            disabled = self._pm().disabled_items(plugin_name, component)
-        except Exception:
-            disabled = []
-        if disabled:
-            have = {it.id for it in items}
-            for name in disabled:
-                if name not in have:
-                    items.append(component_items.ComponentItem(id=name))
-            items.sort(key=lambda it: it.id)
-        return items
+    def _component_items(self, plugin_name: str, component: str) -> List[Any]:
+        """宿主清单已包含稳定的禁用条目，Qt 只负责挂载行。"""
+        return self._pm().visible_component_items(plugin_name, component)
 
     def _ensure_items_loaded(self, section: PluginSectionWidget, plugin_name: str, component: str, pm):
         """现枚举细项并构建行（首次展开时调用）"""
@@ -1159,9 +1095,8 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             from ....dependencies import ui_control
 
             pm = self._pm()
-            if pm.is_component_enabled(plugin_name, component) == enabled:
+            if not pm.apply_component_toggle(plugin_name, component, enabled):
                 return  # 幂等（重建后的陈旧信号）
-            pm.set_component_enabled(plugin_name, component, enabled)
             # 停用后该组件不再进 prompt，token 汇总要跟着变
             tokens = estimate_component_tokens(plugin_name, component)[0]
             self._tokens += tokens if enabled else -tokens
@@ -1200,20 +1135,16 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             from ....dependencies import ui_control
 
             pm = self._pm()
-            if pm.is_item_enabled(plugin_name, component, item_id) == enabled:
+            changed, enabling_parent = pm.apply_item_toggle(plugin_name, component, item_id, enabled)
+            if not changed:
                 return  # 幂等
-            # 组件整类停用时打开细项 → 连带开启组件。用户点了开关就是想用；
-            # 否则这次开启要等组件手动打开后才生效，表现为「开了没反应」。
-            enabling_parent = enabled and not pm.is_component_enabled(plugin_name, component)
             if enabling_parent:
-                pm.set_component_enabled(plugin_name, component, True)
                 self._component_off -= 1
                 section = self._pool.get(plugin_name)
                 if section is not None:
                     row = section.component_row(component)
                     if row is not None:
                         row.set_checked_silent(True)
-            pm.set_item_enabled(plugin_name, component, item_id, enabled)
             self._sig = self._signature()
             self._refresh_summary_text()
             # 连带开启整类时，热重载后要恢复其他细项的真实状态。
@@ -1254,7 +1185,7 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         finally:
             QApplication.restoreOverrideCursor()
             # 重载后工具/智能体集合可能变了，两套缓存都要失效
-            component_items.invalidate_item_index()
+            self._pm().invalidate_item_index()
             invalidate_token_cache()
             if not sip.isdeleted(self):
                 self._refresh_after_reload(rebuild_items)
