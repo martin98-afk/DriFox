@@ -120,7 +120,7 @@ def show_routes(page):
         current = "auto" if svc.tunnel.automatic is True else svc.tunnel.route
     elif lan:
         current = "lan"
-    elif running and page._fixed_url:
+    elif running and page._fixed_url and page._connection_mode in (None, "custom"):
         current = "custom"
 
     if page._mode != "locked":

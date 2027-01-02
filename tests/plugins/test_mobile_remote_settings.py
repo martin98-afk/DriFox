@@ -103,7 +103,9 @@ def test_mobile_settings_tab_one_click_and_pairing(ui, monkeypatch):
     package = importlib.import_module("plugins.mobile-remote.ui")
     manifest = json.loads((ROOT / "mobile-remote/.drifox-plugin/plugin.json").read_text())
     assert "config_schema" not in manifest
-    assert set(manifest["config_keys"]) == {"enabled", "port", "lan_access", "public_url", "poll_ms", "file_roots"}
+    assert set(manifest["config_keys"]) == {
+        "enabled", "auto_start", "connection_mode", "port", "lan_access", "public_url", "poll_ms", "file_roots"
+    }
     service = MagicMock()
     service.config.return_value = dict(port=8766, poll_ms=200, enabled=False, lan_access=False, public_url="")
     service.running.return_value = False
@@ -129,6 +131,7 @@ def test_mobile_settings_tab_one_click_and_pairing(ui, monkeypatch):
     monkeypatch.setattr(package, "get_service", lambda: service)
     monkeypatch.setattr(package, "_stop_previous", lambda: None)
     monkeypatch.setattr(package, "apply_config", apply)
+    monkeypatch.setattr(package, "_boot", booted.set)
     registry = UIPluginRegistry()
     monkeypatch.setattr(package, "RemoteService", lambda *args: service)
     from plugins.qt_frontend.capabilities.ui_entry import UIEntry
@@ -151,7 +154,12 @@ def test_mobile_settings_tab_one_click_and_pairing(ui, monkeypatch):
     )
     QTest.mouseClick(page._tunnel_btn, Qt.LeftButton)
     wait_until(lambda: not page._applying)
-    service.write_fields.assert_called_once_with({"enabled": True, "lan_access": False})
+    service.write_fields.assert_called_once_with({"enabled": True, "lan_access": False, "connection_mode": "auto"})
+    assert not page._auto_start.isChecked()
+    page._auto_start.click()
+    service.write_fields.assert_called_with({"auto_start": True})
+    assert page._auto_start.isChecked()
+    service.open_tunnel.assert_called_once_with("auto")
     service.open_tunnel.assert_called_once_with("auto")
     service.tunnel.snapshot.return_value = (True, "", "正在验证公网地址")
     page._refresh()
@@ -198,7 +206,7 @@ def test_mobile_settings_tab_one_click_and_pairing(ui, monkeypatch):
     assert page._lan_btn.isVisible() and page._cancel.isVisible()
     QTest.mouseClick(page._lan_btn, Qt.LeftButton)
     wait_until(lambda: page._address == service.urls.return_value[0])
-    assert service.write_fields.call_args.args[0] == {"enabled": True, "lan_access": True}
+    assert service.write_fields.call_args.args[0] == {"enabled": True, "lan_access": True, "connection_mode": "lan"}
     service.auth.pair_code.assert_called_with(renew=True, lan=True)
     service.auth.current_invite.return_value = ("123456", 210)
     page._refresh()
@@ -223,7 +231,7 @@ def test_mobile_settings_tab_one_click_and_pairing(ui, monkeypatch):
     page._auto_btn.click()
     wait_until(lambda: not page._applying)
     service.open_tunnel.assert_called_once_with("auto")
-    assert service.write_fields.call_args.args[0] == {"enabled": True, "lan_access": False}
+    assert service.write_fields.call_args.args[0] == {"enabled": True, "lan_access": False, "connection_mode": "auto"}
     for route in ("serve", "funnel"):
         choose("Tailscale " + route.title())
         wait_until(lambda: not page._applying)
@@ -236,7 +244,7 @@ def test_mobile_settings_tab_one_click_and_pairing(ui, monkeypatch):
     service.tunnel.installed.return_value = False
     choose("自动选择")
     wait_until(lambda: not page._applying)
-    assert service.write_fields.call_args.args[0] == {"enabled": True, "lan_access": False}
+    assert service.write_fields.call_args.args[0] == {"enabled": True, "lan_access": False, "connection_mode": "auto"}
     assert not page._install.isVisible()
     service.open_tunnel.assert_called_with("auto")
     service.tunnel.snapshot.return_value = (True, "", "正在下载 Tailscale · 62%")

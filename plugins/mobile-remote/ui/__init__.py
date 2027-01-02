@@ -6,7 +6,7 @@ import builtins
 import logging
 import threading
 
-from .core.service import RemoteService
+from .core.service import RemoteService, TUNNEL_MODES
 
 logger = logging.getLogger(__name__)
 PLUGIN_NAME = "mobile-remote"
@@ -46,10 +46,13 @@ def apply_config():
         return _apply_config()
 
 
-def _apply_config() -> tuple[bool, str]:
+def _apply_config(*, startup=False) -> tuple[bool, str]:
     """按当前配置启停服务；仅监听地址或端口变化时重启。"""
     svc = get_service()
     cfg = svc.config()
+    if startup:
+        if not cfg.get("auto_start") or not cfg["enabled"] or svc.auth.pairing_mode() == "locked":
+            return True, "未自动开启"
     if not cfg["enabled"]:
         if svc.running():
             svc.stop()
@@ -57,14 +60,18 @@ def _apply_config() -> tuple[bool, str]:
             return True, "服务已停止"
         return True, "未启用"
 
+    mode = cfg.get("connection_mode", "local")
+    lan = mode == "lan" if startup else cfg["lan_access"]
     if svc.running():
-        same = svc.port == cfg["port"] and (svc.host == "0.0.0.0") == cfg["lan_access"]
+        same = (svc.port == cfg["port"] or cfg.get("auto_port")) and (svc.host == "0.0.0.0") == lan
         if same:
             svc.poll_ms = max(100, min(3000, cfg["poll_ms"]))
             return True, "服务运行中"
         svc.stop()
 
-    ok, message = svc.start(cfg["port"], cfg["lan_access"], cfg["poll_ms"], auto_port=cfg.get("auto_port", False))
+    ok, message = svc.start(cfg["port"], lan, cfg["poll_ms"], auto_port=cfg.get("auto_port", False))
+    if ok and startup and mode in TUNNEL_MODES and svc.tunnel.installed():
+        svc.open_tunnel(mode)
     logger.info(f"[{PLUGIN_NAME}] 启动服务: {message}")
     return ok, message
 
@@ -98,7 +105,8 @@ def register_ui(registry):
 
 def _boot():
     try:
-        apply_config()
+        with _apply_lock:
+            _apply_config(startup=True)
     except Exception as exc:
         if _service is not None:
             logger.warning(f"[{PLUGIN_NAME}] 初始化远程连接失败: {exc}")

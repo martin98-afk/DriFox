@@ -154,6 +154,46 @@ def test_os_login_does_not_change_existing_dns_routes(monkeypatch):
     assert auth in reported
 
 
+def test_startup_only_restores_explicitly_enabled_route(monkeypatch):
+    from unittest.mock import Mock
+
+    package = importlib.import_module("plugins.mobile-remote.ui")
+    svc = Mock()
+    svc.start.return_value = (True, "started")
+    svc.auth.pairing_mode.return_value = "once"
+    svc.tunnel.installed.return_value = True
+    monkeypatch.setattr(package, "_service", svc)
+    config = dict(enabled=True, auto_start=False, connection_mode="funnel", port=8766,
+                  lan_access=False, poll_ms=200, auto_port=False, public_url="")
+    svc.config.return_value = config
+    svc.running.return_value = False
+    package._boot()
+    svc.start.assert_not_called()
+    svc.open_tunnel.assert_not_called()
+    config.update(auto_start=True, enabled=False)
+    package._boot()
+    svc.start.assert_not_called()
+    config["enabled"] = True
+    svc.auth.pairing_mode.return_value = "locked"
+    package._boot()
+    svc.start.assert_not_called()
+    svc.auth.pairing_mode.return_value = "once"
+    for mode in ("auto", "serve", "funnel", "lan", "custom", "local"):
+        svc.reset_mock()
+        config.update(connection_mode=mode, lan_access=mode == "lan")
+        package._boot()
+        svc.start.assert_called_once_with(8766, mode == "lan", 200, auto_port=False)
+        if mode in ("auto", "serve", "funnel"):
+            svc.open_tunnel.assert_called_once_with(mode)
+        else:
+            svc.open_tunnel.assert_not_called()
+    svc.reset_mock()
+    config.update(connection_mode="serve")
+    svc.tunnel.installed.return_value = False
+    package._boot()
+    svc.open_tunnel.assert_not_called()
+
+
 def test_new_profile_port_conflict_keeps_custom_bindings(monkeypatch):
     svc = service.RemoteService()
     busy = OSError(errno.EADDRINUSE, "占用")

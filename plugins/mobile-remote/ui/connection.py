@@ -35,7 +35,7 @@ def render_connection(page, svc, running, opened, url, progress, devices):
     waiting = opened and not url
     working = page._applying
     lan = running and svc.host == "0.0.0.0"
-    custom = page._fixed_url if running else ""
+    custom = page._fixed_url if running and page._connection_mode in (None, "custom") else ""
     using_lan = lan and not opened
     fixed = page._mode == "fixed" and not using_lan
     base = "" if waiting or working or locked else url or (page._local_url if using_lan else custom)

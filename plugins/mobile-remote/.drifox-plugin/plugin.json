@@ -57,6 +57,8 @@
   },
   "config_keys": [
     "enabled",
+    "auto_start",
+    "connection_mode",
     "port",
     "lan_access",
     "public_url",

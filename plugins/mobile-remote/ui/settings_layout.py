@@ -3,6 +3,7 @@
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
     QBoxLayout,
+    QCheckBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -105,10 +106,14 @@ def build_page(page):
     header.addWidget(page._switch)
     main.addLayout(header)
     _build_hero(page, main)
+    page._auto_start = QCheckBox("随 DriFox 启动，恢复上次连接方式")
+    page._auto_start.setToolTip("连接一次后，重启 DriFox 会恢复你选过的线路。自动选择可能开启公网；停止服务会关闭自动开启。")
+    page._auto_start.toggled.connect(page._toggle_auto_start)
+    main.addWidget(page._auto_start)
     page._status = label(kind="error")
     main.addWidget(page._status)
     page._stop_box, stop = box(QHBoxLayout)
-    stop.addWidget(label("停止服务将断开所有设备，下次使用需要重新配对。", "error"), 1)
+    stop.addWidget(label("停止服务后不会随软件启动，设备下次需要重新配对。", "error"), 1)
     stop.addWidget(button("取消", page._stop_box.hide))
     page._stop_btn = button("停止并断开", page._stop_service, "danger")
     stop.addWidget(page._stop_btn)

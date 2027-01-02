@@ -25,6 +25,8 @@ from .httpd import EventHub, build_server
 from .live import LiveOutput
 
 PLUGIN_NAME = "mobile-remote"
+TUNNEL_MODES = ("auto", "serve", "funnel")
+CONNECTION_MODES = (*TUNNEL_MODES, "lan", "custom", "local")
 DEFAULT_PORT = 8766
 DEFAULT_POLL_MS = 200
 WINDOW_REFRESH_S = 2.0
@@ -107,7 +109,12 @@ class RemoteService:
             values = {}
         if not isinstance(values, dict):
             values = {}
+        mode = values.get("connection_mode")
+        if mode not in CONNECTION_MODES:
+            mode = "lan" if values.get("lan_access") else "custom" if values.get("public_url") else "local"
         return {
+            "auto_start": values.get("auto_start") is True,
+            "connection_mode": mode,
             "file_roots": values.get("file_roots", []),
             "enabled": bool(values.get("enabled", False)),
             "port": int(values.get("port") or self._default_port),

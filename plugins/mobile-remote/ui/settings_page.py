@@ -1,4 +1,4 @@
-"""远程对话一级设置页。只在明确点击时开放网络或生成下一份邀请。"""
+"""远程对话设置页：手动选择网络，或明确允许启动时恢复。"""
 
 from __future__ import annotations
 
@@ -47,8 +47,12 @@ class MobileRemoteSettingsPage(QScrollArea, DeviceActions, ShareActions):
         self._last_route = ""
         self._has_tailscale = self._service.tunnel.installed() is not False
         cfg = self._service.config()
+        self._connection_mode = cfg.get("connection_mode")
         self._baseline = cfg["port"], cfg["poll_ms"], cfg["public_url"]
         build_page(self)
+        self._auto_start.blockSignals(True)
+        self._auto_start.setChecked(cfg.get("auto_start", False))
+        self._auto_start.blockSignals(False)
         self._applied.connect(self._on_applied)
         self._found.connect(self._on_found)
         self._discard_changes()
@@ -224,16 +228,32 @@ class MobileRemoteSettingsPage(QScrollArea, DeviceActions, ShareActions):
         self._local_url = url
         self._refresh()
 
+    def _toggle_auto_start(self, enabled):
+        if not self._service.write_fields({"auto_start": enabled}):
+            previous = self._auto_start.blockSignals(True)
+            self._auto_start.setChecked(not enabled)
+            self._auto_start.blockSignals(previous)
+            self._error = "未能保存自动开启设置。"
+        else:
+            self._error = ""
+        self._refresh()
+
     def _connect(self, route):
         if route != "local" and self._mode == "locked":
             return
         if route == "preferred":
-            route = "custom" if self._fixed_url else self._last_route or "auto"
+            previous = self._service.config().get("connection_mode")
+            if previous in ("auto", "serve", "funnel"):
+                route = previous
+            elif previous == "lan" and not self._service.running():
+                route = "lan"
+            else:
+                route = "custom" if self._fixed_url else self._last_route or "auto"
         self._has_tailscale = self._service.tunnel.installed() is not False
         self._allow_browser = route in ("auto", "serve", "funnel")
         self._last_route = route if self._allow_browser else ""
         self._launched.clear()
-        self._apply({"enabled": True, "lan_access": route == "lan"}, route)
+        self._apply({"enabled": True, "lan_access": route == "lan", "connection_mode": route}, route)
 
     def _end_access(self):
         if self._service.tunnel.snapshot()[0]:
@@ -260,10 +280,10 @@ class MobileRemoteSettingsPage(QScrollArea, DeviceActions, ShareActions):
     def _close_tunnel(self):
         self._allow_browser = False
         self._last_route = ""
-        self._apply({}, "close")
+        self._apply({"connection_mode": "local"}, "close")
 
     def _stop_service(self):
-        self._apply({"enabled": False}, "stop")
+        self._apply({"enabled": False, "auto_start": False}, "stop")
 
     def _apply(self, changes, action):
         if self._applying:
@@ -274,6 +294,12 @@ class MobileRemoteSettingsPage(QScrollArea, DeviceActions, ShareActions):
                 self._draft.setText(self._error)
             self._refresh()
             return
+        if "connection_mode" in changes:
+            self._connection_mode = changes["connection_mode"]
+        if "auto_start" in changes:
+            previous = self._auto_start.blockSignals(True)
+            self._auto_start.setChecked(changes["auto_start"])
+            self._auto_start.blockSignals(previous)
         if action == "save":
             self._baseline = changes["port"], changes["poll_ms"], changes["public_url"]
             self._discard_changes()
@@ -306,7 +332,7 @@ class MobileRemoteSettingsPage(QScrollArea, DeviceActions, ShareActions):
 
     def _set_applying(self, busy):
         self._applying = busy
-        for widget in (self._switch, self._security_btn, self._reset_btn, self._advanced, self._devices_box):
+        for widget in (self._switch, self._auto_start, self._security_btn, self._reset_btn, self._advanced, self._devices_box):
             widget.setEnabled(not busy)
         self._show_draft()
         self._refresh()
