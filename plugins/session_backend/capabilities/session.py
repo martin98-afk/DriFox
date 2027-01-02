@@ -35,6 +35,7 @@ COMMANDS = (
     "branch",
     "truncate",
     "undo",
+    "message_action",
     "interject",
     "withdraw",
 )
@@ -291,6 +292,7 @@ class Frontend:
             "branch": {"count", "title", "expected_seq"},
             "truncate": {"count", "expected_seq"},
             "undo": {"expected_seq"},
+            "message_action": {"operation", "index", "message_version"},
             "interject": {"request_id", "text", "turn_id"},
             "withdraw": {"request_id", "text", "turn_id"},
             "answer": {"request_id", "call_id", "answer"},
@@ -298,6 +300,18 @@ class Frontend:
         }
         if action not in supported or params.keys() - supported[action]:
             raise ValueError("未知会话命令或参数")
+        if action == "message_action":
+            from ..services.message_actions import edit_round
+
+            if params.get("operation") not in {"delete_round", "rewind_round"}:
+                raise ValueError("未知用户轮次操作")
+            result = edit_round(
+                self.backend, session_id, params["operation"], params["index"], params["message_version"],
+                owned_session=owned.session, owner=self.owner, personal=self.personal,
+            )
+            if result.get("ok"):
+                self.undos.pop(session_id, None)
+            return result
         if action == "stop":
             rid = _identifier(params.get("request_id", ""), optional=True)
             ok = self.service.cancel_request(session_id, _identifier(rid)) if rid else self.service.stop(session_id)
@@ -406,7 +420,7 @@ class Frontend:
         self.service.release_runtime(sid)
         self.backend._owned_session_ids.discard(sid)
 
-    def state(self, session_id="", *, query="snapshot", provider=""):
+    def state(self, session_id="", *, query="snapshot", provider="", chat_tail=60, chat_before=None, chat_version=""):
         if query == "options":
             return public_data({
                 **model_meta.directory(None)(provider),
@@ -422,6 +436,10 @@ class Frontend:
                 if self._accessible(record):
                     rows.append({k: item.get(k) for k in ("session_id", "title", "project", "saved_at", "message_count")})
             return public_data(rows)
+        if query == "chat":
+            from .chat_projection import chat_page
+
+            return public_data(chat_page(self.session(session_id).session, chat_tail, chat_before, chat_version))
         if query == "excerpt":
             # 只从已通过归属检查的会话投影，禁止用任意 ID 绕过 open 读库。
             from ..dependencies import session_reference_api
@@ -496,10 +514,10 @@ def session_command(host, ctx):
 
 
 def session_state(host, ctx):
-    def read(session_id="", *, query="snapshot", provider=""):
+    def read(session_id="", *, query="snapshot", provider="", chat_tail=60, chat_before=None, chat_version=""):
         if query == "protocol":
             return {"version": VERSION, "commands": list(COMMANDS), "features": list(FEATURES)}
-        return _frontend(ctx, "session.state").state(session_id, query=query, provider=provider)
+        return _frontend(ctx, "session.state").state(session_id, query=query, provider=provider, chat_tail=chat_tail, chat_before=chat_before, chat_version=chat_version)
 
     return read
 

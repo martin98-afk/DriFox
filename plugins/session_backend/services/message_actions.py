@@ -4,18 +4,24 @@ from ..capabilities.chat_projection import _chat_text, message_version, visible_
 from ..core.conversation.message_content import _is_hook_message, get_user_round_ranges
 
 
-def edit_round(backend, sid, action, index, version):
+def edit_round(backend, sid, action, index, version, *, owned_session=None, owner=None, personal=False):
     """Delete an ordinary round or truncate from it. Never roll back the file system."""
+    action = {"delete_round": "delete", "rewind_round": "undo"}.get(action, action)
     if action not in ("delete", "undo") or type(index) is not int or index < 0 or not version:
         return {"ok": False, "error": "消息操作参数无效"}
     service = backend.bind_service()
     # 同一个会话调度锁阻止检查/写回之间的新请求入队。后台持久化有独立的待写判据。
     with service._lock:
-        session = backend.get_current_session(sid)
+        session = owned_session if owned_session is not None else backend.get_current_session(sid)
         state = service.snapshot(sid)
+        if owned_session is not None:
+            from ..core.conversation.owned_session import may_open
+            authorized = bool(owner and session.session_id == sid and may_open(session.metadata, owner, personal=personal))
+        else:
+            authorized = bool(session and not session.metadata.get("background_owner"))
         if (
-            not session or not backend.owns_session(sid)
-            or session.is_temp or session.metadata.get("team") or session.metadata.get("background_owner")
+            not session or not authorized or not backend.owns_session(sid)
+            or session.is_temp or session.metadata.get("team")
         ):
             return {"ok": False, "error": "此会话不支持远程历史修改"}
         if state.get("pending") or backend.session_removal_busy(sid):

@@ -92,6 +92,13 @@ def _public(registry, dispatch):
         return [{k: v for k, v in msg.items() if k != "timestamp"} for msg in items]
 
     assert canonical(restored) == canonical(snapshot["messages"])
+    page = call("state", query="chat", session_id=sid, chat_tail=20)
+    assert page["total"] == 2 and page["messages"][0]["role"] == "user", page
+    assert call("state", query="chat", session_id=sid, chat_version=page["message_version"])["messages_unchanged"]
+    request = dict(operation="delete_round", index=0, message_version=page["message_version"])
+    assert command("message_action", **request)["ok"]
+    assert not command("message_action", **request)["ok"]
+    assert read()["messages"] == []
     command("clear")
     assert read()["messages"] == []
     command("close")

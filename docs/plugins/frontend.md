@@ -216,3 +216,13 @@ Qt 中，团队和子代理插件都通过 SDK 的 `render_agent_quote` 渲染�
 `--team-mail` 实际点击引用，检查来信位置、切换时交错收信、双向跳转、草稿、热重载与重启恢复。`--team` 验证建团、成员增减、任务依赖和转派、通信和看板、并发审批、首字前切回 Leader、展开申请并跳转到对应成员、后台文件写入、模板、跨团队跳转、交接和解散。
 
 前两项分别移除和保留 Qt 插件源码，检查运行过程中没有导入 Qt。`--handoff` 验证同一会话从 Qt 交给标准输入输出客户端，再交给 HTTP 客户端，最后回到 Qt。`--context` 在同一轮中修改上下文长度与压缩比例，检查实际续请求中的摘要、工具结果和桌面用量。`--mailbox` 检查并发收信、工具间的位置、切换会话、界面热重载、任务收尾后的服务更新、两轮任务的显示与进程重启后的历史恢复。完整客户端示例见[跨进程验收脚本](../../tests/fixtures/frontend_client.mjs)。
+
+
+
+### 统一聊天投影与普通用户轮次操作
+
+独立前端可使用 `session.state`（`query="chat"`，参数 `chat_tail`、`chat_before`、`chat_version`）
+获取与手机端一致的可见聊天分页。已打开会话的普通用户轮次由 `session.command`
+的 `message_action` 处理（`operation="delete_round"` 或 `"rewind_round"`，
+`index` 与 `message_version` 来自分页）。后端负责归属、版本、忙碌状态和范围检查；
+不执行文件回滚。旧的 `truncate` / `undo` 仍是独立的可撤销截断语义。

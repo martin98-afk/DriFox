@@ -31,6 +31,11 @@ export class Sessions {
   status(session_id, signal) { return this.call("session.state", { query: "status", session_id }, signal) }
   excerpt(session_id, signal) { return this.call("session.state", { query: "excerpt", session_id }, signal) }
   state(session_id, signal) { return this.call("session.state", { session_id }, signal) }
+  chatPage(session_id, { tail = 60, before = null, version = "" } = {}, signal) {
+    return this.call("session.state", { session_id, query: "chat", chat_tail: tail, chat_before: before, chat_version: version }, signal)
+  }
+  deleteRound(id, index, message_version) { return this.command(id, "message_action", { operation: "delete_round", index, message_version }) }
+  rewindRound(id, index, message_version) { return this.command(id, "message_action", { operation: "rewind_round", index, message_version }) }
   open(options = {}) { return this.call("session.command", { ...options, action: "open" }) }
   command(session_id, action, options = {}) {
     return this.call("session.command", { ...options, session_id, action })
