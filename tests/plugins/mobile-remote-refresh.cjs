@@ -118,6 +118,77 @@ function fileLinks() {
   assert.equal(anchors[0].href,'https://example.test/guide.pdf');
 }
 
+function richStreaming() {
+  const {ctx}=page();
+  function element(tag, text='') {
+    const e={tag,text,children:[],attrs:{},className:'',parent:null,
+      append(...nodes){for(const child of nodes){child.parent=this;this.children.push(child);}},
+      remove(){if(this.parent){const i=this.parent.children.indexOf(this);if(i>=0)this.parent.children.splice(i,1);this.parent=null}},
+      replaceChildren(){for(const child of this.children)child.parent=null;this.children=[];this.text=''},
+      setAttribute(k,v){this.attrs[k]=v}
+    };
+    e.classList={add(c){e.className+=' '+c}};
+    Object.defineProperty(e,'textContent',{get(){return e.text+e.children.map(c=>c.textContent).join('')},set(v){e.text=String(v);e.children=[]}});
+    return e;
+  }
+  ctx.document.createElement=element;
+  ctx.document.createTextNode=text=>element('#text',text);
+  const serialize=e=>[e.tag,e.className,e.text,e.attrs,e.href||'',e.children.map(serialize)];
+  const fence=String.fromCharCode(96).repeat(3);
+  const text=['# 诊断报告','| 测点 | 状态 |','| --- | :---: |','| 温度 | **正常** |','| 压力 | 25 |',
+    '1. 第一步','  - [x] 已确认','> 信息','---','*斜体* ~~旧结论~~',
+    fence+'python','x = "<script>"','print(x)',fence,'[链接](https://example.test/x)','<script>alert(1)</script>'].join('\n');
+  const streamed=element('div');
+  let state={};
+  for(let i=1;i<=text.length;i+=3){
+    const part=text.slice(0,i);
+    state=ctx.updateStreamingReply(streamed,part,state);
+    const full=element('div');ctx.appendReply(full,part);
+    assert.deepEqual(serialize(streamed),serialize(full),'prefix '+i);
+  }
+  state=ctx.updateStreamingReply(streamed,text,state);
+  const full=element('div');ctx.appendReply(full,text);
+  assert.deepEqual(serialize(streamed),serialize(full));
+  const tags=[];function walk(e){tags.push(e.tag);e.children.forEach(walk);}walk(full);
+  assert(tags.includes('h1')&&tags.includes('table')&&tags.includes('th')&&tags.includes('td')&&tags.includes('pre')&&tags.includes('del'));
+  assert(!tags.includes('script'));
+  const rewritten='## 修订\n| A | B |\n| --- | --- |\n| 一 | 二 |';
+  state=ctx.updateStreamingReply(streamed,rewritten,state);
+  const revised=element('div');ctx.appendReply(revised,rewritten);
+  assert.deepEqual(serialize(streamed),serialize(revised));
+}
+async function liveTransport() {
+  const {ctx}=page();
+  ctx.TextDecoder=TextDecoder;ctx.URLSearchParams=URLSearchParams;
+  const encoder=new TextEncoder();
+  const first={ok:true,cursor:'x',offset:2,text:'你好',append:false,pending_chars:0,running:true};
+  const second={ok:true,cursor:'x',offset:3,text:'🎉',append:true,pending_chars:0,running:true};
+  const end={ok:true,cursor:'y',offset:0,text:'',append:false,pending_chars:0,running:false};
+  const bytes=encoder.encode([first,second,end].map(x=>'data: '+JSON.stringify(x)+'\n\n').join(''));
+  let frames=[bytes.slice(0,17),bytes.slice(17,42),bytes.slice(42)], seen=[];
+  ctx.fetch=async()=>({ok:true,headers:{get:()=> 'text/event-stream'},body:{getReader:()=>({read:async()=>({done:!frames.length,value:frames.shift()})})}});
+  ctx.applyPart=(current,part)=>{seen.push(part.text);current.position={cursor:part.cursor,offset:part.offset};current.text+=part.text};
+  ctx.refresh=()=>{};
+  const current={sid:'a',position:{cursor:'',offset:0},pendingChars:0,controller:new AbortController(),text:''};
+  assert.equal(await ctx.followLiveStream(current,()=>true),true);
+  assert.deepEqual(seen,['你好','🎉']);
+  assert.equal(current.text,'你好🎉');
+  assert(current.controller.signal.aborted);
+  ctx.fetch=async()=>({ok:true,headers:{get:()=> 'application/json'},body:{}});
+  current.controller=new AbortController();
+  assert.equal(await ctx.followLiveStream(current,()=>true),false);
+  assert(current.controller.signal.aborted);
+}
+function previewCacheBounds(){
+  const {ctx}=page();
+  const rows=Array.from({length:25},(_,i)=>({index:i,role:'assistant',content:'x'.repeat(4800),secret:'do not cache'}));
+  for(let i=0;i<6;i++)ctx.rememberPreview('s'+i,'title',rows);
+  assert.equal(vm.runInContext('conversationPreview.size',ctx),4);
+  assert.equal(vm.runInContext('conversationPreview.has("s0")',ctx),false);
+  const saved=vm.runInContext('conversationPreview.get("s5").rows',ctx);
+  assert(saved.length<=20);
+  assert(saved.every(x=>!('secret' in x)));
+}
 fileLinks();
 toolGroups();
 async function newChatDraft() {
@@ -162,7 +233,9 @@ async function newChatDraft() {
   assert.equal(input.value, '');
 }
 
-Promise.all([conversation(), sidebar(), newChatDraft()]).catch(err => {
+richStreaming();
+previewCacheBounds();
+Promise.all([conversation(), sidebar(), newChatDraft(), liveTransport()]).catch(err => {
   console.error(err);
   process.exitCode = 1;
 });

@@ -466,7 +466,7 @@ def test_desktop_folder_sharing_controls(ui, tmp_path, monkeypatch):
         ui.processEvents()
 
     click("选择文件夹")
-    click("添加当前项目")
+    click("将当前项目加入额外共享")
     assert config["file_roots"] == [{"path": str(project), "write": False}]
     click("允许编辑")
     assert config["file_roots"][0]["write"]

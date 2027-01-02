@@ -376,3 +376,41 @@ body.kb-open #composer textarea { max-height:90px }
   #sessions button[aria-current] { background:var(--surface); color:var(--ink); box-shadow:inset 3px 0 var(--accent) }
 }
 @media (prefers-reduced-motion:reduce) { #sheet[open] { animation:none } }
+
+/* Immediate feedback even when the mobile round-trip is still pending. */
+#sendBtn[aria-busy=true] svg { visibility:hidden }
+#sendBtn[aria-busy=true] { position:relative }
+#running[hidden] ~ .composer-tools #sendBtn[aria-busy=true]::after { content:''; width:17px; height:17px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; position:absolute; animation:remote-send-spin .75s linear infinite }
+@keyframes remote-send-spin { to { transform:rotate(360deg) } }
+@media (prefers-reduced-motion:reduce) { #sendBtn[aria-busy=true]::after { animation:none } }
+#running:not([hidden]) ~ .composer-tools #sendBtn[aria-busy=true] svg { display:none }
+
+/* Rich mobile conversation typography and horizontal table overflow. */
+.message-body .md-heading { margin:1.1em 0 .42em; font-weight:680; line-height:1.42; letter-spacing:-.025em; color:var(--ink); overflow-wrap:anywhere }
+.message-body .md-heading:first-child { margin-top:0 }
+.message-body h1.md-heading { font-size:1.65em }
+.message-body h2.md-heading { font-size:1.36em }
+.message-body h3.md-heading { font-size:1.14em }
+.message-body h4.md-heading,.message-body h5.md-heading,.message-body h6.md-heading { font-size:1em }
+.message-body .md-list-item { display:flex; align-items:baseline; gap:.5em; margin:.25em 0; min-width:0 }
+.message-body .md-marker { font-variant-numeric:tabular-nums; color:var(--muted); flex:none; min-width:1.1em; text-align:right }
+.message-body .md-list-content { min-width:0; flex:1 }
+.md-depth-1 { padding-left:1em }.md-depth-2 { padding-left:2em }.md-depth-3 { padding-left:3em }.md-depth-4 { padding-left:4em }
+.message-body .md-rule { border:0; border-top:1px solid var(--line); margin:1em 0 }
+.message-body .md-table-scroll { max-width:100%; min-width:0; overflow-x:auto; overscroll-behavior-x:contain; margin:.85em 0; border:1px solid var(--line); border-radius:12px; -webkit-overflow-scrolling:touch }
+.message-body .md-table-scroll table { border-collapse:collapse; width:100%; min-width:max-content; white-space:normal; font-size:.91em; line-height:1.5 }
+.message-body .md-table-scroll th,.message-body .md-table-scroll td { padding:9px 13px; border-bottom:1px solid var(--line); max-width:20em; min-width:4em; vertical-align:top; overflow-wrap:anywhere }
+.message-body .md-table-scroll th { background:var(--bubble); font-weight:650 }
+.message-body .md-table-scroll tbody tr:nth-child(even) { background:var(--paper) }
+.message-body .md-table-scroll tbody tr:last-child td { border-bottom:0 }
+.md-align-left { text-align:left }.md-align-center { text-align:center }.md-align-right { text-align:right }
+.message-body blockquote { border-inline-start-color:var(--accent); padding-inline-start:14px; font-style:normal }
+.msg pre { tab-size:4; max-width:100%; }
+
+/* Session previews are memory-only and non-interactive until the host confirms. */
+#sessionPreview:not([hidden]) { display:flex; flex-direction:column; align-items:flex-start; gap:27px; min-width:0 }
+#messages.previewing > #messageRows,#messages.previewing > #live,#messages.previewing > #earlierBtn { display:none }
+.preview-note { align-self:center; color:var(--muted); background:var(--bubble); border-radius:12px; padding:7px 14px; font-size:12px }
+#app:has(#messages.previewing) #pending { display:none }
+
+#sessionPreview { pointer-events:none; user-select:none }

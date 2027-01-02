@@ -20,6 +20,9 @@ window.remoteFiles = (() => {
     box.append(icon(glyph), node('strong', title), node('small', detail));
     return box;
   }
+  function scope() {
+    return online && !switching && sessionId && windowId ? {window_id:windowId,session_id:sessionId} : {};
+  }
   async function request(action, path, file, signal) {
     const owner = token;
     const headers = {Authorization:'Bearer ' + owner};
@@ -29,7 +32,7 @@ window.remoteFiles = (() => {
     } else headers['Content-Type'] = 'application/json';
     const response = await fetch('/api/files/' + action, {
       method:'POST', headers, signal, cache:'no-store',
-      body:file || JSON.stringify({path, project:$('currentProject').textContent})
+      body:file || JSON.stringify({path, project:$('currentProject').textContent,...scope()})
     });
     if (response.status === 401 && owner === token) logout('设备需要重新配对');
     const json = response.headers.get('Content-Type')?.startsWith('application/json');
@@ -152,7 +155,7 @@ window.remoteFiles = (() => {
         const mark = node('i', null, item.dir ? 'folder' : '');
         mark.append(icon(item.dir ? 'folder' : /\.(png|webp|jpe?g|gif)$/i.test(item.name) ? 'photo' : 'document'));
         const info = node('span');
-        info.append(node('strong',item.name), node('small',folder ?
+        info.append(node('strong',item.project ? '当前项目 · ' + item.name : item.name), node('small',folder ?
           (item.dir ? '文件夹' : size(item.size)) + ' · ' + date.format(item.time*1000) :
           (item.write ? '可编辑' : '只读') + ' · ' + item.path));
         open.append(mark, info);
@@ -178,7 +181,7 @@ window.remoteFiles = (() => {
       list.append(rows);
     }
     more();
-    if (!folder) list.append(node('p','在电脑「设置 → 远程对话 → 文件共享」添加项目或其他文件夹。','file-help'));
+    if (!folder) list.append(node('p','当前会话项目自动提供只读访问；额外路径及编辑权限在电脑「设置 → 远程对话 → 文件共享」管理。','file-help'));
   }
   async function browse(path, message = '', error = false) {
     if (!canLeave()) return;
@@ -187,7 +190,7 @@ window.remoteFiles = (() => {
     notice('正在读取文件夹…');
     pending = new AbortController();
     try {
-      const data = await api('/api/files/list', {path}, '', pending);
+      const data = await api('/api/files/list', {path,...scope()}, '', pending);
       if (current !== epoch) return;
       folder = path;
       directory = data;
@@ -285,7 +288,7 @@ window.remoteFiles = (() => {
     writing = editor.readOnly = true;
     notice('正在保存…');
     try {
-      const data = await api('/api/files/save', {path:selection.path, text:editor.value, revision});
+      const data = await api('/api/files/save', {path:selection.path, text:editor.value, revision,...scope()});
       if (current !== epoch) return;
       revision = data.revision;
       original = editor.value;
@@ -356,5 +359,9 @@ window.remoteFiles = (() => {
   window.addEventListener('beforeunload', e => {
     if (dirty() || writing) { e.preventDefault(); e.returnValue = ''; }
   });
-  return {appendLink, reset};
+  return {appendLink, reset, scopeChanged() {
+    if (!panel.open) return;
+    if(dirty() || writing) { notice('会话已切换，当前编辑仍保留；保存或关闭后刷新项目目录。'); return; }
+    browse('');
+  }};
 })();

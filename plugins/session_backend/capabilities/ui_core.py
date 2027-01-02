@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from typing import Any, Dict
-from uuid import uuid4
 
 from loguru import logger
 
@@ -282,6 +281,8 @@ def _session_read(host: Any):
     def read(
         window_id: str = "", session_id: str = "", *, runtime_only: bool = False,
         identity_only: bool = False, version_only: bool = False,
+        chat_tail: int = 0, chat_before: int | None = None, chat_version: str = "",
+        runtime_text: bool = True,
     ) -> dict:
         target_host = host
         if str(window_id or "").strip():
@@ -305,16 +306,14 @@ def _session_read(host: Any):
         session_id = str(getattr(session, "session_id", "") or "")
         if identity_only:
             return {"session_id": session_id}
-        if version_only:
+        if version_only or chat_tail:
             if not want_sid or session_id != want_sid or not backend.owns_session(want_sid):
                 return {}
-            version = getattr(session, "_messages_version", None)
-            if not isinstance(version, int):
-                return {}
-            epoch = getattr(session, "_message_version_epoch", None)
-            if epoch is None:
-                epoch = session._message_version_epoch = uuid4().hex
-            return {"session_id": session_id, "message_version": f"{epoch}:{version}"}
+            from .chat_projection import chat_page, message_version
+            if chat_tail:
+                return chat_page(session, chat_tail, chat_before, chat_version)
+            version = message_version(session)
+            return {"session_id": session_id, "message_version": version} if version else {}
         if runtime_only:
             # 仅借阅此客户端持有的会话，不绑定前台、不创建 runner、不返回推理和审批载荷。
             if not want_sid or session_id != want_sid or not backend.owns_session(want_sid):
@@ -323,7 +322,7 @@ def _session_read(host: Any):
             state = service.frontend_snapshot(want_sid)
             pending = state.get("pending") or {}
             # 只读目标会话现有的工作线程，不能借用前台窗口的生成进度。
-            runner = service.runner_of(want_sid) if state["running"] else None
+            runner = service.runner_of(want_sid) if runtime_text and state["running"] else None
             get_worker = getattr(getattr(runner, "engine", None), "get_current_worker", None)
             worker = get_worker() if callable(get_worker) else None
             count = getattr(worker, "pending_delivery_chars", 0)
@@ -333,7 +332,7 @@ def _session_read(host: Any):
                 "request_id": state["request_id"],
                 "queued": state["queued"],
                 "pending": {key: pending.get(key) for key in ("type", "call_id")},
-                "text": (state.get("stream") or {}).get("text") or "",
+                "text": ((state.get("stream") or {}).get("text") or "") if runtime_text else "",
                 "pending_chars": count if isinstance(count, int) and count > 0 else 0,
             }
 

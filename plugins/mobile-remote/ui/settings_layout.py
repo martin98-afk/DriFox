@@ -157,7 +157,7 @@ def build_page(page):
         rows,
         "monitor",
         "文件共享",
-        label("所有已配对设备可读写收发箱，其他文件夹需单独添加"),
+        label("当前会话项目自动只读，收发箱可读写；可添加额外共享目录"),
         button("选择文件夹", page._toggle_shares),
     )
     page._shares, page._share_rows = box()

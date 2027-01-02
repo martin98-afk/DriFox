@@ -16,7 +16,7 @@ import time
 from typing import Any, Dict, List, Tuple
 
 from .bridge import active_window_id, permission_snapshot, question_snapshot, subscribe_activity
-from .bridge import current_window, history_projects, live_text, message_version, runtime_states, subscribe_states
+from .bridge import compact_chat_snapshot, current_window, history_projects, live_text, message_version, runtime_states, subscribe_states
 from .bridge import snapshot as read_snapshot
 from .bridge import windows as list_windows
 from .auth import AuthStore
@@ -271,18 +271,22 @@ class RemoteService:
         chosen_window = row["window_id"] if row else ""
         snap: Dict[str, Any] = {}
         if chosen:
-            version = message_version(chosen_window, chosen) if chat else ""
-            if version and version == known_version:
-                snap = {"session_id": chosen, "name": row["title"], "message_version": version, "messages_unchanged": True}
+            compact = compact_chat_snapshot(chosen_window, chosen, known_version=known_version) if chat else None
+            if compact is not None:
+                snap = compact
             else:
-                try:
-                    snap = read_snapshot(chosen_window, session_id=chosen, **({"chat": True} if chat else {}))
-                except TypeError:
-                    snap = read_snapshot(chosen_window)
-                    if snap.get("session_id") != chosen:
-                        snap = {}
-                if version and snap.get("session_id") == chosen:
-                    snap["message_version"] = version
+                version = message_version(chosen_window, chosen) if chat else ""
+                if version and version == known_version:
+                    snap = {"session_id": chosen, "name": row["title"], "message_version": version, "messages_unchanged": True}
+                else:
+                    try:
+                        snap = read_snapshot(chosen_window, session_id=chosen, **({"chat": True} if chat else {}))
+                    except TypeError:
+                        snap = read_snapshot(chosen_window)
+                        if snap.get("session_id") != chosen:
+                            snap = {}
+                    if version and snap.get("session_id") == chosen:
+                        snap["message_version"] = version
         pending: Dict[str, Any] = {}
         streaming = False
         live_part = None

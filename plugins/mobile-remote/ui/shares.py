@@ -30,10 +30,10 @@ class ShareActions:
         bar, controls = box(QHBoxLayout)
         controls.addWidget(button("打开收发箱", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(inbox(data))))))
         controls.addStretch()
-        controls.addWidget(button("添加当前项目", lambda: self._add_folder(project_folder())))
+        controls.addWidget(button("将当前项目加入额外共享", lambda: self._add_folder(project_folder())))
         controls.addWidget(button("添加目录", self._choose_folder))
         rows.addWidget(bar)
-        rows.addWidget(label("新目录默认只读。允许编辑后，所有已配对设备都能上传和修改其中的文件。"))
+        rows.addWidget(label("当前会话项目自动只读，无需添加。额外共享默认只读；允许编辑后，所有已配对设备都能上传和修改。"))
         if notice:
             rows.addWidget(label(notice, "error"))
         for path, writable in shared.items():

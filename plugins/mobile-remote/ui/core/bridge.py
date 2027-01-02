@@ -103,12 +103,18 @@ def active_window_id() -> str:
     return current_window().get("window_id", "")
 
 
-def _runtime(window_id, session_id):
+def _runtime(window_id, session_id, *, include_text=True):
     read = _cap("session.read")
     if not read:
         return {}
     try:
-        state = read(window_id, session_id, runtime_only=True)
+        if include_text:
+            state = read(window_id, session_id, runtime_only=True)
+        else:
+            try:
+                state = read(window_id, session_id, runtime_only=True, runtime_text=False)
+            except TypeError:
+                state = read(window_id, session_id, runtime_only=True)
         return state if state and state.get("session_id") == session_id else {}
     except Exception:
         return {}
@@ -125,7 +131,7 @@ def runtime_states(rows, chosen):
         sid = row["session_id"]
         if sid != chosen and row.get("state") in ("", "idle") and not (row["permission_id"] or row["question_id"]):
             continue
-        snap = _runtime(row["window_id"], sid)
+        snap = _runtime(row["window_id"], sid, include_text=sid == chosen)
         if not snap:
             continue
         pending = snap.get("pending") or {}
@@ -199,6 +205,20 @@ def _visible_message(message: Any) -> bool:
     return True
 
 
+def compact_chat_snapshot(window_id, session_id, tail=DEFAULT_TAIL, before=None, known_version=""):
+    """New host: one compact, owned-session RPC; None means legacy fallback."""
+    read = _cap("session.read")
+    if not read or not session_id or not tail:
+        return None
+    try:
+        result = read(window_id, session_id, chat_tail=tail, chat_before=before, chat_version=known_version)
+    except Exception:
+        return None
+    if isinstance(result, dict) and result.get("chat_page") is True and result.get("session_id") == session_id:
+        return result
+    return None
+
+
 def snapshot(
     window_id: str = "", tail: int = DEFAULT_TAIL, before: int | None = None, session_id: str = "", chat: bool = False
 ) -> Dict[str, Any]:
@@ -207,6 +227,10 @@ def snapshot(
     单窗口并发会话下按 session_id 定向读目标会话（含后台会话）；session_id 为空时
     读窗口当前会话。``session.read`` 定向失败时回退 ``session.history`` 持久化记录。
     """
+    if chat and session_id and tail:
+        page = compact_chat_snapshot(window_id, session_id, tail=tail, before=before)
+        if page is not None:
+            return page
     empty = {"session_id": "", "name": "", "total": 0, "offset": 0, "messages": []}
     read = _cap("session.read")
     snap: Any = None
@@ -381,6 +405,23 @@ def project_folder(name: str = "") -> str:
         return ""
     name = name or project["current"]()
     return str((project["root_dirs"]([name]) or {}).get(name) or "") if name else ""
+
+
+def session_project_folder(window_id: str, session_id: str) -> str:
+    """Resolve only the actual host-owned session's configured project."""
+    if not window_id or not session_id:
+        return ""
+    row = next((r for r in windows() if r["window_id"] == window_id and r["session_id"] == session_id), None)
+    if not row:
+        return ""
+    name = row.get("project")
+    if not name:
+        current = current_window()
+        if current.get("window_id") == window_id and current.get("session_id") == session_id:
+            name = current.get("project")
+    # Never use a historical project label as a file authorization source.
+    # No fallback to the desktop current project for an unbound conversation.
+    return project_folder(name) if name else ""
 
 
 def projects() -> List[str]:

@@ -1347,3 +1347,185 @@ def test_missing_final_snapshot_stops_polling_and_requests_refresh(monkeypatch):
     svc._watch_loop(stop)
     assert 1 < read.call_count < 10 and not svc._dirty_final
     svc.hub.publish.assert_any_call({"type": "changed", "session_id": "gone"})
+
+def test_compact_chat_page_uses_single_owned_capability_and_matches_legacy(remote, monkeypatch):
+    from types import SimpleNamespace
+    from plugins.session_backend.capabilities import ui_core
+    rows = [
+        {"role":"user", "content":"问答"},
+        {"role":"assistant", "content":[{"type":"reasoning","text":"private"}, {"type":"text","text":"答复"}]},
+        {"role":"tool", "content":"tool_payload" * 1000},
+        {"role":"user", "content":"auto", "_hook_event":"PreToolUse"},
+        {"role":"user", "content":"file", "_input_attachments":["/tmp/example.txt"], "_raw_input_text":"看文件"},
+        {"role":"assistant", "content":"最后🎉"},
+    ] * 30
+    session = SimpleNamespace(session_id="a", name="A", messages=rows, _messages_version=1)
+    backend = SimpleNamespace(_session_by_id=lambda sid: session if sid=="a" else None, owns_session=lambda sid:sid=="a")
+    host = SimpleNamespace(backend=backend)
+    monkeypatch.setattr(ui_core, "_resolve_window_by_id", lambda wid: host if wid=="w" else None)
+    read = ui_core._session_read(host)
+    def legacy(wid, sid, *, runtime_only=False, version_only=False):
+        if runtime_only:
+            return {}
+        return read(wid,sid,version_only=version_only)
+    caps = {"session.read":legacy, "conversation.activity":{"sessions":lambda:[dict(window_id="w",session_id="a")]}}
+    monkeypatch.setattr(bridge,"_cap",caps.get)
+    fallback = bridge.snapshot("w",60,None,"a",chat=True)
+    fallback_older = bridge.snapshot("w",60,60,"a",chat=True)
+    calls=[]
+    def modern(wid,sid,**kwargs):
+        calls.append(kwargs)
+        if kwargs.get("runtime_only"):
+            return {}
+        return read(wid,sid,**kwargs)
+    caps["session.read"]=modern
+    _,request=remote
+    snap=request("/api/state?view=chat&session_id=a")["snapshot"]
+    assert snap["chat_page"] and "tool_payload" not in str(snap) and "private" not in str(snap)
+    assert (snap["total"],snap["offset"],snap["messages"]) == (fallback["total"],fallback["offset"],fallback["messages"])
+    assert sum("chat_tail" in kw for kw in calls) == 1
+    assert not any(kw.get("version_only") for kw in calls)
+    version=snap["message_version"]
+    assert request("/api/state?view=chat&session_id=a&message_version="+quote(version))["snapshot"]["messages_unchanged"]
+    older=request("/api/messages?window_id=w&session_id=a&view=chat&before=60")
+    assert older["messages"]==fallback_older["messages"]
+    session._messages_version+=1
+    assert not request("/api/state?view=chat&session_id=a&message_version="+quote(version))["snapshot"].get("messages_unchanged")
+    assert not read("w","foreign",chat_tail=60).get("session_id")
+    assert not read("w","a",chat_tail=121)
+    assert not read("w","a",chat_tail=60,chat_before=-1)
+
+
+def test_other_running_sessions_only_request_runtime_metadata(monkeypatch):
+    reads=[]
+    def read(w,s,**kw):
+        reads.append((s,kw))
+        return {"session_id":s,"running":True,"request_id":"req","text":"x"*20000,"pending_chars":9}
+    monkeypatch.setattr(bridge,"_cap",{"session.read":read,"stream.subscribe":lambda:None}.get)
+    def row(s):
+        return {"window_id":"w","session_id":s,"state":"streaming","permission_id":"","question_id":""}
+    bridge.runtime_states([row("a"),row("b")],"a")
+    assert reads==[("a",{"runtime_only":True}),("b",{"runtime_only":True,"runtime_text":False})]
+
+
+def test_public_web_assets_negotiate_gzip_without_compressing_api(remote):
+    import gzip
+    svc,_=remote
+    server=build_server("127.0.0.1",0,svc)
+    thread=threading.Thread(target=server.serve_forever,daemon=True)
+    thread.start()
+    client=build_opener(ProxyHandler({}))
+    try:
+        url=f"http://127.0.0.1:{server.server_port}"
+        with client.open(Request(url+"/chat.js",headers={"Accept-Encoding":"gzip"})) as response:
+            packed=response.read()
+            assert response.headers["Content-Encoding"]=="gzip"
+            assert response.headers["Vary"]=="Accept-Encoding"
+        with client.open(Request(url+"/chat.js",headers={"Accept-Encoding":"gzip;q=0, *;q=1"})) as response:
+            plain=response.read()
+            assert not response.headers.get("Content-Encoding")
+        assert gzip.decompress(packed)==plain and len(packed)<len(plain)/2
+        with client.open(Request(url+"/api/pairing",headers={"Accept-Encoding":"gzip"})) as response:
+            assert not response.headers.get("Content-Encoding")
+    finally:
+        server.shutdown();server.server_close();thread.join()
+
+
+def test_live_sse_delivers_multiple_deltas_in_one_authenticated_request(remote):
+    svc,_ = remote
+    svc.live.track("a")
+    svc.live.update("a", "run", "你好🎉")
+    server = build_server("127.0.0.1", 0, svc)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = build_opener(ProxyHandler({}))
+    device = svc.auth.pair(svc.auth.pair_code(renew=True))
+    url = f"http://127.0.0.1:{server.server_port}/api/live?session_id=a&stream=1"
+    def get_part(res):
+        while True:
+            line = res.readline()
+            if not line:
+                return None
+            if line.startswith(b"data: "):
+                return json.loads(line[6:])
+    try:
+        with client.open(Request(url,headers={"Authorization":"Bearer "+device["token"]}),timeout=3) as res:
+            assert res.headers["Content-Type"].startswith("text/event-stream")
+            first=get_part(res)
+            assert first["text"]=="你好🎉" and first["offset"]==3
+            svc.live.update("a","run","你好🎉后文")
+            second=get_part(res)
+            assert second["append"] and second["text"]=="后文" and second["offset"]==5
+            assert second["cursor"]==first["cursor"]
+            svc.live.update("a","run","改写")
+            third=get_part(res)
+            assert third["text"]=="改写" and not third["append"] and third["cursor"]!=first["cursor"]
+            svc.live.update("a","","")
+            assert not get_part(res)["running"]
+            assert get_part(res) is None
+    finally:
+        server.shutdown();server.server_close();thread.join()
+
+
+def test_current_project_auto_read_only_from_owned_session(remote, monkeypatch, tmp_path):
+    svc,request=remote
+    data = tmp_path / "remote-data"
+    data.mkdir()
+    monkeypatch.setattr(svc.auth, "data_dir", lambda: data)
+    projects={name:tmp_path.resolve()/name for name in ("project-a","project-b","extra")}
+    for name,path in projects.items():
+        path.mkdir()
+        (path/"report.txt").write_text(name)
+    (projects["project-a"]/".env").write_text("hidden")
+    caps={
+        "conversation.activity":{"sessions":lambda:[dict(window_id="w",session_id="a")]},
+        "session.list":lambda **kw:[dict(session_id="a",project="A",config_id="p"),
+                                    dict(session_id="b",project="B",config_id="p"),
+                                    dict(session_id="none",project="",config_id="p")],
+        "project.read":{"root_dirs":lambda names:{name:str(projects["project-"+name.lower()]) for name in names if name in ("A","B")}},
+    }
+    monkeypatch.setattr(bridge,"_cap",caps.get)
+    config={"file_roots":[{"path":str(projects["extra"]),"write":True}]}
+    monkeypatch.setattr(svc,"config",lambda:config)
+    a={"window_id":"w","session_id":"a"}
+    b={"window_id":"w","session_id":"b"}
+    pa,pb=(str(projects[k]/"report.txt") for k in ("project-a","project-b"))
+    rows=request("/api/files/list",a)["items"]
+    assert any(r.get("project") and r["path"]==str(projects["project-a"]) and not r["write"] for r in rows)
+    assert not any(r["path"]==str(projects["project-b"]) for r in rows)
+    assert any(r["path"]==str(projects["extra"]) and r["write"] for r in rows)
+    assert request("/api/files/download",{**a,"path":"report.txt","project":"B"},binary=True)[2]==b"project-a"
+    assert request("/api/files/download",{**a,"path":pb},binary=True)[0]==403
+    assert request("/api/files/download",{**b,"path":pb},binary=True)[2]==b"project-b"
+    assert request("/api/files/download",{"window_id":"wrong","session_id":"a","path":pa},binary=True)[0]==403
+    assert request("/api/files/download",{"path":pa,"project":"A"},binary=True)[0]==403
+    assert request("/api/files/download",{**a,"path":str(projects["project-a"]/".env")},binary=True)[0]==403
+    assert not request("/api/files/save",{**a,"path":pa,"text":"change"})["ok"]
+    assert not request("/api/files/upload",upload=(projects["project-a"],"draft.md",b"work"))["ok"]
+    assert request("/api/files/upload",upload=(projects["extra"],"draft.md",b"work"))["ok"]
+    config["file_roots"].append({"path":str(projects["project-a"]),"write":True})
+    preview=request("/api/files/preview",{**a,"path":pa})
+    assert request("/api/files/save",{**a,"path":pa,"text":"new","revision":preview["revision"]})["ok"]
+    assert projects["project-a"].joinpath("report.txt").read_text()=="new"
+    no_project=request("/api/files/list",{"window_id":"w","session_id":"none"})["items"]
+    assert not any(r.get("project") for r in no_project)
+
+def test_live_sse_stops_after_revoking_paired_device(remote):
+    svc,_=remote
+    svc.live.track("a")
+    svc.live.update("a","run","first")
+    server=build_server("127.0.0.1",0,svc)
+    thread=threading.Thread(target=server.serve_forever,daemon=True)
+    thread.start()
+    client=build_opener(ProxyHandler({}))
+    device=svc.auth.pair(svc.auth.pair_code(renew=True))
+    try:
+        with client.open(Request(f"http://127.0.0.1:{server.server_port}/api/live?session_id=a&stream=1",
+                                 headers={"Authorization":"Bearer "+device["token"]}),timeout=3) as res:
+            assert json.loads(res.readline()[6:])["text"]=="first"
+            assert res.readline()==b"\n"
+            svc.auth.revoke(device["device_id"])
+            svc.live.update("a","run","first private")
+            assert not res.read()
+    finally:
+        server.shutdown();server.server_close();thread.join()

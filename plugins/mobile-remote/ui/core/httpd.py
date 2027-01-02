@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import ipaddress
 import json
@@ -19,6 +20,7 @@ import queue
 import socket
 import threading
 import time
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict
@@ -57,6 +59,30 @@ _STATIC = {
     "/fox.png": ("fox.png", "image/png"),
     "/icon.svg": ("icon.svg", "image/svg+xml"),
 }
+
+
+@lru_cache(maxsize=12)
+def _compressed_asset(body: bytes) -> bytes:
+    # Only public static assets; never compress credentials or private chat responses.
+    return gzip.compress(body, compresslevel=4, mtime=0)
+
+
+def _accepts_gzip(value: str) -> bool:
+    wildcard = False
+    for item in value.lower().split(","):
+        parts = [part.strip() for part in item.split(";")]
+        quality = 1.0
+        for param in parts[1:]:
+            if param.startswith("q="):
+                try:
+                    quality = float(param[2:])
+                except ValueError:
+                    quality = 0.0
+        if parts[0] == "gzip":
+            return 0 < quality <= 1
+        if parts[0] == "*":
+            wildcard = 0 < quality <= 1
+    return wildcard
 
 
 class EventHub:
@@ -156,8 +182,16 @@ class _Handler(BaseHTTPRequestHandler):
         self._asset(body, ctype)
 
     def _asset(self, body: bytes, ctype: str) -> None:
+        compressible = len(body) >= 1024 and ctype.startswith(("text/", "application/javascript"))
+        encoding = compressible and _accepts_gzip(self.headers.get("Accept-Encoding", ""))
+        if encoding:
+            body = _compressed_asset(body)
         self.send_response(200)
         self.send_header("Content-Type", ctype)
+        if compressible:
+            self.send_header("Vary", "Accept-Encoding")
+        if encoding:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-cache")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -257,7 +291,11 @@ class _Handler(BaseHTTPRequestHandler):
             def valid():
                 return self.service.auth.is_valid(token)
 
-            data = self.service.live.read(sid, *position, valid, pending_chars=int(count) if count else None)
+            pending = int(count) if count else None
+            if self._query_one("stream") == "1":
+                self._live_sse(sid, position, pending, valid)
+                return
+            data = self.service.live.read(sid, *position, valid, pending_chars=pending)
             if not valid():
                 self._json({"ok": False, "error": "unauthorized"}, 401)
             elif data is None:
@@ -528,6 +566,43 @@ class _Handler(BaseHTTPRequestHandler):
                 pass
 
     # ── SSE ──
+
+    def _live_sse(self, sid, position, pending, valid) -> None:
+        """One authorized stream for the tracked session; same cursor as long polling."""
+        live = self.service.live
+        part = live.read(sid, *position, valid, timeout=0, pending_chars=pending)
+        if not valid():
+            self._json({"ok": False, "error": "unauthorized"}, 401)
+            return
+        if part is None:
+            self._json({"ok": False, "error": "请刷新会话"}, 409)
+            return
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if not valid():
+                return
+            self._sse_send(part)
+            while part["running"] and valid():
+                position = (part["cursor"], part["offset"])
+                pending = part["pending_chars"]
+                part = live.read(sid, *position, valid, timeout=1.0, pending_chars=pending)
+                if part is None or not valid():
+                    break
+                if ((part["cursor"], part["offset"]) != position
+                        or part["pending_chars"] != pending or not part["running"]):
+                    self._sse_send(part)
+                else:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+        except (ConnectionError, OSError, TimeoutError):
+            pass
+        finally:
+            self.close_connection = True
 
     def _sse(self) -> None:
         chat = self._query_one("view") == "chat"

@@ -6,7 +6,8 @@ try { token = localStorage.getItem(TOKEN_KEY) || ''; } catch { /* 隐私模式�
 let chosen = '', windowId = '', sessionId = '', windows = [], messages = [];
 let leftEdge = null;
 let pendingKey = '', runId = '', busy = false, generation = 0, revision = 0;
-let timer, stream, lastPacket = 0, switching = false, online = false;
+let timer, stream, streamStartedAt = 0, lastPacket = 0, switching = false, online = false;
+let resumeConnection = null;
 let stateTag = '', statePath = '', reading = null, queued = false, failures = 0;
 let messageVersion = '', refreshScheduled = false;
 let displayFailed = false;
@@ -23,6 +24,61 @@ if (following) chosen = '';
 if (newDraft) following = false;
 const unread = new Set();
 const positions = new Map();
+// A short memory-only preview makes revisiting a session immediate. It never
+// becomes authoritative and cannot send, approve, select files, or persist.
+const conversationPreview = new Map();
+let previewActive = false, previewScrollTop = 0;
+function rememberReadingPosition() {
+  if (!sessionId || sessionId === NEW_DRAFT_ID) return;
+  const box=$('messages');
+  positions.delete(sessionId);
+  if (box.scrollHeight - box.clientHeight - box.scrollTop > 90) {
+    if (positions.size>=4) positions.delete(positions.keys().next().value);
+    positions.set(sessionId,{top:box.scrollTop,leftEdge,rows:leftEdge===null?[]:messages});
+  }
+}
+function rememberPreview(id, title, rows) {
+  if(!id) return;
+  let remaining=96000;
+  const recent=[];
+  for(const m of rows.slice(-20).reverse()) {
+    if(!['user','assistant'].includes(m.role) || typeof m.content!=='string') continue;
+    if(m.content.length>remaining) break;
+    remaining-=m.content.length;
+    recent.unshift({index:m.index,role:m.role,content:m.content});
+  }
+  conversationPreview.delete(id);
+  if(conversationPreview.size>=4) conversationPreview.delete(conversationPreview.keys().next().value);
+  conversationPreview.set(id,{title,rows:recent});
+}
+function showSessionPreview(id) {
+  const panel=$('sessionPreview');
+  if(!panel?.replaceChildren) return;
+  if(!previewActive) { rememberReadingPosition(); previewScrollTop=$("messages").scrollTop; }
+  const cached=conversationPreview.get(id);
+  panel.replaceChildren(node('div',cached?'缓存预览 · 正在同步':'正在读取会话…','preview-note'));
+  if(cached) for(const m of cached.rows) {
+    const row=messageRow(m);
+    for(const el of row.querySelectorAll('a, button, input')) {
+      el.tabIndex=-1;
+      if (el.tagName==='BUTTON' || el.tagName==='INPUT') el.disabled=true;
+    }
+    panel.append(row);
+  }
+  panel.hidden=false;
+  previewActive=true;
+  $('messages').classList.add('previewing');
+  $('currentTitle').textContent=cached?.title || '正在读取会话…';
+  $('messages').scrollTop=$('messages').scrollHeight;
+}
+function hideSessionPreview() {
+  if(!previewActive) return;
+  previewActive=false;
+  $('sessionPreview').hidden=true;
+  $('sessionPreview').replaceChildren();
+  $('messages').classList.remove('previewing');
+  $('messages').scrollTop=previewScrollTop;
+}
 function revisionGuard() {
   revision++;
   reading?.controller.abort();
@@ -36,6 +92,7 @@ function selectSession(id) {
   chosen = id;
   try { sessionStorage.setItem(SESSION_KEY, id || '*'); } catch {}
   switching = true;
+  showSessionPreview(id);
   status('正在读取会话…', 'busy');
   controls();
   refresh();
@@ -138,45 +195,133 @@ function copyButton(value, label) {
   return button;
 }
 
-function appendReply(container, text) {
-  // 只创建文本节点，外部链接仅允许显式的 HTTP(S) 地址。
-  const fence = String.fromCharCode(96).repeat(3);
-  let code = null;
-  for (const line of String(text || '').split('\n')) {
-    if (line.trimStart().startsWith(fence)) {
-      if (code) { code = null; continue; }
-      const pre = node('pre');
-      const block = code = node('code');
-      const head = node('div',line.trim().slice(3) || '代码','code-head');
-      head.append(copyButton(() => block.textContent.replace(/\n$/, ''),'代码'));
-      pre.append(code);
-      container.append(head,pre);
-    } else if (code) {
-      code.append(document.createTextNode(line + '\n'));
-    } else {
-      const heading = line.match(/^#{1,6}\s+(.+)$/);
-      const item = line.match(/^[-*]\s+(.+)$/);
-      const quote = line.match(/^>\s+(.+)$/);
-      const paragraph = node(heading ? 'h3' : quote ? 'blockquote' : 'div', null, item ? 'bullet' : '');
-      const value = heading?.[1] || item?.[1] || quote?.[1] || line;
-      for (const part of value.split(/(!?\[[^\]]*\]\((?:[^()\n]|\([^()\n]*\))+\)|\*\*[^*]+\*\*|\x60[^\x60]+\x60)/g)) {
-        const link = part.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
-        if (link) {
-          const a = node('a',link[1]);
-          a.href = link[2];
-          a.target = '_blank';
-          a.rel = 'noopener noreferrer';
-          paragraph.append(a);
-        } else if (window.remoteFiles?.appendLink(paragraph, part)) {
-          continue;
-        } else if (part.startsWith('**') && part.endsWith('**')) paragraph.append(node('strong', part.slice(2,-2)));
-        else if (/^\x60.+\x60$/.test(part)) paragraph.append(node('code', part.slice(1,-1)));
-        else paragraph.append(document.createTextNode(part));
-      }
-      if (!line) paragraph.classList.add('paragraph-break');
-      container.append(paragraph);
-    }
+function appendInline(paragraph, value) {
+  // Deliberately never interpret HTML. File links are resolved by the existing
+  // local-file bridge; ordinary links only allow explicit HTTP(S).
+  const parts = String(value || '').split(/(!?\[[^\]]*\]\((?:[^()\n]|\([^()\n]*\))+\)|\*\*[^*]+\*\*|~~[^~]+~~|\x60[^\x60]+\x60|\*[^*\n]+\*|_[^_\n]+_)/g);
+  for (const part of parts) {
+    const link = part.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/);
+    if (link) {
+      const a = node('a',link[1]);
+      a.href = link[2];
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+      paragraph.append(a);
+    } else if (window.remoteFiles?.appendLink(paragraph, part)) {
+      continue;
+    } else if (part.startsWith('**') && part.endsWith('**')) paragraph.append(node('strong', part.slice(2,-2)));
+    else if (part.startsWith('~~') && part.endsWith('~~')) paragraph.append(node('del', part.slice(2,-2)));
+    else if (/^\x60.+\x60$/.test(part)) paragraph.append(node('code', part.slice(1,-1)));
+    else if (/^(\*[^*]+\*|_[^_]+_)$/.test(part)) paragraph.append(node('em',part.slice(1,-1)));
+    else paragraph.append(document.createTextNode(part));
   }
+}
+function tableCells(line) {
+  if (!line?.includes('|')) return null;
+  const text=line.trim().replace(/^\|/,'').replace(/(?<!\\)\|$/,'');
+  const cells=text.split(/(?<!\\)\|/).map(cell=>cell.trim().replace(/\\\|/g,'|'));
+  return cells.length > 1 && cells.length <= 50 ? cells : null;
+}
+function tableAlignment(line) {
+  const cells=tableCells(line);
+  if (!cells?.every(c=>/^:?-{3,}:?$/.test(c))) return null;
+  return cells.map(c=>c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : 'left');
+}
+function appendTableRow(parent,cells,align,header,add) {
+  const row=node('tr');
+  for (const [i,direction] of align.entries()) {
+    const cell=node(header?'th':'td',null,'md-align-'+direction);
+    if (header) cell.setAttribute('scope','col');
+    appendInline(cell,cells[i] || '');
+    row.append(cell);
+  }
+  add(parent,row);
+}
+
+function appendReplyLine(container, line, state, partial, nextLine) {
+  const fence = String.fromCharCode(96).repeat(3);
+  const add = (parent, ...nodes) => {
+    parent.append(...nodes);
+    if (partial) partial.push(...nodes);
+  };
+  if (line.trimStart().startsWith(fence)) {
+    state.table=null;
+    if (state.code) { state.code = null; return; }
+    const pre = node('pre');
+    const block = state.code = node('code');
+    const head = node('div',line.trim().slice(3) || '代码','code-head');
+    head.append(copyButton(() => block.textContent.replace(/\n$/, ''),'代码'));
+    pre.append(state.code);
+    add(container,head,pre);
+    return;
+  }
+  if (state.code) {
+    add(state.code,document.createTextNode(line + '\n'));
+    return;
+  }
+  if (state.skipSeparator) { state.skipSeparator=false; return; }
+  const cells=tableCells(line);
+  if (state.table) {
+    if (cells) { appendTableRow(state.table.body,cells,state.table.align,false,add); return; }
+    state.table=null;
+  }
+  const align=cells && tableAlignment(nextLine);
+  if (align && align.length===cells.length) {
+    const wrapper=node('div',null,'md-table-scroll');
+    const table=node('table'), head=node('thead'), body=node('tbody');
+    appendTableRow(head,cells,align,true,add);
+    table.append(head,body);wrapper.append(table);add(container,wrapper);
+    state.table={body,align};
+    state.skipSeparator=true;
+    return;
+  }
+  if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+    add(container,node('hr',null,'md-rule'));return;
+  }
+  const heading=line.match(/^(#{1,6})\s+(.+)$/);
+  const item=line.match(/^(\s*)([-*+]|\d+[.)])\s+(.+)$/);
+  const quote=line.match(/^>\s*(.+)$/);
+  const task=item?.[3].match(/^\[([ xX])\]\s+(.*)$/);
+  const paragraph=node(heading?'h'+heading[1].length:quote?'blockquote':'div',null,
+    heading?'md-heading':item?'md-list-item':!line?'paragraph-break':'');
+  if(item) {
+    const level=Math.min(4,Math.floor(item[1].replace(/\t/g,'    ').length/2));
+    paragraph.classList.add('md-depth-'+level);
+    const marker=node('span',task?(task[1].toLowerCase()==='x'?'☑':'☐'): /^\d/.test(item[2]) ? item[2] : '•','md-marker');
+    marker.setAttribute('aria-hidden','true');
+    const content=node('span',null,'md-list-content');
+    appendInline(content,task?task[2]:item[3]);
+    paragraph.append(marker,content);
+  } else appendInline(paragraph,heading?.[2] || quote?.[1] || line);
+  add(container,paragraph);
+}
+
+function appendReply(container, text) {
+  const state = {code:null, table:null};
+  const lines=String(text || '').split('\n');
+  for (let i=0;i<lines.length;i++) appendReplyLine(container,lines[i],state,null,lines[i+1]);
+}
+
+// Preserve committed nodes. Keep a two-line lookahead for GFM table headers;
+// the incomplete tail remains provisional and can be removed on the next chunk.
+function updateStreamingReply(container, text, state = {}) {
+  if (!text || !state.previous || !text.startsWith(state.previous.slice(0, state.offset || 0))) {
+    container.replaceChildren();
+    state = {code:null, table:null, offset:0, previous:'', partial:[]};
+  } else {
+    for (const el of state.partial || []) el.remove();
+    state.partial = [];
+  }
+  if (!text) return state;
+  let end, nextEnd;
+  while ((end=text.indexOf('\n',state.offset))>=0 && (nextEnd=text.indexOf('\n',end+1))>=0) {
+    appendReplyLine(container,text.slice(state.offset,end),state,null,text.slice(end+1,nextEnd));
+    state.offset=end+1;
+  }
+  const pending=text.slice(state.offset).split('\n'), transient={...state};
+  for (let i=0;i<pending.length;i++) appendReplyLine(container,pending[i],transient,state.partial,pending[i+1]);
+  state.previous=text;
+  return state;
 }
 
 function conversationRows(raw) {
@@ -291,8 +436,7 @@ function paintOutput() {
   $('liveNote').textContent = count ? '已生成 ' + count + ' 字，核验后显示正文' : '';
   if (output.painted !== text) {
     output.painted = text;
-    $('liveText').replaceChildren();
-    if (text) appendReply($('liveText'), text);
+    output.renderer = updateStreamingReply($('liveText'), text, output.renderer);
   }
   if (stick) box.scrollTop = box.scrollHeight;
   syncJump();
@@ -308,6 +452,46 @@ function applyPart(current, part) {
     if (current === output) paintOutput();
   });
 }
+// Prefer a single live stream on high-RTT links. Old hosts and buffering
+// proxies fall back to the existing cursor-based long-poll path.
+async function followLiveStream(current, active) {
+  const params = new URLSearchParams({session_id:current.sid, ...current.position,
+    pending_chars:current.pendingChars, stream:1});
+  const controller=current.controller;
+  let timeout, position=current.position;
+  const arm = () => { clearTimeout(timeout); timeout=setTimeout(() => controller.abort(), 4000); };
+  arm();
+  try {
+    const res=await fetch('/api/live?'+params,{headers:{Authorization:'Bearer '+token},
+      cache:'no-store',signal:controller.signal});
+    if (!active() || !res.ok || !res.body || !res.headers.get('Content-Type')?.startsWith('text/event-stream')) return false;
+    const reader=res.body.getReader(), decoder=new TextDecoder();
+    let buffer='';
+    while(active() && !document.hidden) {
+      const {done,value}=await reader.read();
+      if(done || !active() || document.hidden) return false;
+      arm();
+      buffer+=decoder.decode(value,{stream:true});
+      let split;
+      while((split=buffer.indexOf('\n\n'))>=0) {
+        const packet=buffer.slice(0,split); buffer=buffer.slice(split+2);
+        // A fallback state snapshot may already have moved the cursor. Rejoin
+        // from its authoritative position instead of appending stale deltas.
+        if(current.position!==position) return false;
+        if(!packet.startsWith('data: ')) continue;
+        const part=JSON.parse(packet.slice(6));
+        if(!part.ok || typeof part.text!=='string' || !Number.isInteger(part.offset)) return false;
+        if(!part.running) { stateTag=''; refresh(); return true; }
+        applyPart(current,part);
+        position=current.position;
+      }
+      if(buffer.length>4*1024*1024) return false;
+    }
+  } catch { /* Fall back to long polling with last accepted cursor. */ }
+  finally { clearTimeout(timeout); controller.abort(); }
+  return false;
+}
+
 async function followOutput() {
   if ((output && !output.done) || document.hidden || !token || !sessionId) return;
   if (output?.done) {
@@ -318,9 +502,14 @@ async function followOutput() {
     sid:sessionId, text:'', pendingChars:0, controller:new AbortController(),
     position:{cursor:'', offset:0}, updated:Date.now()
   };
+  const reader = current.reader = {};
+  const active = () => current === output && current.reader === reader && current.sid === sessionId;
   let retries = 0;
   try {
-    while (current === output && !document.hidden) {
+    if (window.ReadableStream && await followLiveStream(current, active)) return;
+    if (!active() || document.hidden) return;
+    if (current.controller.signal.aborted) current.controller = new AbortController();
+    while (active() && !document.hidden) {
       const position = current.position;
       const params = new URLSearchParams({session_id:current.sid, ...position, pending_chars:current.pendingChars});
       let part;
@@ -328,16 +517,16 @@ async function followOutput() {
         part = await api('/api/live?' + params, undefined, '', current.controller);
         retries = 0;
       } catch {
-        if (current !== output || document.hidden) return;
+        if (!active() || document.hidden) return;
         // 正文通道失败时保留当前位置，让下一次状态请求接管，避免反复清空同一条回复。
         current.updated = 0;
         retries = Math.min(retries + 1, 4);
         await new Promise(resolve => setTimeout(resolve, 450 * 2 ** (retries - 1)));
-        if (current !== output || current.sid !== sessionId || document.hidden) return;
+        if (!active() || document.hidden) return;
         current.controller = new AbortController();
         continue;
       }
-      if (current !== output || current.sid !== sessionId) return;
+      if (!active()) return;
       // 状态快照可能已补齐这批文字，丢弃迟到的旧响应。
       if (current.position !== position) continue;
       if (!part.running) {
@@ -350,9 +539,9 @@ async function followOutput() {
       applyPart(current, part);
     }
   } catch {
-    if (current === output) stateTag = '';
+    if (active()) stateTag = '';
   } finally {
-    if (current === output) { current.done = true; stateTag = ''; }
+    if (active()) { current.done = true; stateTag = ''; }
   }
 }
 let readingLatest = true;
@@ -476,6 +665,7 @@ function controls() {
   $('modelBtn').disabled = waiting || switching || !online || !windowId || !sessionId || Boolean(newDraft);
   $('attachBtn').disabled = switching || sending || !sessionId;
   $('sendBtn').firstElementChild.textContent = sending ? '发送中' : busy ? '排队' : '发送';
+  $('sendBtn').setAttribute('aria-busy', String(sending));
   $('sendBtn').disabled = waiting || !online || switching || sending || !sessionId || (newDraft && (!windowId || !draftSource)) || !($('input').value.trim() || fileDrafts.get(sessionId)?.length);
   $('stopBtn').disabled = switching || !online || actionsPending.has('/api/interrupt:' + sessionId);
   $('newSessionBtn').disabled = switching || !online || !windowId || !sessionId || sendingSessions.has(NEW_DRAFT_ID) || actionsPending.has('session');
@@ -643,15 +833,8 @@ async function readState(controller) {
     const nextSession = snap.session_id || data.session_id || '';
     const changed = windowId !== data.window_id || sessionId !== nextSession;
     const nextWindows = data.windows || [];
-    if (changed && sessionId && sessionId !== NEW_DRAFT_ID) {
-      const box = $('messages');
-      positions.delete(sessionId);
-      if (box.scrollHeight - box.clientHeight - box.scrollTop > 90) {
-        // 切回时恢复已翻过的分页，仅缓存最近四个阅读位置。
-        if (positions.size >= 4) positions.delete(positions.keys().next().value);
-        positions.set(sessionId, {top:box.scrollTop, leftEdge, rows:leftEdge === null ? [] : messages});
-      }
-    }
+    if (changed && sessionId && sessionId !== NEW_DRAFT_ID && !previewActive) rememberReadingPosition();
+    hideSessionPreview();
     for (const prev of windows) {
       const next = nextWindows.find(w => w.session_id === prev.session_id);
       if (next && windowLabel(prev) === '进行中' && windowLabel(next) === '空闲') unread.add(next.session_id);
@@ -676,6 +859,7 @@ async function readState(controller) {
     if (changed && $('workSheet').open) $('workSheet').close();
     if (changed || !data.live) clearOutput();
     $('currentProject').textContent = snap.project || (windowId ? '项目名暂不可用' : '等待电脑窗口');
+    if (changed) window.remoteFiles?.scopeChanged?.();
     if (changed || draftOwner !== sessionId) switchSessionDraft(sessionId, draftOwner === '');
     if (!following && sessionId && chosen !== sessionId) {
       if (chosen) notify('原会话已关闭，已切换到可用会话');
@@ -719,6 +903,7 @@ async function readState(controller) {
       else if (busy) empty.textContent = '';
       else showWelcome();
     }
+    rememberPreview(sessionId,$('currentTitle').textContent,messages);
     const prevPending = pendingKey;
     renderPending(data.pending || {}, win);
     controls();
@@ -727,7 +912,11 @@ async function readState(controller) {
       syncJump();
     }
     if (data.live) {
-      if (data.live_part?.running && position && output?.position === position) applyPart(output, data.live_part);
+      if (data.live_part?.running && position && output?.position === position) {
+        const part=data.live_part;
+        if (part.cursor !== position.cursor || part.offset !== position.offset ||
+            (part.pending_chars || 0) !== output.pendingChars) applyPart(output, part);
+      }
       followOutput();
     }
     status(!win ? '等待电脑窗口' : win.permission_id ? '等待授权' : win.question_id ? '等待回答' :
@@ -836,9 +1025,10 @@ async function listen(epoch) {
   if (!window.ReadableStream) return;
   const controller = new AbortController();
   stream = controller;
+  streamStartedAt = Date.now();
   try {
     const res = await fetch('/api/events?view=chat', { headers:{Authorization:'Bearer ' + token}, signal:controller.signal });
-    if (!res.ok || !res.body || epoch !== generation) return;
+    if (!res.ok || !res.body || epoch !== generation || stream !== controller) return;
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let chunk = '';
@@ -858,7 +1048,7 @@ async function listen(epoch) {
     }
   } catch { /* 窗口重连期间由状态轮询接管。 */ }
   finally {
-    if (epoch === generation && stream === controller) { lastPacket = 0; stream = null; stateTag = ''; }
+    if (epoch === generation && stream === controller) { lastPacket = 0; streamStartedAt = 0; stream = null; stateTag = ''; }
   }
 }
 
@@ -876,7 +1066,8 @@ function logout(message = '') {
   failures = 0;
   displayFailed = false;
   busy = switching = queued = false;
-  lastPacket = 0;
+  lastPacket = streamStartedAt = 0;
+  resumeConnection = null;
   try { localStorage.removeItem(TOKEN_KEY); } catch { /* 存储受限，仍清理内存。 */ }
   online = false;
   $('offline').hidden = true;
@@ -899,6 +1090,8 @@ function logout(message = '') {
   messages = [];
   sendingSessions.clear();
   positions.clear();
+  conversationPreview.clear();
+  hideSessionPreview();
   resetTree();
   if (typeof resetInlineWork === 'function') resetInlineWork();
   unread.clear();
@@ -932,12 +1125,19 @@ function enter() {
     if (epoch !== generation) return;
     if (document.hidden) return;
     const turn = ++cycle;
-    if (!stream && Date.now() >= retryAt) {
-      retryAt = Date.now() + 15000;
+    const now = Date.now();
+    // A proxy may keep the HTTP connection open while no heartbeat arrives.
+    // Resume promptly when the transport stalls, without a tight retry loop.
+    if (stream && now - Math.max(lastPacket, streamStartedAt) > 7000) {
+      stream.abort();
+      stream = null;
+      lastPacket = streamStartedAt = 0;
+    }
+    if (!stream && now >= retryAt) {
+      retryAt = now + 4000;
       listen(epoch);
     }
     // 收到响应头不代表事件能穿过代理。只有持续收到心跳的空闲页才降低快照频率。
-    const now = Date.now();
     if (failures || !lastPacket || now - lastPacket >= 2500 || now - lastCheck >= 6000) {
       lastCheck = now;
       await refresh();
@@ -953,12 +1153,32 @@ function enter() {
       reading?.controller.abort();
       reading = null;
       queued = false;
-      clearOutput();
+      if (output) {
+        output.done = true;
+        output.reader = null;
+        output.controller.abort();
+        output.updated = 0;
+      }
       stream?.abort();
       stream = null;
-      lastPacket = 0;
+      lastPacket = streamStartedAt = 0;
       stateTag = '';
     } else { retryAt = 0; tick(); loadSidebar(); }
+  };
+  resumeConnection = () => {
+    if (epoch !== generation || document.hidden) return;
+    clearTimeout(timer);
+    stream?.abort();
+    stream = null;
+    lastPacket = streamStartedAt = retryAt = 0;
+    if (output) {
+      output.reader = null;
+      output.done = true;
+      output.controller.abort();
+      output.updated = 0;
+    }
+    stateTag = '';
+    tick();
   };
   tick();
 }
@@ -1471,7 +1691,7 @@ $('retryBtn').onclick = async () => {
   $('retryBtn').disabled = true;
   try { await refresh(); } finally { $('retryBtn').disabled = false; }
 };
-window.addEventListener('online', refresh);
+window.addEventListener('online', () => resumeConnection ? resumeConnection() : refresh());
 $('followBtn').onclick = () => { dismissDrawer(); selectSession(following ? sessionId : ''); };
 $('quickNew').onclick = () => openNewDraft();
 $('newSessionBtn').onclick = () => openNewDraft($('projectSel').hidden ? '' : $('projectSel').value);

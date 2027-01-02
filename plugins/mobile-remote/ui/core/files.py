@@ -1,4 +1,4 @@
-"""远程文件操作。所有入口（包括回复中的路径）共用电脑端的共享目录。"""
+"""远程文件操作。当前项目默认只读，额外目录仍取电脑端显式共享。"""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote, unquote
 
-from .bridge import project_folder
+from .bridge import project_folder, session_project_folder
 from .uploads import valid_filename
 
 TEXT_LIMIT = 2 * 1024**2
@@ -37,7 +37,7 @@ MEDIA = {
     ".mov": "video/quicktime",
 }
 _WRITE = threading.Lock()
-_DENIED = "文件未共享，请在电脑「设置 → 远程对话 → 文件共享」添加所在文件夹"
+_DENIED = "文件不在当前会话项目或额外共享目录内，请切换会话，或在电脑「设置 → 远程对话 → 文件共享」添加所在文件夹"
 
 
 class FileError(Exception):
@@ -66,6 +66,20 @@ def _safe_root(path: Path, data: Path):
     )
 
 
+def _safe_auto_project(path: Path, data: Path):
+    # Automatic access is narrower than explicit sharing. Do not expose broad
+    # top-level roots, system trees or hidden paths based on a project mapping.
+    if not _safe_root(path, data) or len(path.parts) < (2 if os.name == "nt" else 3) or any(not _visible(part) for part in path.parts[1:]):
+        return False
+    system = (
+        [Path(value) for key in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData")
+         if (value := os.environ.get(key))]
+        if os.name == "nt"
+        else [Path(value) for value in ("/etc", "/proc", "/sys", "/dev", "/run", "/System", "/Library", "/var/lib", "/var/db")]
+    )
+    return not any(path.is_relative_to(root) for root in system)
+
+
 def shared_folders(config, data):
     folders = {}
     if isinstance(config, list):
@@ -83,9 +97,29 @@ def inbox(data):
     return path
 
 
-def _roots(service):
+def _roots(service, body=None):
     data = service.auth.data_dir().resolve()
-    return {inbox(data): True, **shared_folders(service.host_call(service.config).get("file_roots"), data)}
+    roots = {inbox(data): True, **shared_folders(service.host_call(service.config).get("file_roots"), data)}
+    body = body or {}
+    wid, sid = body.get("window_id"), body.get("session_id")
+    if not all(isinstance(x, str) and 0 < len(x) <= 256 for x in (wid, sid)):
+        return roots, None
+    raw = service.host_call(session_project_folder, wid, sid)
+    if not raw:
+        return roots, None
+    try:
+        project = Path(raw)
+        if (not _safe_auto_project(project, data)
+                or project.resolve(strict=True) != project or project.is_symlink()
+                or project.is_junction() or not project.is_dir()):
+            return roots, None
+    except (ValueError, OSError):
+        return roots, None
+    # The automatic grant is read-only. An existing explicit share retains its
+    # configured write policy, including a more specific child grant.
+    explicit = max((root for root in roots if project.is_relative_to(root)), key=lambda root: len(root.parts), default=None)
+    roots.setdefault(project, bool(explicit is not None and roots[explicit]))
+    return roots, project
 
 
 def _target(roots, raw, *, writing=False):
@@ -106,9 +140,11 @@ def _target(roots, raw, *, writing=False):
     return path, root
 
 
-def _listing(roots, raw):
+def _listing(roots, raw, project=None):
     if not raw:
-        return {"items": [{"path": str(r), "name": r.name, "dir": True, "write": w} for r, w in roots.items()]}
+        ordered = ([project] if project in roots else []) + [r for r in roots if r != project]
+        return {"items": [{"path": str(r), "name": r.name, "dir": True, "write": roots[r],
+                           **({"project": True} if r == project else {})} for r in ordered]}
     path, root = _target(roots, raw)
     items = []
     with os.scandir(path) as entries:
@@ -208,7 +244,7 @@ def _upload(handler, roots):
         out.close()
         if not handler.service.auth.is_valid(handler._token()):
             raise FileError("设备需要重新配对", 401)
-        _target(_roots(handler.service), str(parent), writing=True)
+        _target(_roots(handler.service)[0], str(parent), writing=True)
         # 原子发布且不替换已有文件。Windows 的 rename 自带同名保护。
         if os.name == "nt":
             os.rename(temp, path)
@@ -249,26 +285,33 @@ def _transfer(handler, path, preview):
 def handle_files(handler, action):
     """已配对设备专用。上传使用原始字节流，其他请求使用 JSON，不在网址暴露路径。"""
     try:
-        roots = _roots(handler.service)
         if action == "upload":
+            # Uploads continue to require explicit writable shares.
+            roots, _ = _roots(handler.service)
             result = _upload(handler, roots)
         else:
             body = handler._body(TEXT_LIMIT * 6 + 8192 if action == "save" else 32768)
             if body is None:
                 return
+            roots, project_root = _roots(handler.service, body)
             raw = body.get("path")
             if action == "list":
-                result = _listing(roots, raw)
+                result = _listing(roots, raw, project_root)
             elif action == "save":
                 result = _save(roots, body)
             elif action in ("preview", "download"):
                 if action == "download" and isinstance(raw, str) and raw and not Path(raw).is_absolute():
                     project = body.get("project")
-                    directory = (
-                        handler.service.host_call(project_folder, project)
-                        if isinstance(project, str) and project
-                        else ""
-                    )
+                    # Legacy links resolve a name only inside explicitly shared
+                    # roots. Scoped modern clients never trust that client name.
+                    if body.get("window_id") or body.get("session_id"):
+                        directory = str(project_root or "")
+                        if not directory:
+                            wid, sid = body.get("window_id"), body.get("session_id")
+                            if all(isinstance(x, str) and 0 < len(x) <= 256 for x in (wid, sid)):
+                                directory = handler.service.host_call(session_project_folder, wid, sid)
+                    else:
+                        directory = handler.service.host_call(project_folder, project) if isinstance(project, str) and project else ""
                     if not directory:
                         raise FileError("此会话没有项目目录，请使用文件的完整路径")
                     raw = str(Path(directory) / raw)
