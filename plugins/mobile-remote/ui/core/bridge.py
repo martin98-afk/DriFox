@@ -169,6 +169,8 @@ def history_projects(session_ids: set[str]) -> Dict[str, str]:
     """为未聚焦的窗口查已保存会话的项目，只读取历史索引。"""
     hist = _cap("session.history")
     try:
+        if hist and hist.get("project_map"):
+            return hist["project_map"](list(session_ids))
         rows = hist["list"](None) if hist else []
         return {
             r["session_id"]: str(r.get("project") or "")
@@ -410,6 +412,8 @@ def project_folder(name: str = "") -> str:
     if not project:
         return ""
     name = name or project["current"]()
+    if name and project.get("directory"):
+        return str((project["directory"]([name]) or {}).get(name, {}).get("root_dir") or "")
     return str((project["root_dirs"]([name]) or {}).get(name) or "") if name else ""
 
 
@@ -488,6 +492,8 @@ def history_page(project: str, search: str, offset: int) -> Dict[str, Any]:
     hist = _cap("session.history")
     if not hist:
         raise RuntimeError("桌面历史服务尚未就绪")
+    if hist.get("page"):
+        return hist["page"](project=project, search=search, offset=offset, limit=30)
     rows = hist["list"](project or None) or []
     search = search.strip().casefold()
     rows = [

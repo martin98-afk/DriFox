@@ -1612,3 +1612,21 @@ def test_model_picker_prefers_one_directory_call(remote, monkeypatch):
     assert result["ok"] and result["current"] == "m"
     assert result["providers"] == [{"id": "p", "label": "Provider", "models": ["m"]}]
     assert calls == [("", {"catalog": True, "names_only": True})]
+
+
+def test_library_projection_preferred(monkeypatch):
+    caps = {
+        "session.history": {
+            "page": lambda **kwargs: {"sessions": [{"session_id": "x"}], "more": True},
+            "project_map": lambda ids: {"x": "p"},
+            "list": lambda *args: pytest.fail("whole history must not be sent"),
+        },
+        "project.read": {
+            "directory": lambda names: {"p": {"root_dir": "/durable"}},
+            "root_dirs": lambda names: pytest.fail("desktop temporary directory must not be shared"),
+        },
+    }
+    monkeypatch.setattr(bridge, "_cap", caps.get)
+    assert bridge.history_page("p", "", 0) == {"sessions": [{"session_id": "x"}], "more": True}
+    assert bridge.history_projects({"x"}) == {"x": "p"}
+    assert bridge.project_folder("p") == "/durable"

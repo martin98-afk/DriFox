@@ -262,6 +262,9 @@ class SessionClient(QObject):
     memory_manager = property(lambda self: engine_memory() if self._read("memory_ready") else None)
     history_manager = property(lambda self: shared_history())
     session_store = property(lambda self: session_queries())
+
+    def project_directory(self, projects):
+        return shared_history().frontend_project_directory(list(projects))
     tool_resources = property(lambda self: self._workspace if self._read("tools_ready") else None)
     file_recorder = property(lambda self: self._workspace if self._read("recorder_ready") else None)
     hook_manager = property(lambda self: self if self._read("hooks_ready") else None)

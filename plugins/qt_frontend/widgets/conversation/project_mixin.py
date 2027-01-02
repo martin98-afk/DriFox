@@ -471,6 +471,10 @@ class ProjectMixin(ConversationHost):
         """
         meta_map: Dict[str, Dict[str, int]] = {p: {"sessions": 0, "worktrees": 0} for p in projects}
         try:
+            directory = getattr(self.backend, "project_directory", None)
+            if callable(directory):
+                return {name: {"sessions": row["sessions"], "worktrees": row["worktrees"]}
+                        for name, row in directory(projects).items()}
             # 会话数（SQL COUNT DISTINCT session_id 去重统计）
             if self.backend and self.backend.session_store:
                 session_counts = self.backend.session_store.get_session_counts()
@@ -494,7 +498,11 @@ class ProjectMixin(ConversationHost):
         """
         root_dir_map: Dict[str, str] = {}
         try:
-            if self.backend and self.backend.memory_manager:
+            directory = getattr(self.backend, "project_directory", None)
+            if callable(directory):
+                root_dir_map.update({name: row["root_dir"] for name, row in directory(projects).items()
+                                     if row["root_dir"]})
+            elif self.backend and self.backend.memory_manager:
                 for p in projects:
                     wd = self.backend.memory_manager.get_working_directory(p)
                     if wd:

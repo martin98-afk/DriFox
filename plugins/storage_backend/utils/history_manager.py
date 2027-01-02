@@ -1441,6 +1441,46 @@ class HistoryManager:
             logger.warning(f"[HistoryManager] 快速取最近会话失败: {e}")
             return []
 
+    def frontend_history_page(self, project="", search="", offset=0, limit=30):
+        """Bounded public history projection, executed only by storage authority."""
+        offset = max(0, int(offset))
+        limit = min(120, max(1, int(limit)))
+        needle = str(search or "").strip().casefold()
+        rows = [r for r in self.get_history_list(project or None)
+                if isinstance(r, dict) and r.get("session_id")
+                and needle in str(r.get("title") or r.get("name") or "").casefold()]
+        page = rows[offset:offset + limit]
+        return {
+            "sessions": [{
+                "session_id": str(r["session_id"]),
+                "title": str(r.get("title") or r.get("name") or ""),
+                "updated_at": r.get("updated_at") or r.get("last_time") or r.get("timestamp") or "",
+                "project": str(r.get("project") or ""),
+            } for r in page],
+            "more": offset + len(page) < len(rows),
+        }
+
+    def frontend_project_map(self, session_ids):
+        ids = set(session_ids)
+        return {r["session_id"]: str(r.get("project") or "")
+                for r in self.get_history_list()
+                if isinstance(r, dict) and r.get("session_id") in ids}
+
+    def frontend_project_directory(self, names=None):
+        """Batch directory: project metadata and durable workdir, no UI cache."""
+        from ..dependencies import active
+
+        storage = active()
+        counts = storage.get_session_counts()
+        workdirs = getattr(storage, "project_workdir", None)
+        paths = workdirs.list_all() if workdirs is not None else {}
+        names = list(self.get_project_list()) if names is None else list(names)
+        return {
+            name: {"sessions": counts.get(name, 0), "worktrees": int(bool(paths.get(name))),
+                   "root_dir": paths.get(name) or ""}
+            for name in names
+        }
+
     def get_history_list(
         self,
         project: Optional[str] = None,

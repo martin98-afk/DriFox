@@ -166,6 +166,8 @@ def _session_history(host: Any):
 
     return {
         "list": list_sessions,
+        "page": lambda **kwargs: _history().frontend_history_page(**kwargs),
+        "project_map": lambda session_ids: _history().frontend_project_map(session_ids),
         "sidebar": sidebar,
         "archived": list_archived,
         "archived_with_metadata": list_archived_with_metadata,
@@ -507,6 +509,7 @@ def _project_read(host: Any):
         "list": list_projects,
         "meta": meta,
         "root_dirs": root_dirs,
+        "directory": lambda projects=None: _history().frontend_project_directory(projects),
     }
 
 

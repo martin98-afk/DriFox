@@ -16,6 +16,9 @@ from .dependencies import gateway
 _HISTORY_READS = frozenset(
     {
         "get_history_list",
+        "frontend_history_page",
+        "frontend_project_map",
+        "frontend_project_directory",
         "get_recent_lightweight",
         "get_projects",
         "get_project_list",
