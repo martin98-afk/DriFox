@@ -357,6 +357,71 @@ function replyText(index) {
   return parts.join('\n\n');
 }
 
+function editUserDraft(m) {
+  // 只修改当前输入框，不替换历史、发送消息或丢掉尚未发送的草稿。
+  if (switching || previewActive || !sessionId || newDraft || sendingSessions.has(sessionId) ||
+      !messages.some(item => item.index === m.index && item.role === 'user' && item.content === m.content)) return;
+  const input = $('input');
+  if (input.disabled || $('composer').hidden) return;
+  if (input.value.trim() && input.value !== m.content) {
+    notify('请先处理当前输入框中的草稿');
+    return;
+  }
+  input.value = m.content;
+  saveDraft(sessionId, input.value);
+  fitInput();
+  controls();
+  input.focus();
+  notify('已复制文字到输入框，可修改后发送；原附件需重新选择');
+}
+
+async function mutateUserRound(m, operation) {
+  const target = sessionId, wid = windowId, version = messageVersion;
+  if (switching || previewActive || !online || busy || !version || !target || newDraft ||
+      sendingSessions.has(target) || actionsPending.has('session') ||
+      !messages.some(item => item.index === m.index && item.role === 'user' && item.content === m.content)) {
+    notify('请等待会话空闲并同步后再操作');
+    return;
+  }
+  const input = $('input');
+  if (operation === 'undo' && (input.value.trim() || fileDrafts.get(target)?.length)) {
+    notify('请先处理当前草稿和附件');
+    return;
+  }
+  const prompt = operation === 'undo' ? '撤销到此条用户消息之前，并把文字放回输入框？此操作不回退文件。' :
+    '删除该条用户消息及对应回复？此操作不回退文件。';
+  if (!window.confirm(prompt)) return;
+  if (target !== sessionId || version !== messageVersion || wid !== windowId) return;
+  actionsPending.add('session');
+  controls();
+  try {
+    const data = await api('/api/message/action', {window_id:wid,session_id:target,action:operation,index:m.index,message_version:version});
+    if (target === sessionId && wid === windowId) {
+      // 历史索引已变化，不能复用旧分页或预览。
+      revisionGuard();
+      stateTag = messageVersion = '';
+      leftEdge = null;
+      positions.delete(target);
+      conversationPreview.delete(target);
+      if (operation === 'undo' && data.draft) {
+        if (!input.value.trim()) {
+          input.value = data.draft;
+          saveDraft(target, data.draft);
+          fitInput();
+        } else notify('已撤销，请从复制的消息重新填写草稿');
+      }
+      notify(operation === 'undo' ? '已撤销对话' : '已删除该轮消息');
+      await refresh();
+    }
+  } catch (err) {
+    notify(err.message);
+    await refresh();
+  } finally {
+    actionsPending.delete('session');
+    controls();
+  }
+}
+
 function messageRow(m) {
   const row = node('article', null, 'msg ' + m.role);
   const body = node('div', null, 'message-body');
@@ -369,6 +434,23 @@ function messageRow(m) {
     appendReply(body, m.content);
   } else body.textContent = m.content;
   row.append(body);
+  if (m.role === 'user') {
+    const actions = node('div',null,'user-actions');
+    const edit = node('button','编辑重发','user-action');
+    edit.type = 'button';
+    edit.title = '复制本条消息文字到输入框，编辑后作为新消息发送；附件需重新选择';
+    edit.onclick = () => editUserDraft(m);
+    const undo = node('button','撤销到此','user-action');
+    undo.type = 'button';
+    undo.title = '撤销当前及后续对话，不回退文件';
+    undo.onclick = () => mutateUserRound(m,'undo');
+    const remove = node('button','删除','user-action');
+    remove.type = 'button';
+    remove.title = '删除本轮消息，不删除文件';
+    remove.onclick = () => mutateUserRound(m,'delete');
+    actions.append(copyButton(() => m.content, '消息'), edit, undo, remove);
+    row.append(actions);
+  }
   return row;
 }
 
@@ -618,12 +700,12 @@ function showNewDraft(wid, sid, project) {
     $('currentTitle').textContent = '新对话草稿';
     $('origin').textContent = '未创建会话';
     $('origin').hidden = false;
-    $('modelBtn').firstElementChild.textContent = '模型';
-    $('modelBtn').title = '发送首条消息后可切换模型';
     renderPending({}, null);
     renderMessages([], true);
     showWelcome();
   }
+  $('modelBtn').firstElementChild.textContent = newDraft.model || '模型';
+  $('modelBtn').title = newDraft.model ? '首条消息使用 ' + newDraft.model : '选择新会话模型';
   renderSessionStatus();
   controls();
   status(wid && sid ? '已连接' : '等待电脑窗口', wid && sid ? 'on' : '');
@@ -633,7 +715,7 @@ function openNewDraft(project = '') {
   const source = newDraft ? draftSource : sessionId;
   revisionGuard();
   following = false;
-  setNewDraft({source, project});
+  setNewDraft({...newDraft, source, project});
   dismissDrawer();
   showNewDraft(windowId, source, windows.find(w => w.session_id === source)?.project);
   refresh();
@@ -661,12 +743,12 @@ function controls() {
     if (!waiting) fitInput();
   }
   $('input').placeholder = busy ? '补充或排队…' : physicalKeyboard.matches ? '给 DriFox 发消息，Shift + Enter 换行' : '给 DriFox 发消息…';
-  $('input').disabled = waiting || switching || !sessionId;
-  $('modelBtn').disabled = waiting || switching || !online || !windowId || !sessionId || Boolean(newDraft);
+  $('input').disabled = waiting || switching || actionsPending.has('session') || !sessionId;
+  $('modelBtn').disabled = waiting || switching || !online || !windowId || !sessionId || (newDraft && (!draftSource || sending));
   $('attachBtn').disabled = switching || sending || !sessionId;
   $('sendBtn').firstElementChild.textContent = sending ? '发送中' : busy ? '排队' : '发送';
   $('sendBtn').setAttribute('aria-busy', String(sending));
-  $('sendBtn').disabled = waiting || !online || switching || sending || !sessionId || (newDraft && (!windowId || !draftSource)) || !($('input').value.trim() || fileDrafts.get(sessionId)?.length);
+  $('sendBtn').disabled = waiting || !online || switching || sending || actionsPending.has('session') || !sessionId || (newDraft && (!windowId || !draftSource)) || !($('input').value.trim() || fileDrafts.get(sessionId)?.length);
   $('stopBtn').disabled = switching || !online || actionsPending.has('/api/interrupt:' + sessionId);
   $('newSessionBtn').disabled = switching || !online || !windowId || !sessionId || sendingSessions.has(NEW_DRAFT_ID) || actionsPending.has('session');
   $('quickNew').disabled = $('newSessionBtn').disabled;
@@ -889,6 +971,11 @@ async function readState(controller) {
     const unchanged = !changed && snap.messages_unchanged && snap.message_version === messageVersion;
     const tail = unchanged ? messages : (snap.messages || []);
     if (!unchanged) {
+      if (!changed && messageVersion && snap.message_version !== messageVersion &&
+          messages.length && (snap.total || 0) <= messages.at(-1).index) {
+        leftEdge = null;
+        positions.delete(sessionId);
+      }
       const older = leftEdge === null ? [] : (saved?.rows || messages).filter(m => m.index >= leftEdge && m.index < snap.offset);
       if (older.length && tail.length && older.at(-1).index + 1 !== tail[0].index) {
         leftEdge = null;
@@ -1000,6 +1087,20 @@ function scheduleRefresh() {
   queueMicrotask(() => { refreshScheduled = false; refresh(); });
 }
 function handleEvent(event) {
+  if (event.type === 'activity' && event.event?.event_type === 'history_changed') {
+    const sid = event.event.session_id;
+    positions.delete(sid);
+    conversationPreview.delete(sid);
+    if (sid === sessionId) {
+      leftEdge = null;
+      messageVersion = '';
+      stateTag = '';
+      revisionGuard();
+      scheduleRefresh();
+    }
+    queueSidebar();
+    return;
+  }
   if (event.type === 'windows' || event.type === 'session_state') queueSidebar();
   // Other sessions can also raise or clear the attention counter without opening the drawer.
   if (event.type === 'session_state' || (event.type === 'changed' && event.session_id === sessionId)) {
@@ -1530,28 +1631,28 @@ $('effortSelect').onchange = async () => {
   }
 };
 async function loadModels() {
-  const target = modelTarget = {window_id:windowId,session_id:sessionId,filter:'',providers:[]};
+  const target = modelTarget = {window_id:windowId,session_id:newDraft ? draftSource : sessionId,draft:newDraft,filter:'',providers:[]};
   $('providers').replaceChildren();
   $('modelList').replaceChildren();
   $('modelApply').disabled = true;
-  $('modelApply').textContent = '应用到此会话';
+  $('modelApply').textContent = target.draft ? '用于新会话' : '应用到此会话';
   $('modelStatus').className = '';
   $('modelStatus').textContent = '正在读取模型…';
   $('modelSearch').value = '';
   $('effortSelect').disabled = false;
   paintEffort(target, null);
   const scope = new URLSearchParams({window_id:target.window_id,session_id:target.session_id});
-  api('/api/effort?' + scope).then(data => {
+  if (!target.draft) api('/api/effort?' + scope).then(data => {
     if (target === modelTarget && $('modelSheet').open) paintEffort(target, data.effort);
   }).catch(() => { /* Old hosts and models without effort keep the selector hidden. */ });
   try {
-    const data = await api('/api/models?' + new URLSearchParams({window_id:windowId,session_id:sessionId,catalog:1}));
-    if (modelTarget !== target || !$('modelSheet').open) return;
+    const data = await api('/api/models?' + new URLSearchParams({window_id:target.window_id,session_id:target.session_id,catalog:1}));
+    if (modelTarget !== target || !$('modelSheet').open || (target.draft && (newDraft !== target.draft || draftSource !== target.session_id || windowId !== target.window_id))) return;
     if (!data.providers.length) throw new Error('请先在电脑配置聊天服务商');
     if (!data.providers.every(p => Array.isArray(p.models))) throw new Error('请更新并重启电脑端');
     target.providers = data.providers.sort((a,b) => Number(b.id === data.provider) - Number(a.id === data.provider));
-    target.provider = target.currentProvider = data.provider;
-    target.name = target.current = data.current;
+    target.provider = target.currentProvider = target.draft?.provider || data.provider;
+    target.name = target.current = target.draft?.model || data.current;
     for (const p of [{id:'',label:'全部'}, ...target.providers]) {
       const btn = node('button',p.label);
       btn.setAttribute('aria-pressed',String(!p.id));
@@ -1564,8 +1665,9 @@ async function loadModels() {
       };
       $('providers').append(btn);
     }
-    $('modelStatus').textContent = data.current ? '当前 · ' + data.current : '选择下次回复使用的模型';
+    $('modelStatus').textContent = target.draft ? (target.name ? '首条消息 · ' + target.name : '选择首条消息使用的模型') : data.current ? '当前 · ' + data.current : '选择下次回复使用的模型';
     paintModels();
+    if (target.draft) $('modelApply').disabled = !target.providers.some(p => p.id === target.provider && p.models.includes(target.name));
     $('modelList').querySelector('[aria-pressed=true]')?.scrollIntoView({block:'nearest'});
   } catch (err) {
     if (target !== modelTarget) return;
@@ -1584,7 +1686,18 @@ $('modelBtn').onclick = () => {
 $('modelSheet').onclose = () => { modelTarget = null; };
 $('modelApply').onclick = async () => {
   const t = modelTarget;
-  if (!t || t.saving || !t.name || t.window_id !== windowId || t.session_id !== sessionId) return;
+  if (!t || t.saving || !t.name || t.window_id !== windowId) return;
+  if (t.draft) {
+    if (newDraft !== t.draft || sessionId !== NEW_DRAFT_ID || draftSource !== t.session_id ||
+        sendingSessions.has(NEW_DRAFT_ID) || !t.providers.some(p => p.id === t.provider && p.models.includes(t.name))) return;
+    setNewDraft({...newDraft, provider:t.provider, model:t.name});
+    $('modelBtn').firstElementChild.textContent = t.name;
+    $('modelBtn').title = '首条消息使用 ' + t.name;
+    $('modelSheet').close();
+    notify('新会话将使用 ' + t.name);
+    return;
+  }
+  if (newDraft || t.session_id !== sessionId) return;
   t.saving = true;
   $('effortSelect').disabled = true;
   $('modelApply').disabled = true;
@@ -1754,7 +1867,13 @@ async function sendMessage(steer) {
   const target = sessionId;
   const starting = newDraft;
   const body = {window_id:windowId, session_id:starting ? draftSource : target, text:draft.trim()};
-  if (starting) body.project = starting.project;
+  if (starting) {
+    body.project = starting.project;
+    if (starting.provider && starting.model) {
+      body.provider = starting.provider;
+      body.model = starting.model;
+    }
+  }
   if (steer) body.request_id = runId;
   const files = fileDrafts.get(target);
   const epoch = generation;

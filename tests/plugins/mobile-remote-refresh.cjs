@@ -6,10 +6,15 @@ const vm = require('node:vm');
 function page() {
   const noop = () => {};
   const el = {open:true, value:'', dataset:{}, addEventListener:noop, querySelector:() => ({})};
+  const elements = new Map();
+  const element = id => {
+    if (!elements.has(id)) elements.set(id, {...el, dataset:{}});
+    return elements.get(id);
+  };
   const requests = [];
   const ctx = vm.createContext({
     AbortController, queueMicrotask, setInterval:noop, setTimeout:noop, clearTimeout:noop,
-    document:{documentElement:el, getElementById:() => el, querySelector:() => el, querySelectorAll:() => []},
+    document:{documentElement:el, getElementById:element, querySelector:() => el, querySelectorAll:() => []},
     navigator:{}, window:el, matchMedia:() => el, setupPairing:() => ({show:noop})
   });
   vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), ctx);
@@ -194,6 +199,7 @@ toolGroups();
 async function newChatDraft() {
   const {ctx} = page();
   const realRead = vm.runInContext('realReadState', ctx);
+  const applyModel = ctx.document.getElementById('modelApply').onclick;
   const calls = [];
   const elements = new Map();
   ctx.document.getElementById = id => {
@@ -220,6 +226,10 @@ async function newChatDraft() {
   ctx.openNewDraft('乙');
   const input = ctx.document.getElementById('input');
   input.value = '首条消息';
+  // 选择草稿模型仅落本地；不能调用 /api/model 或修改来源会话。
+  vm.runInContext("modelTarget = {window_id:'w',session_id:'desktop',draft:newDraft,provider:'p2',name:'m2',providers:[{id:'p2',models:['m2']}]} ", ctx);
+  await applyModel();
+  assert.equal(vm.runInContext('newDraft.model', ctx), 'm2');
   await realRead(new AbortController());
   assert.equal(calls.length, 0);
   await ctx.sendMessage(false);
@@ -227,15 +237,74 @@ async function newChatDraft() {
   reject = false;
   await ctx.sendMessage(false);
   assert.deepEqual(JSON.parse(JSON.stringify(calls[1])), {
-    path:'/api/send-new', body:{window_id:'w', session_id:'desktop', text:'首条消息', project:'乙'}
+    path:'/api/send-new', body:{window_id:'w', session_id:'desktop', text:'首条消息', project:'乙', provider:'p2', model:'m2'}
   });
   assert.equal(vm.runInContext('chosen', ctx), 'new');
   assert.equal(input.value, '');
 }
 
+function userMessageActions() {
+  const {ctx} = page();
+  const input = {value:'', disabled:false, focus(){}};
+  const composer = {hidden:false};
+  const elements = new Map([['input', input], ['composer', composer]]);
+  ctx.document.getElementById = id => elements.get(id) || {hidden:false};
+  ctx.fitInput = ctx.controls = ctx.notify = () => {};
+  ctx.row = {role:'user', index:2, content:'原始问题'};
+  vm.runInContext("sessionId = 'S'; messages = [row]", ctx);
+  ctx.editUserDraft(ctx.row);
+  assert.equal(input.value, '原始问题');
+  assert.equal(vm.runInContext("drafts.get('S')", ctx), '原始问题');
+  input.value = '未发送草稿';
+  ctx.editUserDraft(ctx.row);
+  assert.equal(input.value, '未发送草稿');
+  input.value = '';
+  vm.runInContext("previewActive = true", ctx);
+  ctx.editUserDraft(ctx.row);
+  assert.equal(input.value, '');
+  vm.runInContext("previewActive = false; messages = []", ctx);
+  ctx.editUserDraft(ctx.row);
+  assert.equal(input.value, '');
+}
+async function userMessageMutation() {
+  const {ctx} = page();
+  const elements = new Map(), calls = [];
+  ctx.document.getElementById = id => {
+    if (!elements.has(id)) elements.set(id,{value:'', hidden:false});
+    return elements.get(id);
+  };
+  ctx.fitInput = ctx.controls = ctx.notify = ctx.refresh = () => {};
+  ctx.row = {role:'user', index:0, content:'旧问题'};
+  vm.runInContext("sessionId = 'S'; windowId = 'W'; messages = [row]; messageVersion = 'E:1'; online = true", ctx);
+  let confirm = false;
+  ctx.window.confirm = () => confirm;
+  ctx.api = async (path, body) => {
+    calls.push({path,body});
+    return {ok:true,draft:'旧问题'};
+  };
+  await ctx.mutateUserRound(ctx.row,'undo');
+  assert.equal(calls.length, 0);
+  confirm = true;
+  vm.runInContext('busy = true',ctx);
+  await ctx.mutateUserRound(ctx.row,'undo');
+  assert.equal(calls.length, 0);
+  vm.runInContext('busy = false',ctx);
+  ctx.document.getElementById('input').value = '未发送草稿';
+  await ctx.mutateUserRound(ctx.row,'undo');
+  assert.equal(calls.length, 0);
+  ctx.document.getElementById('input').value = '';
+  await ctx.mutateUserRound(ctx.row,'undo');
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[0])), {path:'/api/message/action',
+    body:{window_id:'W',session_id:'S',action:'undo',index:0,message_version:'E:1'}});
+  assert.equal(ctx.document.getElementById('input').value, '旧问题');
+  assert.equal(vm.runInContext('messageVersion',ctx), '');
+}
+
+userMessageActions();
+
 richStreaming();
 previewCacheBounds();
-Promise.all([conversation(), sidebar(), newChatDraft(), liveTransport()]).catch(err => {
+Promise.all([conversation(), sidebar(), newChatDraft(), liveTransport(), userMessageMutation()]).catch(err => {
   console.error(err);
   process.exitCode = 1;
 });

@@ -85,6 +85,7 @@ def register_system(services):
         services.register("session.interrupt", factory("session.ui_session_interrupt"))
         services.register("session.new", factory("session.ui_session_new"))
         services.register("session.thread", factory("session.ui_session_thread"))
+        services.register("session.message_action", factory("session.ui_session_message_action"))
         services.register("session.send", factory("session.ui_session_send"))
         services.register("session.library", factory("session.ui_session_library"))
         services.register("session.command", factory("session.ui_session_command"))

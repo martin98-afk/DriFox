@@ -117,6 +117,155 @@ def test_background_thread_requires_first_message_and_discards_rejected_start(qa
     assert backend._ui_session_id == source.session_id
 
 
+
+def test_background_thread_explicit_model_is_set_before_runner(qapp, monkeypatch):
+    from types import SimpleNamespace
+    from plugins.session_backend.capabilities import ui_core
+
+    backend, _, source, _, engines = _make_backend()
+    backend._history_manager = SimpleNamespace(peek_session_record=lambda sid: None)
+    backend.set_current_session(source)
+    source.metadata["model"] = {"config_id": "p1", "model_name": "m1"}
+    selection = SimpleNamespace(
+        _valid_configs={"p2": {"capability_type": "chat"}, "embed": {"capability_type": "embedding"}},
+        _get_model_list_for_provider=lambda p: ["m2"],
+        _resolve_model_config_for=lambda p, m: {"provider_name": "Provider 2"},
+    )
+    client = SimpleNamespace(
+        backend=backend, open_threads={}, _get_current_model_config=lambda: {}, selection=lambda: selection
+    )
+    monkeypatch.setattr(ui_core, "_resolve_window_by_id", lambda wid: client)
+    original_factory = backend._session_engine_factory
+    configured = []
+
+    def factory(session):
+        configured.append(dict(session.metadata["model"]))
+        return original_factory(session)
+
+    backend._session_engine_factory = factory
+    start = ui_core._session_thread(client)["start"]
+    owned = set(backend._owned_session_ids)
+    for provider, model in (("bad", "m2"), ("p2", "bad"), ("embed", "m2"), ("p2", "")):
+        assert "error" in start("win-p2b", source_id=source.session_id, text="first", provider=provider, model=model)
+    assert set(backend._owned_session_ids) == owned
+    assert not configured
+    result = start("win-p2b", source_id=source.session_id, text="first", provider="p2", model="m2")
+    assert configured == [{"config_id": "p2", "model_name": "m2", "provider_name": "Provider 2"}]
+    assert engines[result["session_id"]].sent == [("first", {})]
+    assert source.metadata["model"] == {"config_id": "p1", "model_name": "m1"}
+    assert backend._ui_session_id == source.session_id
+
+
+
+def test_remote_message_actions_use_owned_versioned_rounds(qapp, monkeypatch):
+    from copy import deepcopy
+    from types import SimpleNamespace
+    from plugins.session_backend.capabilities import ui_core
+    from plugins.session_backend.capabilities.chat_projection import chat_page, message_version
+
+    backend, service, source, other, engines = _make_backend()
+    backend.set_current_session(source)
+    source.set_messages([
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c", "content": "fixture"},
+        {"role": "assistant", "content": "answer"},
+        {"role": "user", "content": "second"},
+        {"role": "assistant", "content": "reply"},
+    ])
+    other.set_messages([{"role": "user", "content": "unchanged"}])
+    writes = []
+    backend._history_manager = SimpleNamespace(
+        update_session_by_id=lambda sid, messages, **kwargs: writes.append((sid, deepcopy(messages))) or True,
+        save_cleared_session=lambda sid, **kwargs: writes.append((sid, [])) or True,
+    )
+    client = SimpleNamespace(backend=backend)
+    monkeypatch.setattr(ui_core, "_resolve_window_by_id", lambda wid: client if wid == "win-p2b" else None)
+    monkeypatch.setattr(backend, "_publish_session_activity", lambda *args: None)
+    action = ui_core._session_message_action(client)
+    sid = source.session_id
+    page = chat_page(source, 20)
+    version = page["message_version"]
+    assert [m["content"] for m in page["messages"]] == ["first", "answer", "second", "reply"]
+    assert not action("wrong", sid, "delete", 0, version)["ok"]
+    assert not action("win-p2b", sid, "delete", 1, version)["ok"]  # assistant row
+    assert not action("win-p2b", sid, "delete", 0, "stale")["ok"]
+    assert not writes
+    assert action("win-p2b", sid, "delete", 0, version)["ok"]
+    assert [m["content"] for m in source.messages] == ["second", "reply"]
+    assert writes[-1][0] == sid and len(writes[-1][1]) == 2
+    assert other.messages[0]["content"] == "unchanged"
+    assert not action("win-p2b", sid, "undo", 0, version)["ok"]
+    result = action("win-p2b", sid, "undo", 0, message_version(source))
+    assert result["ok"] and result["draft"] == "second"
+    assert not source.messages and writes[-1] == (sid, [])
+    assert backend._ui_session_id == sid
+
+
+def test_remote_message_actions_reject_busy_and_protected_rounds(qapp, monkeypatch):
+    from types import SimpleNamespace
+    from plugins.session_backend.capabilities import ui_core
+    from plugins.session_backend.capabilities.chat_projection import message_version
+
+    backend, _, source, _, _ = _make_backend()
+    backend.set_current_session(source)
+    backend._history_manager = SimpleNamespace(
+        update_session_by_id=lambda *a, **k: pytest.fail("拒绝操作不能写入历史"),
+        save_cleared_session=lambda *a, **k: pytest.fail("拒绝操作不能清空历史"),
+    )
+    client = SimpleNamespace(backend=backend)
+    monkeypatch.setattr(ui_core, "_resolve_window_by_id", lambda wid: client)
+    action = ui_core._session_message_action(client)
+    source.set_messages([{"role": "user", "content": "first", "_input_attachments": ["fixture.txt"]}])
+    sid = source.session_id
+    assert not action("win-p2b", sid, "undo", 0, message_version(source))["ok"]
+    source.set_messages([{"role": "user", "content": "mail", "_hook_event": "TeamMail", "_turn_id": "m"}])
+    assert not action("win-p2b", sid, "delete", 0, message_version(source))["ok"]
+    source.set_messages([{"role": "user", "content": "first"}])
+    monkeypatch.setattr(backend, "session_removal_busy", lambda sid: True)
+    assert not action("win-p2b", sid, "delete", 0, message_version(source))["ok"]
+
+
+
+def test_remote_message_actions_persist_to_sqlite(qapp, monkeypatch, tmp_path):
+    from plugins.session_backend.capabilities.chat_projection import message_version
+    from plugins.session_backend.services.message_actions import edit_round
+    from plugins.storage_backend.store.session_store import SessionStore
+    from plugins.storage_backend.utils.db_manager import DatabaseManager
+    from tests.core.test_message_log import history
+
+    monkeypatch.setattr(SessionStore, "_instance", None)
+    monkeypatch.setattr(DatabaseManager, "_instance", None)
+    monkeypatch.setattr(SessionStore, "_start_background_maintenance", lambda *args: None)
+    store = SessionStore(str(tmp_path))
+    assert store.is_initialized
+    try:
+        hm = history(store, monkeypatch, tmp_path)
+        backend, _, source, other, _ = _make_backend()
+        backend._history_manager = hm
+        backend.set_current_session(source)
+        messages = [
+            {"role": "user", "content": "first"}, {"role": "assistant", "content": "reply1"},
+            {"role": "user", "content": "second"}, {"role": "assistant", "content": "reply2"},
+        ]
+        source.set_messages(messages)
+        other.set_messages([{"role": "user", "content": "neighbor"}])
+        assert hm.save_session(source.messages, session_id=source.session_id, title="target")
+        assert hm.save_session(other.messages, session_id=other.session_id, title="neighbor")
+        hm.flush()
+        monkeypatch.setattr(backend, "_publish_session_activity", lambda *args: None)
+        assert edit_round(backend, source.session_id, "delete", 0, message_version(source))["ok"]
+        hm.flush()
+        assert [m["content"] for m in store.get_full_messages(source.session_id)] == ["second", "reply2"]
+        assert [m["content"] for m in store.get_full_messages(other.session_id)] == ["neighbor"]
+        assert edit_round(backend, source.session_id, "undo", 0, message_version(source))["ok"]
+        hm.flush()
+        assert store.get_full_messages(source.session_id) == []
+        assert [m["content"] for m in store.get_full_messages(other.session_id)] == ["neighbor"]
+    finally:
+        store.close()
+
+
 def test_send_to_session_creates_runner_and_drives_engine(qapp):
     backend, svc, sa, sb, engines = _make_backend()
 

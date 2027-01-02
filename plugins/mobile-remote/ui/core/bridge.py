@@ -573,7 +573,7 @@ def interrupt(window_id: str, session_id: str, request_id: str = "") -> bool:
 
 
 
-def start_session(window_id: str, session_id: str, text: str, project: str = "", attachments=None) -> dict:
+def start_session(window_id: str, session_id: str, text: str, project: str = "", attachments=None, provider: str = "", model: str = "") -> dict:
     """首条消息与独立后台会话一并提交，不回退到先建空会话的旧宿主。"""
     if not (text.strip() or attachments):
         return {"ok": False, "error": "请先输入消息或添加附件"}
@@ -584,8 +584,35 @@ def start_session(window_id: str, session_id: str, text: str, project: str = "",
         return {"ok": False, "error": "项目已不可用，请重新选择"}
     if not any(r["session_id"] == session_id and r["window_id"] == window_id for r in windows()):
         return {"ok": False, "error": "来源窗口或会话已切换，草稿已保留"}
-    created = start(window_id, source_id=session_id, project=project, text=text, attachments=attachments)
+    selection = {}
+    if provider or model:
+        choices = model_choices(window_id, session_id, provider)
+        if not choices.get("ok"):
+            return choices
+        if not provider or not model or model not in choices.get("models", []):
+            return {"ok": False, "error": "请选择该服务商下可用的聊天模型"}
+        selection = {"provider": provider, "model": model}
+    try:
+        created = start(window_id, source_id=session_id, project=project, text=text, attachments=attachments, **selection)
+    except TypeError:
+        if selection:
+            return {"ok": False, "error": "请更新并重启电脑端以支持新会话选模"}
+        raise
     return {**created, "ok": bool(created.get("session_id"))}
+
+
+
+def user_message_action(window_id, session_id, action, index, version):
+    change = _cap("session.message_action")
+    if not change:
+        return {"ok": False, "error": "请更新并重启电脑端以支持用户消息操作"}
+    if not any(r["session_id"] == session_id and r["window_id"] == window_id for r in windows()):
+        return {"ok": False, "error": "会话已切换，请刷新"}
+    try:
+        result = change(window_id, session_id, action, index, version)
+    except Exception:  # capability revoked or worker restarted
+        return {"ok": False, "error": "电脑端未确认消息操作，请刷新后重试"}
+    return result if isinstance(result, dict) else {"ok": False, "error": "未收到消息操作确认"}
 
 
 def select_session(window_id: str, session_id: str) -> bool:

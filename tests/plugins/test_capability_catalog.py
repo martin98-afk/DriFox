@@ -14,6 +14,7 @@ _HIGH_UI_OPERATIONS = {
     "runtime.turn.describe",
     "runtime.turn.metrics",
     "runtime.turn.subscribe",
+    "session.message_action",
     "team.dispatch",
     "ui.surfaces",
 }

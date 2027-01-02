@@ -1,5 +1,6 @@
 """Read-only compact conversation pages. No UI or runtime/tool payloads."""
 import re
+from typing import Any
 from uuid import uuid4
 
 _HOOK_BLOCK = re.compile(r"<system-reminder>\s*<([a-z0-9-]+-hook)>.*?</\1>\s*</system-reminder>", re.DOTALL)
@@ -68,6 +69,16 @@ def message_version(session):
     return f"{epoch}:{version}"
 
 
+def visible_chat_rows(messages):
+    """原始索引与可见消息的一一映射，分页和消息操作使用同一口径。"""
+    return [
+        (i, m) for i, m in enumerate(messages)
+        if isinstance(m, dict) and m.get("role") in ("user", "assistant")
+        and _visible_message(m)
+        and (m["role"] == "user" or _chat_text(m.get("content")).strip())
+    ]
+
+
 def chat_page(session, tail, before=None, known_version=""):
     """Project only chat-visible rows inside the owning backend process."""
     if type(tail) is not int or not 1 <= tail <= 120:
@@ -84,12 +95,7 @@ def chat_page(session, tail, before=None, known_version=""):
     if before is None and version and known_version == version:
         return {**result, "messages_unchanged": True}
     # Skip tool rows before inspecting content; retain only chat-visible rows.
-    raw = [
-        m for m in (getattr(session, "messages", None) or [])
-        if isinstance(m, dict) and m.get("role") in ("user", "assistant")
-        and _visible_message(m)
-        and (m["role"] == "user" or _chat_text(m.get("content")).strip())
-    ]
+    raw = [m for _, m in visible_chat_rows(getattr(session, "messages", None) or [])]
     total = len(raw)
     end = total if before is None else min(total, before)
     offset = max(0, end - tail)

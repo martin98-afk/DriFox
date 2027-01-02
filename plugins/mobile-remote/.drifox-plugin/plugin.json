@@ -36,6 +36,7 @@
     "model.set",
     "session.interrupt",
     "session.thread",
+    "session.message_action",
     "session.focus",
     "service.history-manager:history",
     "session.history",
