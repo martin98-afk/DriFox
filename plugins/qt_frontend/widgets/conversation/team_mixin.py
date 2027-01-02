@@ -1804,6 +1804,11 @@ class TeamConversationMixin(ConversationHost):
         """
         from ...dependencies import teams
 
+        # 窗口构造早期尚无历史服务。此时仅有 win_XX 不是完整权威集合，
+        # 不得据此清理已持久化的团队成员及其邮箱。
+        hm = getattr(self, "history_manager", None)
+        if hm is None:
+            return
         tm = teams()
         active_ids = set()
         for inst in list(window_registry.alive_window_instances()):
@@ -1848,15 +1853,15 @@ class TeamConversationMixin(ConversationHost):
         # 成员不在进程内会话表，若只按进程内活跃集合清理，打开/加入单个成员会
         # 把其他成员的 members / team_members 快照与邮箱目录误清掉。
         try:
-            hm = getattr(self, "history_manager", None)
-            if hm is not None:
-                for rid in tm.get_team_run_ids() or []:
-                    for rec in hm.get_team_sessions_by_run_id(rid) or []:
-                        sid = str(rec.get("session_id") or "").strip()
-                        if sid:
-                            active_ids.add(sid)
-        except Exception:  # noqa: BLE001
-            pass
+            for rid in tm.get_team_run_ids() or []:
+                for rec in hm.get_team_sessions_by_run_id(rid) or []:
+                    sid = str(rec.get("session_id") or "").strip()
+                    if sid:
+                        active_ids.add(sid)
+        except Exception:
+            # 历史读取失败不能被解释为“没有持久化成员”。
+            logger.warning("[Team] 历史身份暂不可用，跳过本轮失效成员清理")
+            return
         tm.set_active_window_ids(active_ids)
 
     def _get_team_manager(self):
@@ -2085,7 +2090,40 @@ class TeamConversationMixin(ConversationHost):
         except Exception as exc:
             logger.warning(f"[_on_team_restore_requested] 读取成员失败: {exc}")
             return
+        # 即使已有一个活跃成员，旧版本启动时也可能误清理过其他成员。
+        # 用轻量权威团队记录补齐缺失的既有会话，不从旧快照复活已离队成员，
+        # 不重新 join 活跃成员，避免重置其任务/忙碌状态。
+        member_sessions = []
+        try:
+            member_sessions = self.history_manager.get_team_sessions_by_run_id(run_id)
+        except Exception:
+            member_sessions = []
         if live_members:
+            live_ids = {str(m["window_id"]) for m in live_members}
+            backend = getattr(self, "backend", None)
+            repaired = False
+            for rec in member_sessions:
+                sid = str(rec.get("session_id") or "")
+                agent = str(rec.get("agent_name") or "")
+                if not sid or not agent or sid in live_ids or rec.get("team_run_id") != run_id:
+                    continue
+                try:
+                    if tm_mgr.is_team_member(sid):
+                        continue
+                    meta = rec.get("metadata")
+                    meta = meta if isinstance(meta, dict) else {}
+                    tm_mgr.join_team(
+                        window_id=sid, agent_name=agent, run_id=run_id,
+                        team_label=str(rec.get("team_name") or ""),
+                        model_profile=str(rec.get("model_profile") or meta.get("team_model_profile") or ""),
+                    )
+                    repaired = True
+                    if backend is not None:
+                        backend.register_owned_session(rec)
+                except Exception as exc:
+                    logger.warning(f"[_on_team_restore_requested] 补登记成员失败: {exc}")
+            if repaired:
+                live_members = tm_mgr.get_members(run_id=run_id)
             target_sid = _team_entry_target(
                 live_members, tm_mgr.get_leader_window_id(run_id=run_id),
                 target_agent=target_agent, target_window_id=target_window_id,
@@ -2096,11 +2134,6 @@ class TeamConversationMixin(ConversationHost):
             return
 
         # 1) 收集该团队会话（权威数据源 = SQLite，绕开 _history_limit 截断）
-        member_sessions = []
-        try:
-            member_sessions = self.history_manager.get_team_sessions_by_run_id(run_id)
-        except Exception:
-            member_sessions = []
         if not member_sessions:
             _bottom_notice(self, InfoBar.warning, "恢复失败", "未找到该团队的会话记录", duration=3000)
             return
