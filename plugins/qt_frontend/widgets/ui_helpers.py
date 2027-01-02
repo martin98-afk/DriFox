@@ -643,13 +643,10 @@ def read_backup_files(backup_path: str) -> tuple:
     """
     from pathlib import Path
 
-    from ..dependencies import file_operation_recorder as versions
+    from ..dependencies import edit_review
 
     backup_file = Path(backup_path)
-    old_content, new_content = (
-        (versions.read_snapshot(backup_file, after) or b"").decode("utf-8", "replace")
-        for after in (False, True)
-    )
+    old_content, new_content = edit_review.read_pair(backup_file)
     return old_content, new_content, backup_file
 
 
@@ -702,55 +699,15 @@ def generate_multi_file_diff_html(
     """
     import difflib
 
-    from pathlib import Path
-
     from ..utils.diff_html import DiffHtmlGenerator
-    from ..dependencies import file_operation_recorder as versions
-    from .diff_snapshot import SnapshotPair, SnapshotReport, snapshot_digest
+    from ..dependencies import edit_review
+    from .diff_snapshot import SnapshotReport
 
-    # 同一文件多次修改时，用首次编辑前与末次编辑后的快照保留回合净差异。
-    snapshots = {}
-    for op in operations:
-        if backup := op.get("backup_path"):
-            before = Path(backup)
-            path = str(op.get("file_path") or before.name)
-            snapshots.setdefault(path, []).append(before)
-
-    diff_parts = []
     pairs = {}
-    for path, history in snapshots.items():
-        before, last = history[0], history[-1]
-        try:
-            original = versions.read_snapshot(before, target=path) or b""
-            old = original.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
-            after = last if last.suffix == ".dfx" else last.with_suffix(".after.bak")
-            missing = last.suffix != ".dfx" and not after.exists() and not last.with_suffix(".deleted").exists()
-            disk = working_tree or (fallback_to_disk and missing)
-            destination = path
-            try:
-                current = Path(path).read_bytes() if disk else versions.read_snapshot(last, True, path)
-                if current is None:
-                    current, destination = b"", "/dev/null"
-                new = current.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
-                if (
-                    not disk
-                    and Path(path).is_absolute()
-                    and (original or not versions.backup_info(before)[1])
-                    and current
-                    and "\0" not in old
-                    and "\0" not in new
-                    and "\ufffd" not in old
-                    and "\ufffd" not in new
-                    and versions.continuous_history(path, history)
-                ):
-                    pairs[path] = SnapshotPair(before, after, snapshot_digest(original), snapshot_digest(current))
-            except FileNotFoundError:
-                if not working_tree:
-                    raise
-                new, destination = "", "/dev/null"
-        except (OSError, ValueError) as exc:
-            logger.warning(f"[DiffViewer] 无法读取 {path} 的回合快照: {exc}")
-            continue
+    diff_parts = []
+    for path, destination, old, new, pair in edit_review.diff_sources(operations, working_tree, fallback_to_disk):
+        if pair is not None:
+            pairs[path] = pair
         diff = difflib.unified_diff(normalize_lines(old), normalize_lines(new), fromfile=path, tofile=destination, n=10)
         diff_parts.extend(diff)
 
@@ -876,43 +833,9 @@ def create_session_from_record(session_record: dict, messages: list, title: str 
     Returns:
         ChatSession 实例
     """
-    from ..dependencies import chat_session
+    from ..dependencies import session_projection
 
-    session_id = session_record.get("session_id")
-    title = title or session_record.get("name") or "历史对话"
-
-    # ⚠️ API 权威上下文占用值必须透传（旧实现漏传 → 加载后 last_api_prompt_tokens
-    # 恒为 0，圆环/卡片只能退回本地重新估算，与 API 真实值差出几倍）。
-    return chat_session.ChatSession.from_dict(
-        {
-            **session_record,
-            "session_id": session_id,
-            "name": title,
-            "messages": messages,
-            "topic_summary": title,
-            "compaction_state": session_record.get("compaction_state", {}),
-            "compaction_cache": session_record.get("compaction_cache", {}),
-            "system_prompt": session_record.get("system_prompt", "") or "",
-            "context_usage": session_record.get("context_usage", 0),
-            "last_api_prompt_tokens": session_record.get("last_api_prompt_tokens", 0),
-            "last_api_message_count": session_record.get("last_api_message_count", 0),
-            # None 表示"未知"（老记录），按来自 API 处理
-            "last_api_prompt_from_usage": session_record.get("last_api_prompt_from_usage", None),
-            "token_calibration": session_record.get("token_calibration", 0),
-            "token_calibration_model": session_record.get("token_calibration_model", "") or "",
-            "metadata": {
-                **(session_record.get("metadata", {}) or {}),
-                **(
-                    {"worktree_path": session_record.get("worktree_path")}
-                    if session_record.get("worktree_path")
-                    else {}
-                ),
-            },
-            "originating_project": (
-                session_record.get("originating_project") or session_record.get("project") or ""
-            ),
-        }
-    )
+    return session_projection.from_record(session_record, messages, title)
 
 
 collect_operations_for_round = _partial(file_changes, "collect")
@@ -950,10 +873,10 @@ def create_new_session_state(old_session_manager=None, old_chat_engine=None) -> 
     Returns:
         dict 包含 new_session, new_session_id
     """
-    # 延迟导入避免循环依赖
-    from ..dependencies import chat_session
-
-    session_manager = old_session_manager if callable(getattr(old_session_manager, "create_new_session", None)) else chat_session.SessionManager()
+    # 必须沿用窗口自己的会话列表。缺少连接时不能创建第二套独立管理器。
+    session_manager = old_session_manager
+    if not callable(getattr(session_manager, "create_new_session", None)):
+        raise RuntimeError("会话连接尚未就绪")
     session_manager.create_new_session()
     new_session = session_manager.get_current_session()
     new_session_id = new_session.session_id
@@ -969,21 +892,7 @@ def create_new_session_state(old_session_manager=None, old_chat_engine=None) -> 
 
 
 def is_session_empty(session) -> bool:
-    """
-    检查会话是否为空
-
-    Args:
-        session: ChatSession 对象
-
-    Returns:
-        是否为空
-    """
-    from ..dependencies import engine_messages
-
-    return not session or not any(
-        msg.get("role") in ("user", "assistant", "tool") and not engine_messages.is_hook_message(msg)
-        for msg in session.messages
-    )
+    return history_edits("empty_session", session)
 
 
 truncate_messages_at_round = _partial(history_edits, "truncate")

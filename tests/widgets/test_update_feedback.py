@@ -1,6 +1,6 @@
 """启动时检查更新不打断输入，手动检查仍有反馈。"""
 
-from types import SimpleNamespace
+from plugins.foundation.utils import utils
 from unittest.mock import Mock
 
 
@@ -12,22 +12,16 @@ def test_overlapping_update_feedback(qtbot, monkeypatch):
     qtbot.addWidget(parent)
     checker = mod.UpdateChecker(parent)
 
-    class Checker(mod.QWidget):
-        check_finished = mod.pyqtSignal(object)
-        error = mod.pyqtSignal(str)
-
-        def start(self):
-            pass
-
-    monkeypatch.setattr(mod, "base_resources", SimpleNamespace(AsyncUpdateChecker=Checker))
+    checks = []
+    monkeypatch.setattr(utils.AsyncUpdateChecker, "start", lambda self: checks.append(self))
     failed, latest = Mock(), Mock()
     monkeypatch.setattr(checker, "create_errorbar", failed)
     monkeypatch.setattr(mod.InfoBar, "success", latest)
 
     checker.check_update(silent=True)
-    auto = checker.async_checker
+    auto = checks[-1]
     checker.check_update()
-    manual = checker.async_checker
+    manual = checks[-1]
     release = {"tag_name": checker.current_version}
     auto.error.emit("限流")
     auto.check_finished.emit(release)

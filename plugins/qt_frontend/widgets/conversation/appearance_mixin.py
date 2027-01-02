@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import copy
-
 from loguru import logger
 
 from ... import window_registry
-from ...dependencies import constants
+from ...dependencies import editor_settings
 from ...qt.controls import setFont
 from ...utils.appearance import get_font_family_css
 from ...utils.design_tokens import (
@@ -26,21 +24,6 @@ from .window_host import ConversationHost
 
 
 class ConversationAppearanceMixin(ConversationHost):
-    @staticmethod
-    def _sync_context_declaration(existing: dict, model_fields: dict) -> None:
-        """同步参数页的上下文长度和已有的高优先级声明，未声明的模型保持自动。"""
-        # 网页回传数字字符串，底部卡片回传整数及隐藏的旧「上下文长度」。
-        value = model_fields.get("最大Token", model_fields.get("上下文长度"))
-        try:
-            limit = int(value)
-        except TypeError, ValueError:
-            return
-        if limit <= 0:
-            return
-        existing["最大Token"] = existing["上下文长度"] = limit
-        if existing.get("声明_上下文长度") not in (None, ""):
-            existing["声明_上下文长度"] = limit
-
     def _on_config_applied(self, new_config: dict):
         if getattr(self, "_is_destroyed", False):
             return
@@ -50,51 +33,10 @@ class ConversationAppearanceMixin(ConversationHost):
         if not new_config:
             return
 
-        # 区分模型级与连接级字段
-        model_keys = constants.MODEL_LEVEL_KEYS
-        model_fields = {}
-        conn_fields = {}
-        current_model_name = new_config.get("模型名称", self._current_model_name or "")
-
-        for key, value in new_config.items():
-            if key in model_keys:
-                model_fields[key] = value
-            else:
-                conn_fields[key] = value
-
-        # 注意：必须用 deepcopy！ConfigItem.value 返回内部 dict 引用
-        saved_providers = copy.deepcopy(self.cfg.llm_saved_providers.value) or {}
-        model_overrides = copy.deepcopy(self.cfg.llm_model_overrides.value) or {}
-
-        old_config = saved_providers.get(current_name, self._valid_configs.get(current_name, {}))
-
-        # 1. 连接级字段 → 写入 saved_providers[config_id]
-        if conn_fields:
-            old_config.update(conn_fields)
-            self._valid_configs[current_name] = old_config
-            saved_providers[current_name] = old_config
-            self.cfg.set(self.cfg.llm_saved_providers, saved_providers, save=True)
-            logger.debug(
-                f"[_on_config_applied] 连接级字段 -> saved_providers[{current_name}]: {list(conn_fields.keys())}"
-            )
-
-        # 2. 模型级字段 → 写入 model_overrides[服务商名||模型名]
-        if model_fields and current_model_name:
-            provider_name = self._valid_configs.get(current_name, {}).get("provider_name", current_name)
-            override_key = f"{provider_name}||{current_model_name}"
-            existing = model_overrides.get(override_key, {}).copy()
-            existing.update(model_fields)
-            # 写在 update 之后：底部卡片会把 hide_in_card 的 声明_上下文长度 原样回传，
-            # 放在 update 之前会被旧声明值盖回去。
-            self._sync_context_declaration(existing, model_fields)
-            model_overrides[override_key] = existing
-            self.cfg.set(self.cfg.llm_model_overrides, model_overrides, save=True)
-            logger.debug(
-                f"[_on_config_applied] 模型级字段 -> model_overrides[{override_key}]: {list(model_fields.keys())}"
-            )
-
+        provider = self._valid_configs.get(current_name, {}).get("provider_name", current_name)
+        if not editor_settings.save_parameters(current_name, provider, self._current_model_name, new_config):
+            return
         self._load_model_configs()
-        logger.debug(f"[_on_config_applied] saved: conn={list(conn_fields.keys())}, model={list(model_fields.keys())}")
 
         # 思考等级可能已变更 → 刷新参数配置按钮上的思考强度显示
         self._update_settings_effort_btn()
@@ -102,9 +44,9 @@ class ConversationAppearanceMixin(ConversationHost):
         # ★ 用量聚合（T6）：配置字段（API_KEY/cookie 等）变更后失效用量/余额缓存，
         # 下次请求强制重拉（幂等，可重复调用）。
         try:
-            from ...dependencies import base_usage
+            from ...dependencies import provider_usage
 
-            base_usage().invalidate(current_name)
+            provider_usage.invalidate(current_name)
         except Exception:
             pass
         # 🐛 invalidate 会移除该 config 的 active key + 快照，若此处不重新请求，

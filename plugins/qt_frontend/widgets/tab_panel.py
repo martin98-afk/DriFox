@@ -1480,7 +1480,6 @@ class TabItem(_SidebarRow):
         desc = ""
         time_text = ""
         sid = ""
-        record: dict = {}
         host = win = None
         panel = self._panel
         if panel is not None:
@@ -1516,46 +1515,22 @@ class TabItem(_SidebarRow):
                     sid = panel._opened_session_id(idx)
                 except Exception:
                     sid = ""
-            if sid:
-                try:
-                    from ..dependencies import shared_history
+            from ..dependencies import history_edits
 
-                    history = shared_history()
-                    if history is not None:
-                        record = history.frontend_session_hover(sid) or {}
-                except Exception:
-                    record = {}
-            if record:
-                if not project:
-                    project = str(record.get("project") or "").strip()
-                workdir = str(record.get("worktree_path") or "").strip()
-                desc = str(record.get("preview") or "").strip()
-                trigger = str(record.get("last_user_ts") or record.get("last_time") or "")
-                if trigger:
-                    try:
-                        from ..dependencies import session_preview
-
-                        time_text = str(session_preview.format_relative_time(trigger) or "")
-                    except Exception:
-                        time_text = ""
-            if win is not None:
-                if not project:
-                    project = (getattr(win, "_current_project", "") or "").strip()
-                if not workdir:
-                    try:
-                        workdir = (getattr(win, "_current_workdir", {}) or {}).get(project, "") or ""
-                    except Exception:
-                        workdir = ""
-                if not workdir and project:
-                    try:
-                        workdir = win.backend.memory_manager.get_working_directory(project) or ""
-                    except Exception:
-                        workdir = ""
-                if not workdir:
-                    try:
-                        workdir = win._get_current_workdir() or ""
-                    except Exception:
-                        workdir = ""
+            current = getattr(host, "_current_view_session_id", None)
+            display_title = getattr(win, "_get_session_display_title", None)
+            active = bool(sid and callable(current) and current() == sid)
+            window_project = str(getattr(win, "_current_project", "") or "").strip()
+            preview = history_edits(
+                "hover_summary", sid, activity_project=project,
+                current_project=window_project if active or not sid else "",
+                live_title=display_title() if active and callable(display_title) else "",
+                fallback_title=title, fixed_title=bool(self._unified_title),
+            )
+            title, desc, time_text = preview["title"], preview["desc"], preview["time"]
+            project, workdir = preview["project"], preview["workdir"]
+            if not workdir and active and project and project == window_project:
+                workdir = (getattr(win, "_current_workdir", {}) or {}).get(project, "") or ""
             if workdir:
                 try:
                     from .tab_hover_card import TabHoverCard
@@ -1563,23 +1538,6 @@ class TabItem(_SidebarRow):
                     branch, worktree, branch_label = TabHoverCard.git_labels(workdir, project)
                 except Exception:
                     branch = ""
-
-        if sid and not self._unified_title:
-            # 活动事件的标题是启动时快照。当前会话读主标题，后台只查本会话的内存索引。
-            from ..dependencies import chat_session
-
-            current = getattr(host, "_current_view_session_id", None)
-            display_title = getattr(win, "_get_session_display_title", None)
-            live = display_title() if callable(current) and current() == sid and callable(display_title) else ""
-            for candidate in (live, record.get("title"), title):
-                candidate = str(candidate or "").strip()
-                if candidate not in ("对话", "新对话") and not chat_session.is_default_title(candidate):
-                    title = candidate
-                    break
-            else:
-                title = desc.splitlines()[0][:64] if desc else "新对话"
-            if title == desc:
-                desc = ""
 
         return {
             "title": title,
@@ -2673,9 +2631,7 @@ class UIPluginRow(_SidebarRow):
                 try:
                     from ..dependencies import plugin_catalog
 
-                    pm = plugin_catalog
-                    plugin = pm.get_plugin(self._plugin_name)
-                    icon_config = getattr(plugin, "icon_config", None) if plugin else None
+                    icon_config = plugin_catalog.icon_paths(self._plugin_name)
                     icon_path = icon_config.get("dark" if _is_dark else "light") if icon_config else None
                     if icon_path:
                         self.set_icon(QIcon(str(icon_path)))
@@ -3716,8 +3672,7 @@ class TabPanel(QWidget):
     def _get_plugin_icon(plugin_manager, plugin_name):
         """读取插件当前主题图标，读取失败时不影响列表显示"""
         try:
-            plugin = plugin_manager.get_plugin(plugin_name)
-            icon_config = getattr(plugin, "icon_config", None) if plugin else None
+            icon_config = plugin_manager.icon_paths(plugin_name)
             icon_path = icon_config.get("dark" if isDarkTheme() else "light") if icon_config else None
             return QIcon(str(icon_path)) if icon_path else None
         except Exception:
@@ -3727,8 +3682,7 @@ class TabPanel(QWidget):
     def _plugin_icon_path(plugin_manager, plugin_name: str):
         """插件当前主题图标路径（refresh_ui_plugins 签名用，不构造 QIcon）"""
         try:
-            plugin = plugin_manager.get_plugin(plugin_name)
-            icon_config = getattr(plugin, "icon_config", None) if plugin else None
+            icon_config = plugin_manager.icon_paths(plugin_name)
             if not icon_config:
                 return None
             return str(icon_config.get("dark" if isDarkTheme() else "light") or "")

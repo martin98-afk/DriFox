@@ -5,6 +5,37 @@ from pathlib import Path
 
 from . import _manager
 
+
+def trial_files(project, name, version=""):
+    from . import studio
+
+    return studio.trial_files(project, name, version)
+
+
+def copy_installed(project, name):
+    from . import studio
+
+    return studio.copy_installed(project, name)
+
+
+def check_installed(name, baseline):
+    from . import studio
+
+    studio.check_installed(name, baseline)
+
+
+def name_taken(name):
+    from . import studio
+
+    return studio.name_taken(name)
+
+
+def snapshot(project, name, version, previous=""):
+    from . import studio
+
+    return studio.snapshot(project, name, version, previous)
+
+
 _COMPONENT = "startup_animation"
 
 

@@ -21,6 +21,25 @@ def _session_reader(pool, session_id: str, *fields: str):
     return snapshot
 
 
+def _agent_presets(resolve):
+    from copy import deepcopy
+
+    def read(name=None):
+        manager = resolve()
+        if name is None:
+            return [a.name for a in manager.list_agents() if a.name]
+        agent = manager.get_agent(name)
+        if agent is None:
+            return None
+        return {
+            "name": agent.name,
+            "tools": deepcopy(getattr(agent, "tools", None)),
+            "permission": deepcopy(dict(getattr(agent, "permission", {}) or {})),
+        }
+
+    return read
+
+
 def register_system(services):
     from drifox_zero.capabilities.contributions import publish_contracts
 
@@ -42,8 +61,10 @@ def register_system(services):
         services.provide("activity", activity_service)
         services.provide("agent_policy", operation("session.agent_policy"))
         services.provide("agents", operation("session.agents"))
+        services.provide("agent_presets", _agent_presets(operation("session.agents")))
         services.provide("builtin_commands", operation("session.builtin_commands"))
         services.provide("chat_engine", operation("session.chat_engine"))
+        services.provide("projection", operation("session.projection"))
         services.provide("chat_session", operation("session.chat_session"))
         services.provide("clients_api", operation("session.clients_api"))
         services.provide("command_manager_api", operation("session.command_manager_api"))
@@ -56,6 +77,9 @@ def register_system(services):
         services.provide("message_merge", operation("session.message_merge"))
         services.provide("messages", operation("session.messages"))
         from ..connection import connect, activity
+        from ..window_actions import resolve
+
+        services.provide("window_actions", resolve)
         from ..bindings import observe_members, open_client
 
         services.provide("connect", connect)

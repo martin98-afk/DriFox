@@ -9,7 +9,7 @@ from loguru import logger
 from PyQt5.QtCore import pyqtBoundSignal, pyqtSignal
 from PyQt5.QtWidgets import QWidget
 
-from ....dependencies import constants, editor_settings, provider_catalog
+from ....dependencies import constants, editor_settings
 from ....utils.provider_ui_meta import recover_provider_login
 
 
@@ -143,9 +143,11 @@ class ProviderForm(QWidget):
         if self._login_running:
             self._abort_login()
             return
-        provider = provider_catalog.get(self._provider_def_name())
-        hook = provider.capabilities.get("login_hook") if provider else None
-        if hook is None:
+        from functools import partial
+
+        name = self._provider_def_name()
+        provider = editor_settings.provider_template(name)
+        if not provider or not provider.has_login:
             return
         self._login_generation += 1
         gen = self._login_generation
@@ -154,11 +156,11 @@ class ProviderForm(QWidget):
         cancel = self._login_cancel = threading.Event()
         self._set_login_busy(True)
         self._set_login_result("正在等待授权结果。浏览器完成后，请等此处显示授权成功再保存。")
-        hint = str(provider.capabilities.get("login_hint") or "") or (
+        hint = provider.login_hint or (
             "已打开浏览器等待授权，完成后自动回填（可点「中止」退出，最长等待 5 分钟）"
         )
         self._notify("info", "登录", hint, 10000)
-        self._start_worker(type(self)._do_login_thread, hook, gen, cancel)
+        self._start_worker(type(self)._do_login_thread, partial(editor_settings.provider_login, name), gen, cancel)
 
     def _abort_login(self):
         self._login_generation += 1
@@ -203,8 +205,8 @@ class ProviderForm(QWidget):
             result = hook(cancel_event=cancel_event) if self._hook_accepts_cancel(hook) else hook()
             key = str((result or {}).get("api_key") or "")
             info = str(result.get("info") or "") if key else "登录结果为空"
-        except Exception as exc:
-            key, info = "", str(exc)
+        except Exception:
+            key, info = "", "授权失败，请检查服务商配置"
         if self._disposed or gen != self._login_generation:
             return
         if threading.current_thread() is threading.main_thread():

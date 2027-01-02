@@ -2,7 +2,6 @@
 
 import builtins
 from functools import cached_property
-from hashlib import sha256
 from importlib.machinery import FileFinder, PathFinder, SourceFileLoader
 from pathlib import Path
 import sys
@@ -80,45 +79,21 @@ class WebViewImports:
     def bind(self, module):
         self.members[module.__name__] = module
         module.__dict__[_POLICY] = self
-        module.__dict__["__drifox_service_origin__"] = (self.owner, "ui")
         module.__dict__["__builtins__"] = self.builtins
-        from ..dependencies import bind_imports
+        from ..dependencies import ui_startup
 
-        bind_imports(module, self.plugin_root)
+        ui_startup.bind_ui_module(module, self.plugin_root, self.owner)
 
 
 class _PluginSourceLoader(SourceFileLoader):
-    # 缓存只弱引用不可变代码，不保留插件模块、窗口、源码或实例。每次导入仍执行新模块的顶层代码。
-    _compiled: WeakValueDictionary[tuple[str, str, bytes, type], CodeType] = WeakValueDictionary()
-
     def get_code(self, fullname):
-        from drifox_zero.loaders._source_file import read_source
+        from ..dependencies import ui_startup
 
-        path = self.get_filename(fullname)
-        source = Path(path)
-        # 预检与真正导入都要验证，避免检查后重定向到另一插件的目录。
         policy = getattr(sys.modules.get(fullname.partition(".")[0]), _POLICY, None)
-        if policy is not None:
-            relative = source.absolute().relative_to(policy.ui_path.absolute())
-            if ".." in relative.parts or any((policy.ui_path / part).is_symlink() for part in relative.parents):
-                raise ImportError(f"UI 子模块目录不可信: {path}")
-        return self.compile_source(fullname, path, read_source(source))
-
-    def compile_source(self, fullname, path, source, prepared: CodeType | None = None):
-        # UI 入口传入已审计的 str，子模块读取原始 bytes。编码声明对两者的处理方式不同。
-        raw = source.encode("utf-8") if isinstance(source, str) else source
-        key = (fullname, path, sha256(raw).digest(), type(source))
-        code = self._compiled.get(key)
-        if code is None:
-            if isinstance(source, bytes):
-                from ..dependencies import tool_preflight
-
-                prepared = tool_preflight.take_child_code(Path(path), source)
-            code = prepared if prepared is not None else self.source_to_code(source, path)
-            self._compiled[key] = code
-        # 存活的 loader 持有本次代码，下一次重载备份旧模块时即可命中。
-        self._code = code
-        return code
+        self._code = ui_startup.compile_child(
+            fullname, self.get_filename(fullname), getattr(policy, "ui_path", None), self.source_to_code
+        )
+        return self._code
 
     def exec_module(self, module):
         root = sys.modules[module.__name__.split(".", 1)[0]]
@@ -126,12 +101,12 @@ class _PluginSourceLoader(SourceFileLoader):
         super().exec_module(module)
 
 
-def compile_ui_entry(spec, source: str, path: Path, prepared: CodeType | None = None) -> CodeType:
-    """只编译同一份已检查源码。包还没创建，不能走子模块的 exec_module。"""
+def compile_ui_entry(spec, path: Path, root: Path, *, trial=False) -> CodeType:
+    from ..dependencies import ui_startup
+
     loader = _PluginSourceLoader(spec.name, str(path))
-    code = loader.compile_source(spec.name, str(path), source, prepared)
-    spec.loader_state = code
-    return code
+    spec.loader_state = ui_startup.compile_entry(spec.name, path, root, loader.source_to_code, trial=trial)
+    return spec.loader_state
 
 
 class _PluginUiFinder:

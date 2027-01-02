@@ -82,7 +82,7 @@ def test_hover_payload_syncs_history_summary_and_worktree(qapp, monkeypatch, tmp
     from types import SimpleNamespace
 
     from plugins.session_backend.core.conversation import service as service_mod
-    from plugins.qt_frontend import dependencies
+    from plugins.session_backend import dependencies
     from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     repo = tmp_path / "DriFox"
@@ -191,7 +191,7 @@ def test_compact_activity_selection_and_status(qtbot):
 def test_activity_avatar_and_hover_use_matching_session(qtbot, monkeypatch):
     from types import SimpleNamespace
 
-    from plugins.qt_frontend import dependencies
+    from plugins.session_backend import dependencies
     from plugins.qt_frontend.widgets.tab_panel import TabPanel
 
     panel = TabPanel(defer_content=True)
@@ -213,3 +213,19 @@ def test_activity_avatar_and_hover_use_matching_session(qtbot, monkeypatch):
     panel.set_collapsed(False)
     panel.set_collapsed(True)
     assert live._icon_widget._initials == "DF"
+
+
+def test_hover_rejects_stale_project_directory(monkeypatch):
+    from types import SimpleNamespace
+
+    from plugins.session_backend import dependencies
+    from plugins.qt_frontend.dependencies import history_edits
+
+    history = SimpleNamespace(frontend_session_hover=lambda sid: {"project": "old", "worktree_path": "/old"})
+    monkeypatch.setattr(dependencies, "shared_history", lambda: history)
+    row = history_edits(
+        "hover_summary", "id", activity_project="new", current_project="", live_title="",
+        fallback_title="new title", fixed_title=False,
+    )
+    assert row["project"] == "new"
+    assert row["workdir"] == ""

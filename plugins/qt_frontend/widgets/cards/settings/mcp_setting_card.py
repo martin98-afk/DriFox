@@ -29,7 +29,7 @@ from ....qt.info_bar import InfoBar
 from ....qt.config import isDarkTheme
 from ....utils.app_icon import AppIcon
 
-from ....dependencies import mcp
+from ....dependencies import mcp_settings as mcp
 from ....utils.design_tokens import (
     BorderRadius,
     ButtonStyles,
@@ -132,11 +132,7 @@ def _resolve_mcp_server_icon(server_data: dict):
     try:
         from ....dependencies import plugin_catalog
 
-        pm = plugin_catalog
-        if not pm.is_initialized():
-            return None
-        plugin = pm.get_plugin(Path(str(source).replace("\\", "/")).parent.name)
-        icon_config = getattr(plugin, "icon_config", None) if plugin else None
+        icon_config = plugin_catalog.icon_paths(Path(str(source).replace("\\", "/")).parent.name)
         if not icon_config:
             return None
         icon_path = icon_config.get("dark" if isDarkTheme() else "light")
@@ -691,13 +687,9 @@ class MCPServerRow(CardWidget):
     def _has_oauth_token(data: dict) -> bool:
         """该 server 是否已有 OAuth token（授权按钮的初始态）"""
         try:
-            from ....dependencies import oauth
+            from ....dependencies import mcp_authorization
 
-            source = data.get("_source", "")
-            plugin = Path(str(source).replace("\\", "/")).parent.name if str(source).endswith(".json") else ""
-            if not plugin:
-                return False
-            return oauth().has_token(plugin, data.get("name", ""))
+            return mcp_authorization.authorized(data)
         except Exception:
             return False
 
@@ -939,7 +931,6 @@ class MCPServerRow(CardWidget):
         # 第三行（仅声明了 credential 的 server）：「获取 Key」按钮 + Key 输入框。
         # Key 存插件 config.json，连接时按 credential.inject 注入；输入框失焦即保存。
         self._cred_edit = None
-        self._cred_saved_value = ""
         # credential 行控件引用（无 credential 声明时保持 None），refresh_style 按此补刷
         self._cred_label = None
         self._cred_get_btn = None
@@ -947,23 +938,15 @@ class MCPServerRow(CardWidget):
 
     def _credential_plugin(self) -> str:
         """该 server 所属插件名（凭据存储的命名空间）。"""
-        source = self._server_data.get("_source", "")
-        if source and str(source).endswith(".json"):
-            return Path(str(source).replace("\\", "/")).parent.name
-        return ""
+        from ....dependencies import mcp_authorization
+
+        return mcp_authorization.owner(self._server_data)
 
     @staticmethod
     def _is_user_added(data: dict) -> bool:
-        """该 server 是否由用户在界面添加（可编辑/可删除）。
+        from ....dependencies import mcp_sources
 
-        界面添加的 MCP 一律写进 user-custom 插件，插件自带的则落在
-        各自插件目录下。取不到 _source 时按「用户添加」放行 —— 宁可多给
-        两个按钮，也不要让用户自己加的配置变得不可维护。
-        """
-        source = data.get("_source", "")
-        if not source or not str(source).endswith(".json"):
-            return True
-        return Path(str(source).replace("\\", "/")).parent.name == "user-custom"
+        return mcp_sources.user_source(data)
 
     def _setup_credential_row(self, data: dict, layout: QVBoxLayout):
         """按 .mcp.json 的 credential 声明构造 Key 输入行；无声明则不加行。
@@ -990,16 +973,12 @@ class MCPServerRow(CardWidget):
         edit.setFixedHeight(Sizes.TOOL_BUTTON_SZ.height())
         # 始终密码模式：Key 是敏感信息，不摊在屏幕上
         edit.setEchoMode(QLineEdit.Password)
-        _plugin = self._credential_plugin()
-        existing = mcp.get_credential(_plugin, self._name)
-        if existing:
-            edit.setText(existing)
-        # 无保存按钮：失焦或回车即写入并重连。editingFinished 两者都覆盖，
-        # 且不像 textChanged 那样每敲一个字符都落盘。
-        self._cred_saved_value = existing
         edit.editingFinished.connect(self._on_save_credential)
         row.addWidget(edit, 1)
         self._cred_edit = edit
+        clear = PushButton("清除 Key")
+        clear.clicked.connect(self._clear_credential)
+        row.addWidget(clear)
 
         get_url = cred.get("getUrl")
         if get_url:
@@ -1056,23 +1035,21 @@ class MCPServerRow(CardWidget):
             logger.warning(f"[MCP] 打开申请页失败 {url}: {e}")
             InfoBar.warning(title="打开失败", content=str(e), parent=self.window())
 
+    def _clear_credential(self):
+        from .llm_settings_card import _confirm_action
+
+        if _confirm_action(self.window(), "清除凭据", f"清除「{self._name}」已保存的 Key？", "清除"):
+            self._save_credential("")
+
     def _on_save_credential(self):
-        """保存 Key 并触发热重连（无保存按钮，输入框失焦或回车时自动调用）。
+        if self._cred_edit is not None and (value := self._cred_edit.text().strip()):
+            self._save_credential(value)
 
-        失焦是高频动作：点一下别处就会触发，所以值没变时直接返回，
-        不写盘也不弹提示。提示也只在真正出错时给，成功不打扰。
-        """
+    def _save_credential(self, value):
+        from ....dependencies import ui_settings
 
-        if self._cred_edit is None:
-            return
-        value = self._cred_edit.text().strip()
-        if value == self._cred_saved_value:
-            return
-        plugin = self._credential_plugin()
-        if not plugin:
-            return
-        if mcp.set_credential(plugin, self._name, value):
-            self._cred_saved_value = value
+        if ui_settings.save_server_key(self._name, self._server_data.get("_source"), value):
+            self._cred_edit.clear()
             self.credentialSaved.emit(self._name)
         else:
             InfoBar.error(title="保存失败", content="写入插件配置时出错，详见日志", parent=self.window())

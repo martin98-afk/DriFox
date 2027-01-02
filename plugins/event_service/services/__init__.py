@@ -14,5 +14,7 @@ def register_system(services):
         services.provide("conversation_activity", operation("event.conversation_activity"))
         services.provide("event_types", operation("event.event_types"))
         services.provide("run_events", operation("event.run_events"))
+        services.provide("view_events", operation("event.view_events"))
+        services.provide("session_intents", operation("event.session_intents"))
         services.provide("session_events", operation("event.session_events"))
         services.provide("session_events_api", operation("event.session_events_api"))

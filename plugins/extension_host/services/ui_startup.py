@@ -7,6 +7,8 @@ from loguru import logger
 
 from . import _manager
 from .api import _host_service
+from .ui_mount import bind_ui_module as bind_ui_module, compile_child as compile_child
+from .ui_mount import compile_entry as compile_entry, mount_plan as mount_plan
 
 
 def _ui_candidates(pm):

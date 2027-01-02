@@ -115,12 +115,12 @@ def test_command_rebind_clears_previous_highlight_and_hint(qtbot, monkeypatch):
 
 
 def test_plugin_refresh_includes_new_matches_for_same_query(qtbot, monkeypatch):
-    from plugins.qt_frontend.widgets.cards.floating import command_card
+    from plugins.session_backend.core.commands.command_manager import CommandManager
 
     _, card, _ = _commands(qtbot)
     card.show_card("be")
     monkeypatch.setattr(
-        command_card.command_parser.CommandManager.get_instance(),
+        CommandManager.get_instance(),
         "get_all_commands",
         lambda: [
             dict(name="begin", type="command", description=""),

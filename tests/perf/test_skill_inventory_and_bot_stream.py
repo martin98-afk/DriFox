@@ -27,7 +27,7 @@ def _measure(label, action, rounds=9):
 def test_plugin_skills(tmp_path, monkeypatch):
     from plugins.foundation import dependencies as foundation
     from plugins.foundation.utils import utils as resources
-    from plugins.qt_frontend import dependencies as frontend
+    from plugins.extension_host.services import skill_inventory
     from plugins.qt_frontend.widgets.cards.settings import list_setting_card as page
 
     roots = []
@@ -45,11 +45,11 @@ def test_plugin_skills(tmp_path, monkeypatch):
 
     manager = SimpleNamespace(is_initialized=lambda: True, get_skills_with_plugin=lambda: roots)
     monkeypatch.setattr(foundation, "extensions_manager", lambda: manager)
-    monkeypatch.setattr(frontend, "plugin_catalog", manager)
+    monkeypatch.setattr(skill_inventory, "_manager", lambda: manager)
     monkeypatch.setattr(resources, "get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(resources.Path, "home", lambda: tmp_path)
     resources.invalidate_skills_cache()
-    page._skill_header.cache_clear()
+    skill_inventory._skill_header.cache_clear()
 
     def reload_plugins(_):
         resources.invalidate_skills_cache()
@@ -66,7 +66,7 @@ def test_plugin_skills(tmp_path, monkeypatch):
         assert len(names) == 128 and names == [entry["name"] for entry in rows if entry["plugin_name"]]
     finally:
         resources.invalidate_skills_cache()
-        page._skill_header.cache_clear()
+        skill_inventory._skill_header.cache_clear()
 
 
 def test_bot_tool_arguments(bot):

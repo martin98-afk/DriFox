@@ -1,6 +1,4 @@
 # -*- coding: utf-8 -*-
-from functools import lru_cache
-from pathlib import Path
 from typing import Dict, List
 
 from PyQt5.QtCore import QTimer, Qt, pyqtSignal
@@ -29,127 +27,17 @@ _BUILTIN_GROUP = "内置技能"
 _USER_GROUP = "用户技能"
 
 
-@lru_cache(maxsize=1024)
-def _skill_header(skill_file: Path, _signature: tuple) -> tuple[str, str]:
-    """只缓存名称与说明。刷新时重新枚举目录，文件被替换或改写就重读。"""
-    import yaml
-
-    content = skill_file.read_text(encoding="utf-8")
-    fallback = skill_file.parent.name
-    if content.startswith("---"):
-        try:
-            end = content.find("---", 3)
-            frontmatter = content[3:end] if end >= 0 else content[3:]
-            loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
-            meta = yaml.load(frontmatter, Loader=loader)
-            if isinstance(meta, dict):
-                name = meta.get("name")
-                description = meta.get("description")
-                return name if isinstance(name, str) else fallback, description if isinstance(description, str) else ""
-        except (yaml.YAMLError, ValueError):
-            pass
-    return fallback, ""
-
-
-def _parse_skill_dir(skill_dir: Path, plugin_name: str | None = None, is_system: bool = True) -> dict | None:
-    for filename in ("SKILL.md", "skill.md"):
-        path = skill_dir / filename
-        try:
-            stat = path.stat()
-            name, description = _skill_header(
-                path, (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
-            )
-        except FileNotFoundError:
-            continue
-        except (OSError, UnicodeError):
-            return None
-        return {
-            "name": name,
-            "description": description,
-            "plugin_name": plugin_name,
-            "is_system": is_system,
-            "path": str(skill_dir),
-        }
-    return None
-
-
 def estimate_enabled_skills_tokens(enabled: List[str]) -> int:
     """已启用技能注入系统提示词的大致 token 数（与技能卡 subtitle 同口径）"""
-    from ....dependencies import base_tokens
-    from ....dependencies import base_resources
+    from ....dependencies import base_resources, context_editor
 
-    enabled = enabled or []
-    if not enabled:
-        return 0
-    all_skills = base_resources.get_local_skills()
-    enabled_names = set(enabled)
-    parts = [
-        "\n\n## 偏好技能\n"
-        "下面的描述供选择技能。已有技能正文（含 /技能名 自动注入）时直接执行。"
-        "用户点名或项目要求的技能，仅在上下文缺少正文时调用 skill 加载；"
-        "其余按当前任务需要选用，常规问答和预期明确的修复可直接完成。\n"
-    ]
-    for skill in all_skills:
-        if skill["name"] in enabled_names:
-            display_name = skill.get("qualified_name", skill["name"])
-            parts.append(f"\n### {display_name}\n{skill.get('description', '')}\n")
-    content = "\n".join(parts) if len(parts) > 1 else ""
-    return base_tokens.estimate_tokens(content)
+    return context_editor.skill_budget(enabled, base_resources.get_local_skills()) if enabled else 0
 
 
 def discover_skills() -> List[dict]:
-    """扫描技能目录，复用未变化的 SKILL.md 元数据
+    from ....dependencies import ui_settings
 
-    插件路径优先（带插件上下文），旧路径兜底；同名技能按路径优先级去重。
-    """
-    from ....dependencies import base_paths
-
-    skills: List[dict] = []
-    seen_names = set()
-
-    # ---- Phase 1: PluginManager 路径（带插件上下文，最高优先级） ----
-    try:
-        from ....dependencies import plugin_catalog
-
-        pm = plugin_catalog
-        if pm.is_initialized():
-            for item in pm.get_skills_with_plugin():
-                skills_base = item["path"]
-                plugin_name = item["plugin_name"]
-                is_system = item["is_system"]
-                if not skills_base.exists():
-                    continue
-                for skill_dir in skills_base.iterdir():
-                    if not skill_dir.info.is_dir():
-                        continue
-                    if skill_dir.name.startswith("_") or skill_dir.name.startswith("."):
-                        continue
-                    entry = _parse_skill_dir(skill_dir, plugin_name, is_system)
-                    if entry and entry["name"] not in seen_names:
-                        seen_names.add(entry["name"])
-                        skills.append(entry)
-    except Exception:
-        pass
-
-    # ---- Phase 2: 旧路径回退（无插件上下文，按路径判定系统/用户） ----
-    skills_dirs = [
-        (Path(__file__).parent.parent / "skills", True),  # 内置
-        (Path.home() / ".agents" / "skills", False),  # 用户
-        (base_paths.get_app_data_dir() / "skills", False),  # 用户
-    ]
-    for skills_dir, is_system in skills_dirs:
-        if not skills_dir.exists():
-            continue
-        for skill_dir in skills_dir.iterdir():
-            if not skill_dir.info.is_dir():
-                continue
-            if skill_dir.name.startswith("_") or skill_dir.name.startswith("."):
-                continue
-            entry = _parse_skill_dir(skill_dir, plugin_name=None, is_system=is_system)
-            if entry and entry["name"] not in seen_names:
-                seen_names.add(entry["name"])
-                skills.append(entry)
-    return skills
+    return ui_settings.discover_skills()
 
 
 def build_skill_groups(skills: List[dict], keyword: str = "") -> List[tuple]:

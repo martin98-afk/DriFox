@@ -15,7 +15,7 @@ from plugins.qt_frontend.widgets.cards.global_card_controller import GlobalCardC
 
 @pytest.fixture
 def editor(qtbot, monkeypatch):
-    from plugins.qt_frontend import dependencies
+    from plugins.extension_host.services import mcp_settings
 
     monkeypatch.setattr(CardManager, "_instance", None)
     manager = CardManager.get_instance()
@@ -30,7 +30,8 @@ def editor(qtbot, monkeypatch):
     server_list._get_servers.return_value = [{"name": "wiki"}]
     monkeypatch.setattr(controller, "_settings_popup", SimpleNamespace(mcpListCard=server_list))
     source = Mock()
-    monkeypatch.setattr(dependencies, "mcp_sources", source)
+    source.get_mcp_servers = server_list._get_servers
+    monkeypatch.setattr(mcp_settings, "_manager", lambda: source)
     yield controller, source
     manager.unregister_window(GLOBAL_WINDOW_ID)
 

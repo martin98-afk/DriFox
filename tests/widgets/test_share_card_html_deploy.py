@@ -22,18 +22,18 @@ def test_deploy_thread_is_background_qthread(share_src: str):
 
 def test_deploy_thread_calls_edgeone_deployer(share_src: str):
     """线程内调用 EdgeOneDeployer.deploy_html"""
-    assert "from ....dependencies import deployer" in share_src
-    assert "deployer().deploy_html(" in share_src
+    assert "from ....dependencies import share_publication" in share_src
+    assert "share_publication.publish_page(" in share_src
 
 
 def test_explicit_upload_and_copy_again(qtbot, monkeypatch, tmp_path):
-    from plugins.qt_frontend import dependencies
+    from plugins.integrations.net.edgeone_deployer import EdgeOneDeployer
     from plugins.qt_frontend.widgets.cards.floating import share_card as ui
 
     monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
     deploy = Mock()
     deploy.deploy_html.return_value = ("https://example.org/shared", "")
-    monkeypatch.setattr(dependencies, "deployer", lambda: deploy)
+    monkeypatch.setattr(EdgeOneDeployer, "get_instance", lambda: deploy)
     clipboard = Mock()
     monkeypatch.setattr(ui.QApplication, "clipboard", lambda: clipboard)
     monkeypatch.setattr(ui, "_session_export_notice", Mock())

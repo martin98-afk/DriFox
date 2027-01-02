@@ -6,7 +6,7 @@ from contextlib import contextmanager
 from functools import partial
 from weakref import ref
 
-from .dependencies import action_queue, engine_session_events, event_bus
+from .dependencies import session_intents, event_bus, window_actions
 
 log = logging.getLogger(__name__)
 
@@ -26,10 +26,7 @@ def notice(window, text):
 
 
 def dispatch_command(window, command, args):
-    cb = engine_session_events.command_listener(command)
-    if not cb:
-        return False
-    out = engine_session_events.invoke(cb, "command", command=command, session_id=sid_of(window), args=args)
+    out = session_intents.dispatch_command(command, sid_of(window), args)
     notice(window, out.get("notice"))
     if out.get("wake"):
         schedule(window)
@@ -39,16 +36,13 @@ def dispatch_command(window, command, args):
 def schedule(window):
     from PyQt5.QtCore import QTimer
 
-    available = [(name, cb) for name, cb, caps in engine_session_events.listeners() if "session.send" in caps]
-    if not available or not (sid := sid_of(window)):
+    if not (sid := sid_of(window)):
         return
     token = getattr(window, "_reply_token", None)
-    candidates = []
-    for name, cb in available:
-        out = engine_session_events.invoke(cb, "pending", session_id=sid)
-        notice(window, out.get("notice"))
-        if out.get("key") is not None:
-            candidates.append((name, cb, sid, out["key"]))
+    result = session_intents.pending(sid)
+    for message in result["notices"]:
+        notice(window, message)
+    candidates = result["tickets"]
     if not candidates:
         return
 
@@ -78,36 +72,26 @@ def _attempt_idle(owner):
         return
     if getattr(window, "_pending_history_load", None) or getattr(window, "_pending_close_after_leave", False):
         return
-    for ticket in candidates:
-        if not engine_session_events.valid(ticket, sid):
-            continue
-        if window._worker_actually_busy() or any(
-            item["payload"].get("expected_session_id") in (None, "", sid)
-            for item in action_queue.get_action_queue().peek(window._window_id)
-        ):
-            # 校验期间可能再次唤醒，不要覆盖更新的票据。
-            if window._pending_session_idle is None:
-                window._pending_session_idle = token, sid, candidates
-                timer.start(100)
+    def blocked():
+        return window._worker_actually_busy() or window_actions.pending(window._window_id, sid)
+
+    result = session_intents.idle(sid, candidates, blocked)
+    if result.get("retry") and window._pending_session_idle is None:
+        window._pending_session_idle = token, sid, candidates
+        timer.start(100)
+    if ticket := result.get("ticket"):
+        if token is not window._reply_token or sid != sid_of(window) or getattr(window, "_is_destroyed", False):
+            session_intents.reject(ticket, sid)
             return
-        name, cb, _, key = ticket
-        out = engine_session_events.invoke(cb, "idle", session_id=sid, key=key)
-        if not out.get("text"):
-            continue
         try:
             window._on_send_clicked(
-                "SessionIdle",
-                hook_event="SessionIdle",
-                preserve_input=True,
-                ephemeral=True,
-                session_ticket=ticket,
-                session_input=engine_session_events.context_messages(name, out["text"], out.get("untrusted")),
+                "SessionIdle", hook_event="SessionIdle", preserve_input=True, ephemeral=True,
+                session_ticket=ticket, session_input=result["input"],
             )
         except Exception:
-            log.exception("空闲会话动作启动失败: %s", name)
+            log.exception("空闲会话动作启动失败")
         if not window._is_streaming:
-            engine_session_events.invoke(cb, "rejected", session_id=sid, key=key)
-        break
+            session_intents.reject(ticket, sid)
 
 
 _shortcut_batch = threading.local()

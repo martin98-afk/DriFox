@@ -357,12 +357,12 @@ def _preload_model_sdk(editor):
 
     def load():
         try:
-            from ..dependencies import http_client, prepare_draft
+            from ..dependencies import prepare_draft, sdk_preload
 
             if choice is not None:
                 prepare_draft(*choice)
             else:
-                http_client.preload_openai_resources()
+                sdk_preload.preload_openai_resources()
         except Exception:
             logger.debug("模型 SDK 预加载失败，首次发送时重试", exc_info=True)
 
@@ -1615,14 +1615,9 @@ class SendableTextEdit(TextEdit):
     @staticmethod
     def _resolve_command_token(name: str) -> tuple[str, str | None]:
         """完整名称优先。仅完整名称未知时，才剥离显示后缀查找同名命令或技能。"""
-        from ..dependencies import base_resources, command_parser
+        from ..dependencies import command_parser
 
-        manager = command_parser.CommandManager.get_instance()
-        raw, suffix = command_parser.CommandManager.parse_suffixed_name(name)
-        for candidate in (name, raw if raw != name else None):
-            if candidate and (manager.has_command(candidate) or base_resources.get_skill_by_name(candidate)):
-                return candidate, suffix
-        return "", None
+        return command_parser.resolve_token(name)
 
     @staticmethod
     def _is_known_command_token(name: str) -> bool:
@@ -1955,7 +1950,7 @@ class SendableTextEdit(TextEdit):
         # 胶囊存在时 doc 与 plain 坐标不等长，必须先换算
         cursor_pos = self._plain_offset_from_doc(self.textCursor().position(), text)
         # 附件和会话名里也可能有 --参数，只有编辑器中的实际文本参与匹配。
-        active = command_parser.CommandManager.parse_active_params(self._document_text()) if "--" in text else set()
+        active = command_parser.parse_active_params(self._document_text()) if "--" in text else set()
         card.update_active_params(active, full_text=text, cursor_pos=cursor_pos)
 
     # ==================== 输入历史浏览 ====================

@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
-from plugins.foundation.utils import utils
+from plugins.foundation.utils import desktop_updates, update_proxy, utils
 from plugins.qt_frontend import update_checker as ui
 
 
@@ -19,6 +19,7 @@ def checker(qtbot, monkeypatch):
         allow_beta_update=SimpleNamespace(value=False),
     )
     monkeypatch.setattr(ui, "base_settings", lambda: cfg)
+    monkeypatch.setattr(desktop_updates, "Settings", SimpleNamespace(get_instance=lambda: cfg))
     monkeypatch.setattr(ui.UpdateChecker, "_instance", None)
     parent = ui.QWidget()
     qtbot.addWidget(parent)
@@ -54,20 +55,22 @@ def test_new_check_clears_obsolete_update(checker):
 
 
 def test_late_check_does_not_replace_newer_available_release(checker, monkeypatch):
-    class Check(ui.QWidget):
-        check_finished = ui.pyqtSignal(object)
-        error = ui.pyqtSignal(str)
-
-        def start(self):
-            pass
-
-    monkeypatch.setattr(ui, "base_resources", SimpleNamespace(AsyncUpdateChecker=Check))
+    checks = []
+    monkeypatch.setattr(utils.AsyncUpdateChecker, "start", lambda self: checks.append(self))
     checker.check_update(silent=True)
-    earlier = checker.async_checker
+    earlier = checks[-1]
     checker.check_update()
-    checker.async_checker.check_finished.emit({"tag_name": "v3.0"})
+    checks[-1].check_finished.emit({"tag_name": "v3.0"})
     earlier.check_finished.emit({"tag_name": "v2.0"})
     assert checker.get_available_update()["version"] == "3.0"
+
+
+def offer(checker, monkeypatch, assets):
+    def start(self):
+        self.check_finished.emit({"tag_name": "v2.0", "assets": assets})
+
+    monkeypatch.setattr(utils.AsyncUpdateChecker, "start", start)
+    checker.check_update()
 
 
 @pytest.mark.parametrize("reason", ["missing", "bad_asset", "start_failed"])
@@ -77,11 +80,11 @@ def test_failed_download_start_keeps_button_retryable(checker, monkeypatch, reas
     if reason == "bad_asset":
         asset.pop("browser_download_url")
     assets = [] if reason == "missing" else [asset]
-    checker._on_check_finished({"tag_name": "v2.0", "assets": assets})
+    offer(checker, monkeypatch, assets)
     fake = Mock()
     fake.start.side_effect = RuntimeError("busy")
-    monkeypatch.setattr(ui, "base_resources", SimpleNamespace(DownloadThread=lambda *args: fake))
-    monkeypatch.setattr(ui, "_update_proxy_service", SimpleNamespace(rewrite_url=lambda url: url))
+    monkeypatch.setattr(utils, "DownloadThread", lambda *args: fake)
+    monkeypatch.setattr(update_proxy, "rewrite_url", lambda url: url)
     errors = []
     checker.download_failed.connect(errors.append)
     assert checker.download_available_update() is False
@@ -199,10 +202,10 @@ def test_job_cannot_be_replaced_before_terminal_callback(checker, monkeypatch):
             return False
 
     monkeypatch.setattr(ui.platform, "system", lambda: "Darwin")
-    monkeypatch.setattr(ui, "base_resources", SimpleNamespace(DownloadThread=Job))
-    monkeypatch.setattr(ui, "_update_proxy_service", SimpleNamespace(rewrite_url=lambda url: url))
+    monkeypatch.setattr(utils, "DownloadThread", Job)
+    monkeypatch.setattr(update_proxy, "rewrite_url", lambda url: url)
     asset = {"name": "demo.dmg", "browser_download_url": "https://example.invalid/update", "size": 214}
-    checker._on_check_finished({"tag_name": "v2.0", "assets": [asset]})
+    offer(checker, monkeypatch, [asset])
     assert checker.download_available_update() and jobs[0].expected_size == 214
     assert not checker.download_available_update()
     jobs[0].canceled_signal.emit()
@@ -229,10 +232,10 @@ def test_cancel_ignores_late_success_and_does_not_replace_job(checker, monkeypat
             pass
 
     monkeypatch.setattr(ui.platform, "system", lambda: "Windows")
-    monkeypatch.setattr(ui, "base_resources", SimpleNamespace(DownloadThread=Job))
-    monkeypatch.setattr(ui, "_update_proxy_service", SimpleNamespace(rewrite_url=lambda url: url))
+    monkeypatch.setattr(utils, "DownloadThread", Job)
+    monkeypatch.setattr(update_proxy, "rewrite_url", lambda url: url)
     asset = {"name": "demo.exe", "browser_download_url": "https://example.invalid/update"}
-    checker._on_check_finished({"tag_name": "v2.0", "assets": [asset]})
+    offer(checker, monkeypatch, [asset])
     assert checker.download_available_update()
     jobs[0].progress_signal.emit(18)
     assert checker.get_download_state() == {"status": "downloading", "version": "2.0", "progress": 18}
@@ -246,10 +249,11 @@ def test_cancel_ignores_late_success_and_does_not_replace_job(checker, monkeypat
     checker._run_installer.assert_not_called()
     assert checker.get_download_state()["status"] == "idle"
     assert checker.download_available_update()
+    current_cancel = checker.download_thread
     jobs[0].error_signal.emit("late response")
     jobs[0].canceled_signal.emit()
     jobs[0].progress_signal.emit(99)
-    assert checker.download_thread is jobs[1]
+    assert checker.download_thread is current_cancel and current_cancel is not None
     assert checker.get_download_state()["progress"] == 0
     jobs[1].finished_signal.emit("demo.exe")
     checker._run_installer.assert_called_once()
@@ -340,3 +344,28 @@ def test_cancel_before_start_survives_worker_start_reset(qtbot, tmp_path, monkey
     qtbot.waitUntil(job.isFinished)
     assert canceled == [True] and not list(tmp_path.iterdir())
     factory.assert_not_called()
+
+
+@pytest.mark.parametrize("name", ["../other.exe", "dir\\other.exe", "C:other.exe"])
+def test_invalid_installer_name_never_reaches_transport(checker, monkeypatch, name):
+    monkeypatch.setattr(ui.platform, "system", lambda: "Windows")
+    transport = Mock()
+    monkeypatch.setattr(utils, "DownloadThread", transport)
+    offer(checker, monkeypatch, [{"name": name, "browser_download_url": "https://example.invalid/test"}])
+    assert not checker.download_available_update()
+    transport.assert_not_called()
+
+
+def test_download_target_pinned_and_proxy_gets_no_credentials(checker, monkeypatch):
+    monkeypatch.setattr(ui.platform, "system", lambda: "Windows")
+    checker.cfg.github_token.value = "synthetic"
+    transport = Mock()
+    monkeypatch.setattr(utils, "DownloadThread", transport)
+    monkeypatch.setattr(update_proxy, "rewrite_url", lambda url: "https://example.invalid/" + url)
+    asset = {"name": "demo.exe", "browser_download_url": "https://github.com/example/demo"}
+    offer(checker, monkeypatch, [asset])
+    asset["name"] = "changed.exe"
+    assert checker.download_available_update()
+    url, path, token = transport.call_args.args
+    assert path.endswith("demo.exe") and url.startswith("https://example.invalid/") and not token
+    assert not hasattr(checker, "token")

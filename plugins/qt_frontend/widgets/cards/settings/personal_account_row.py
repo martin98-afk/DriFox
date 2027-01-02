@@ -387,15 +387,13 @@ class PersonalAccountRow(QFrame):
         self._update_version = ""
         self._update_download_status = "idle"
 
-        from ....dependencies import sync
+        from ....dependencies import personal_sync
 
-        self._sync_svc = sync()
         self._setup_ui()
         self._connect_update_checker()
         self.cfg.personal_nickname.valueChanged.connect(self._refresh_ui)
         self.cfg.personal_cloud_connected.valueChanged.connect(self._refresh_ui)
-        self._sync_svc.stateChanged.connect(self._refresh_ui)
-        self._sync_svc.profileChanged.connect(self._refresh_ui)
+        self.destroyed.connect(personal_sync.subscribe(changed=self._refresh_ui))
         self._refresh_ui()
         # 把首次字母球绘制的字体冷加载挪到构造期（窗口显示前），不让首帧承担
         warmup_avatar_text()
@@ -460,10 +458,12 @@ class PersonalAccountRow(QFrame):
         self._popup: "_PersonalMorePopup" | None = None
 
     def _refresh_ui(self, _value=None):
-        account = self._sync_svc.profile if self.cfg.personal_cloud_connected.value else None
-        name = str(self.cfg.personal_nickname.value or (account.login if account else "DriFox 用户"))
-        self._avatar.set_image(self._sync_svc.avatar if account else None)
-        self._invalid = self._sync_svc._state == "error"
+        from ....dependencies import personal_sync
+
+        identity = personal_sync.identity()
+        name = identity["nickname"] or identity["login"] or "DriFox 用户"
+        self._avatar.set_image(identity["avatar"])
+        self._invalid = identity["status"] == "error"
         self._name_label.setTextFormat(Qt.PlainText)
         self._name_label.setText(name)
         self._avatar.set_avatar(name)
@@ -1120,16 +1120,15 @@ class _PersonalMorePopup(QWidget):
         return lbl
 
     def _refresh_account_state(self):
-        from ....dependencies import sync
+        from ....dependencies import personal_sync
 
-        service = sync()
-        account = service.profile if self._cfg.personal_cloud_connected.value else None
-        name = str(self._cfg.personal_nickname.value or (account.login if account else "DriFox 用户"))
-        self._popup_avatar.set_image(service.avatar if account else None)
+        identity = personal_sync.identity()
+        name = identity["nickname"] or identity["login"] or "DriFox 用户"
+        self._popup_avatar.set_image(identity["avatar"])
         self._popup_avatar.set_avatar(name)
         self._popup_name.setTextFormat(Qt.PlainText)
         self._popup_name.setText(name)
-        self._popup_repo.setText(f"{account.provider} · {account.login}" if account else "云同步未连接")
+        self._popup_repo.setText(f"{identity['provider']} · {identity['login']}" if identity["login"] else "云同步未连接")
         self._popup_action_btn.setText("个人信息与云同步")
         self._popup_action_btn.setStyleSheet(
             f"color: {Colors.TEXT_PRIMARY}; background: {Colors.HOVER_BG}; padding: 4px 16px; border-radius: 6px; "

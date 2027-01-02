@@ -1,6 +1,5 @@
 """独立 UI 逻辑和原生视图。后台试载与协议处理，主线程只做已校验的增量更新。"""
 
-import os
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from weakref import ref
@@ -11,7 +10,7 @@ from PyQt5.QtWidgets import QApplication, QLabel, QVBoxLayout, QWidget
 
 from drifox_zero.loaders._stdio_service import StdioLifetime
 from drifox_zero.loaders.process_service import ServiceError
-from drifox_zero.loaders.stdio_ui import ViewProcess, ViewSpec, bindings, key
+from drifox_zero.loaders.stdio_ui import ViewProcess, bindings, key
 
 from .stdio_controls import render
 
@@ -263,15 +262,13 @@ class Views:
             app.aboutToQuit.connect(self.close)
 
     def check_live(self):
-        if self.closed or (self.info is not None and (self.info.load_blocked or self.info.disabled_by_user)):
+        if self.closed:
             raise PermissionError("插件已停用")
+        self.info.authorize(live_only=True)
 
     def authorize(self):
         self.check_live()
-        if verify := getattr(self.info, "verify_ui_grant", None):
-            verify()
-        if getattr(self.info, "_manifest_revision", None) and not self.info.manifest_matches_disk():
-            raise PermissionError("界面清单已改变")
+        self.info.authorize()
 
     def snapshot(self):
         sessions = tuple(self.sessions)
@@ -296,12 +293,8 @@ class Views:
             session.close()
 
 
-def mount(registry, name, path, manifest, info):
-    spec = ViewSpec.parse(manifest)
-    if manifest.get("capabilities") or (info is not None and (info.load_blocked or info.disabled_by_user)):
-        raise PermissionError("独立界面不接受宿主能力")
-    if spec.view == "appkit" and os.environ.get("DRIFOX_REQUIRE_ISOLATED_UI") == "1":
-        raise PermissionError("严格隔离模式不允许进程内原生库")
+def mount(registry, name, path, info):
+    spec = info.config
     prior = registry._isolated_ui.get(name)
     if prior:
         if not isinstance(prior, Views) or prior.path != path or prior.spec != spec:
@@ -330,7 +323,7 @@ def mount(registry, name, path, manifest, info):
         except Exception:
             registry.unload_plugin(name)
             raise
-    if observe := getattr(getattr(info, "runtime", None), "observe_process", None):
+    if observe := info.observe_process:
         observe(group)
     registry._ui_signatures[name] = registry._compute_ui_signature(path)
     return True

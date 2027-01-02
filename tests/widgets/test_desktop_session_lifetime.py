@@ -13,7 +13,7 @@ from PyQt5.QtCore import QObject, QTimer
 from PyQt5.QtGui import QCloseEvent
 from PyQt5.QtWidgets import QApplication, QWidget
 
-from plugins.qt_frontend import session_client, session_events
+from plugins.qt_frontend import session_events
 from plugins.qt_frontend.dispatch import QtDispatcher
 from plugins.qt_frontend.session_client import SessionClient
 from tests.widgets.test_message_card_renderer_pid import deferred_history, history  # noqa: F401
@@ -22,6 +22,7 @@ from tests.widgets.test_message_card_renderer_pid import deferred_history, histo
 class _Transport:
     def __init__(self):
         self.events = []
+        self.directories = []
         self.session = SimpleNamespace(session_id="live", messages=[{"role": "user", "content": "问题"}])
 
     def command(self, token, name, *args, **kwargs):
@@ -29,6 +30,8 @@ class _Transport:
         if name == "attach":
             return "token"
         assert token == "token"
+        if name == "remember_directory":
+            self.directories.append(args)
         if name == "persist_session":
             return self.session.session_id, False
 
@@ -79,7 +82,7 @@ def test_close_uses_live_client_for_save_and_release(qapp, monkeypatch, writes_l
     win._initialization_in_progress = starting
     win._launch_background_finalize = lambda: transport.events.append("finalize")
     transport.session._has_user_message_cached = True
-    releases, directories = [], []
+    releases = []
 
     def flush():
         if fail:
@@ -92,9 +95,6 @@ def test_close_uses_live_client_for_save_and_release(qapp, monkeypatch, writes_l
         release_messages_except=lambda owned, extra_skip: releases.append((owned, extra_skip)),
     )
     monkeypatch.setattr(mw.window_registry, "alive_window_instances", lambda: [object()] if fail else [])
-    monkeypatch.setattr(
-        session_client, "engine_memory", lambda: SimpleNamespace(set_working_directory=lambda *a: directories.append(a))
-    )
     try:
         win.closeEvent(QCloseEvent())
         assert transport.events[-1] == "detach"
@@ -102,7 +102,7 @@ def test_close_uses_live_client_for_save_and_release(qapp, monkeypatch, writes_l
         save = not (writes_log or starting)
         assert transport.events.count("persist_session") == int(save)
         assert releases == ([] if fail else [({"live"}, {"pending"} if save else None)])
-        assert directories == ([] if starting or fail else [("project", "workdir")])
+        assert transport.directories == ([] if starting or fail else [("project", "workdir")])
     finally:
         sip.delete(win)
 
@@ -360,15 +360,12 @@ def idle(monkeypatch):
         state.calls.append("validate")
         return ticket[-1] == state.key
 
-    events = SimpleNamespace(
-        listeners=listeners,
-        invoke=invoke,
-        valid=valid,
-        context_messages=lambda *a: [],
-    )
-    monkeypatch.setattr(session_events, "engine_session_events", events)
-    actions = SimpleNamespace(get_action_queue=lambda: SimpleNamespace(peek=lambda _: []))
-    monkeypatch.setattr(session_events, "action_queue", actions)
+    from plugins.session_events import session_events as events
+
+    monkeypatch.setattr(events, "listeners", listeners)
+    monkeypatch.setattr(events, "invoke", invoke)
+    monkeypatch.setattr(events, "valid", valid)
+    monkeypatch.setattr(session_events, "window_actions", SimpleNamespace(pending=lambda *_: False))
     return state
 
 

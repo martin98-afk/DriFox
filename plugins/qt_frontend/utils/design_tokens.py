@@ -770,10 +770,7 @@ class Animations:
         try:
             from ..dependencies import base_configuration
 
-            instance = base_configuration.Settings._instance  # 不触发懒初始化（无配置即无覆盖）
-            if instance is None:
-                return False
-            return bool(instance.ui_motion_always_on.value)
+            return base_configuration.motion_override()
         except Exception:
             return False
 

@@ -94,23 +94,17 @@ def test_prerelease_current_version_forces_beta_check(qapp, monkeypatch):
     monkeypatch.setattr(uc, "base_settings", lambda: _FakeCfg())
     monkeypatch.setattr(uc.UpdateChecker, "_instance", None)
     monkeypatch.setattr(uc.UpdateChecker, "_initialized", False)
-    c = uc.UpdateChecker()
+    parent = uc.QWidget()
+    c = uc.UpdateChecker(parent)
 
-    # 捕获 allow_beta 赋值
-    captured = {}
-    orig_init = uc.base_resources.AsyncUpdateChecker.__init__
+    from plugins.foundation.utils import desktop_updates
 
-    def fake_init(self, parent=None):
-        orig_init(self, parent)
-
-    monkeypatch.setattr(uc.base_resources.AsyncUpdateChecker, "__init__", fake_init)
-
-    # 用 property setter 捕获
-    orig_setattr = type(c).__setattr__
-
-    # 直接验证：预发布版 + allow_beta_update=False → allow_beta 应为 True
-    allow_beta = c.cfg.allow_beta_update.value or _is_prerelease(c.current_version)
-    assert allow_beta is True, "b3 用户即使关闭 beta 开关也应自动拉 beta 列表"
+    monkeypatch.setattr(desktop_updates, "Settings", type("Settings", (), {"get_instance": staticmethod(_FakeCfg)}))
+    checks = []
+    monkeypatch.setattr(AsyncUpdateChecker, "start", lambda self: checks.append(self))
+    c.check_update()
+    assert checks[0].allow_beta is True
+    parent.deleteLater()
 
 
 def test_worker_uses_sync_http_with_proxy_and_emits_once(monkeypatch, qapp):

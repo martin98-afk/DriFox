@@ -8,9 +8,9 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 from PyQt5.QtCore import QObject, pyqtBoundSignal, pyqtSignal
 
-from ..dependencies import run_events
+from ..dependencies import view_events
 
-SESSION_REMOVED = run_events.SESSION_REMOVED
+SESSION_REMOVED = view_events.SESSION_REMOVED
 from ..dependencies import event_bus
 
 

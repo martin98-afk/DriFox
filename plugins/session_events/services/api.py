@@ -48,5 +48,11 @@ def register(services):
         "TOOL_STARTED",
     )
     publish_module("activity_feed_api", "..activity_feed", "publish", "tool_summary")
+    publish_module(
+        "session_intents", "..session_events", "handles", "dispatch_command", "pending", "idle", "reject", "valid"
+    )
+    publish_module(
+        "view_events", "..view_events", "SESSION_REMOVED", "interaction", "routing", "accepts_receipt", "terminal"
+    )
     publish_module("session_events_api", "..session_events", "TurnEvents", "TurnSignals", "valid")
     publish_module("activity_table", "..activity", "ActivityListener", "ActivityRow", "ActivityTable")

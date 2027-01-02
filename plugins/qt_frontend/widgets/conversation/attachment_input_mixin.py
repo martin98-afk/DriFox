@@ -777,19 +777,9 @@ class AttachmentInputMixin:
             if is_video(img_path):
                 image_blocks.append({"type": "text", "text": f"[视频采样：按时间顺序的 {len(uris)} 帧，不含音频]"})
             for data_uri in uris:
-                block = {"type": "image_url", "image_url": {"url": data_uri}}
-                try:
-                    from ...dependencies import session_files
-                    from ...dependencies import base_paths
+                from ...dependencies import attachments
 
-                    # persist 是「列表槽位替换」（content[bi] = 新 dict），不改原块对象；
-                    # 必须从包装列表取回替换后的 image_ref 块
-                    holder = [{"role": "user", "content": [block]}]
-                    session_files.persist_vision_image_blocks_impl(holder, sid, base_paths.get_app_data_dir())
-                    block = holder[0]["content"][0]
-                except Exception as e:
-                    logger.warning(f"[ImageAttach] 图片落盘失败，降级 data URI 常驻 {img_path}: {e}")
-                image_blocks.append(block)
+                image_blocks.append(attachments.inline_block(data_uri, sid))
         if not image_blocks:
             return None
         logger.info(

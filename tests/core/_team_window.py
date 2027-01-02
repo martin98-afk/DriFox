@@ -42,11 +42,54 @@ def team_window(monkeypatch, manager):
     for name in ("_handle_team_load", "_do_join_team", "_create_team_member_session"):
         setattr(win, name, MethodType(getattr(OpenAIChatToolWindow, name), win))
     monkeypatch.setattr(method_module("_do_join_team"), "_bottom_notice", Mock())
+    bind_template_commands(monkeypatch, win, manager)
     return win
 
 
+def bind_template_commands(monkeypatch, win, manager):
+    from unittest.mock import patch
+    from plugins.session_backend.services import team_templates
+    from plugins.session_backend.core.conversation import team_member
+
+    monkeypatch.setattr(team_templates, "teams", lambda: manager)
+    win._team_member_model_selection = Mock(return_value=None)
+    win.backend.create_team_member = Mock(return_value=SimpleNamespace(session_id="created"))
+
+    def command(action, settled, **kwargs):
+        sid = win._current_session_id
+        backend = win.backend
+        backend.get_current_session = lambda *_: SimpleNamespace(
+            session_id=sid, is_temp=win.__dict__.get("_is_temp_scope", False), metadata={}
+        )
+        backend._ui_session_id = sid
+        backend.owns_session = lambda value: value == sid
+        backend._is_session_pinned = lambda _: False
+        backend.current_project = win._current_project
+        backend.tool_resources = SimpleNamespace(get_workdir=win._resolve_project_workdir)
+        with patch.object(team_member, "create_team_member", lambda _, *a, **kw: backend.create_team_member(*a, **kw)):
+            return team_templates.template_action(backend, action, **kwargs)
+
+    win.backend.team_template_action = command
+
+    def join(sid, role):
+        from plugins.session_backend.services import team_identity
+
+        manager.get_members.return_value = []
+        source = SimpleNamespace(session_id=win._current_session_id, is_temp=False, metadata={})
+        server = SimpleNamespace(
+            get_current_session=lambda: source, _ui_session_id=source.session_id,
+            owns_session=lambda key: key == source.session_id, _is_session_pinned=lambda _: False,
+            agent_manager=win.backend.agent_manager, current_project=win._current_project,
+            tool_resources=SimpleNamespace(get_workdir=win._resolve_project_workdir), history_manager=None,
+        )
+        with patch.object(team_identity, "teams", lambda: manager):
+            return team_identity.join(server, sid, role)
+
+    win.backend.join_team_member = join
+
+
 def install_template(monkeypatch, *roles):
-    from plugins.qt_frontend import dependencies
+    from plugins.session_backend.services import team_templates as dependencies
     from plugins.tool_backend.team.template_schema import Template, TemplateAgent
 
     template = Template(template_name="demo", agents=[TemplateAgent(agent_name=name) for name in roles])

@@ -31,6 +31,7 @@
     "contract_only": true,
     "turn_bound": true,
     "implements": {
+      "storage.attachments": "attachments",
       "storage.image_utils": "image_utils",
       "storage.databases": "databases",
       "storage.history_manager": "history_manager",

@@ -81,6 +81,7 @@ def test_local_form_and_public_value_paths_are_separated(settings):
     assert store.get(name, "hidden") == "synthetic hidden only"
     replacement = PluginConfigSchema(name, "新代", list(schema.fields))
     registry.register(replacement)
+    assert not view.form_values(name, expected_schema=schema)
     assert not view.save_public_fields(name, {"visible": "stale"}, expected_schema=schema)
     assert view.public_value(name, "visible") == "新值"
 
@@ -115,3 +116,21 @@ def test_monitor_fallback_and_aggregates_are_owned_by_domain(monkeypatch):
                      ("overview", 1, 30, {"query": "foo", "issues_only": True})]
     view.runtime_detail("one", page=2)
     assert calls[-1] == ("detail", 2, 30, {"plugin": "one"})
+
+
+def test_schema_replaced_between_validation_and_locked_save(settings, monkeypatch):
+    name, schema, registry, _, store = settings
+    original = PluginConfigStore.set_values
+
+    def replace_before_lock(self, plugin, values, **kwargs):
+        registry.register(PluginConfigSchema(name, "新代", list(schema.fields)))
+        return original(self, plugin, values, **kwargs)
+
+    monkeypatch.setattr(PluginConfigStore, "set_values", replace_before_lock)
+    with pytest.raises(ValueError):
+        dependencies.ui_settings.save_public_fields(name, {"visible": "stale"})
+    registry.register(schema)
+    assert dependencies.ui_settings.save_form_field(
+        name, "visible", "stale", expected_field=schema.get_field("visible"),
+    ) == (False, None)
+    assert not store.get(name, "visible")

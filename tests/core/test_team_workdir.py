@@ -300,6 +300,7 @@ class TestTeamWorkdirInjectPoints:
         manager.get_team_workdir.assert_called_once_with("run-1")
         assert session.metadata["workdir"] == "/team"
 
+        manager.get_project_for_run_id.return_value = win._current_project
         win._do_join_team("review")
-        manager.get_team_workdir.assert_called_with("run-1", team_name="demo")
+        manager.get_team_workdir.assert_called_with("run-1")
         win._apply_team_workdir.assert_called_once_with("/team")

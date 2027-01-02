@@ -47,6 +47,14 @@ def _prepare_draft(config_id, model):
     threading.Thread(target=prepare, name="ModelDraft", daemon=True).start()
 
 
+def _catalog_read(member):
+    """Keep get/all names for clients while keeping live definitions in the model backend."""
+    from ..bindings import operation
+
+    projection = {"get": "display_template", "all": "display_templates"}
+    return operation("model.provider_catalog")(projection.get(member, member))
+
+
 def register_system(services):
     from drifox_zero.capabilities.contributions import publish_contracts
 
@@ -78,7 +86,7 @@ def register_system(services):
         services.provide("model_selection", operation("model.model_selection"))
         services.provide("protocol_dispatch", operation("model.protocol_dispatch"))
         services.provide("protocol_dispatch_api", operation("model.protocol_dispatch_api"))
-        services.provide("provider_catalog", operation("model.provider_catalog"))
+        services.provide("provider_catalog", _catalog_read)
         services.provide("provider_loader", operation("model.provider_loader"))
         services.provide("provider_models", operation("model.provider_models"))
         services.provide("provider_profile_api", operation("model.provider_profile_api"))

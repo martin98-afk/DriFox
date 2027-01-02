@@ -1362,8 +1362,11 @@ class ShareCardContent(MaskDialogBase):
             saved = f"（文件已保存到本地：{path.name}）" if path.is_file() else ""
             self._show_info(f"发布失败：{error or '没有返回链接'}{saved}", "warning")
             return
-        self._published = (sid, url, count, datetime.now() + timedelta(minutes=30))
-        self._expiry.start(30 * 60 * 1000)
+        from ....dependencies import share_publication
+
+        lifetime = share_publication.link_duration_seconds()
+        self._published = (sid, url, count, datetime.now() + timedelta(seconds=lifetime))
+        self._expiry.start(lifetime * 1000)
         self._update_actions()
         if self.isVisible() and self._closing_result is None and revision == self._revision:
             self._copy_link()
@@ -1416,11 +1419,11 @@ class _EdgeOneDeployThread(QThread):
 
     def run(self):
         try:
-            from ....dependencies import deployer
+            from ....dependencies import share_publication
 
             text = _export_html(self._record["messages"], self._record)
             self._path.write_text(text, encoding="utf-8")
-            result = deployer().deploy_html(text, self._record["title"])
+            result = share_publication.publish_page(text, self._record["title"])
         except Exception as exc:
             result = (None, str(exc))
         self._record = None

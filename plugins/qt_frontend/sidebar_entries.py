@@ -60,19 +60,10 @@ def resolve_entry_group(plugin_name: str, explicit_group: str, pm: Any, pinned: 
     「用户根同名副本覆盖内置版」（插件市场更新内置插件的影子副本策略），
     不消费该标记时更新后的内置插件条目会从常驻区掉进自定义区。
     """
-    if plugin_name in pinned:
-        return "system"
-    if explicit_group in ("system", "custom"):
-        return explicit_group
     try:
-        plugin_info = pm.get_plugin(plugin_name)
-    except Exception:  # noqa: BLE001
-        plugin_info = None
-    if plugin_info is not None and (
-        plugin_info.is_system or getattr(plugin_info, "overridden_by", "") == "system"
-    ):
-        return "system"
-    return "custom"
+        return pm.entry_group(plugin_name, explicit_group, plugin_name in pinned)
+    except Exception:
+        return "system" if plugin_name in pinned or explicit_group == "system" else "custom"
 
 
 def _entry_fields(entry: Any) -> Tuple[str, int, str]:

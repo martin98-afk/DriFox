@@ -6,6 +6,7 @@
 仍按配置开关先判，用户永远看不到失效——本测试锁定分支顺序。
 """
 
+from tests.mcp_settings_harness import bind_connections
 import sys
 
 import pytest
@@ -75,7 +76,7 @@ def test_refresh_dots_keeps_auth_expired_for_disabled_server():
     bridge = _McpListBridge.__new__(_McpListBridge)
     bridge.cfg = SimpleNamespace(mcp_enabled=SimpleNamespace(value=True))
     bridge._card = SimpleNamespace(mcpWebSection=section)
-    bridge._get_mcp_manager = lambda: _Mgr()
+    bind_connections(bridge, _Mgr())
     bridge._get_servers = lambda: [{"name": "figma", "enabled": False}]
 
     bridge._refresh_status_dots()

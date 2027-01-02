@@ -325,8 +325,7 @@ class ProviderEditCard(ProviderForm):
         # (provider_name, config_key) -> row widget；字段定义全部来自插件
         self._extra_field_rows: dict = {}
 
-        registry = provider_catalog
-        for provider in registry.all():
+        for provider in editor_settings.quota_templates():
             for field in provider.extra_quota_fields:
                 config_key = field.key
                 row_widget = QWidget()
@@ -548,8 +547,7 @@ class ProviderEditCard(ProviderForm):
 
         # 当前服务商的额外字段定义（providers 插件）
         current_fields = {}
-        registry = provider_catalog
-        p = registry.get(provider)
+        p = editor_settings.provider_template(provider)
         if p is not None:
             current_fields = {f.key for f in p.extra_quota_fields}
 
@@ -582,15 +580,15 @@ class ProviderEditCard(ProviderForm):
         if not hasattr(self, "loginBtn"):
             return
         provider = self._provider_def_name()
-        p = provider_catalog.get(provider)
-        has_login = bool(p and p.capabilities.get("login_hook"))
+        p = editor_settings.provider_template(provider)
+        has_login = bool(p and p.has_login)
         self.loginBtn.setVisible(has_login)
         self.getKeyBtn.setVisible(not has_login)
         # 有专属 models_hook 的 OAuth 类（如 CodeBuddy）仍可获取；纯内置表则隐藏。
         # fetchBtn 在 loginBtn 之后创建，构造期触发本函数时可能尚未存在
         fetch_btn = getattr(self, "fetchBtn", None)
         if fetch_btn is not None:
-            has_models_hook = bool(p and p.capabilities.get("models_hook"))
+            has_models_hook = bool(p and p.has_models)
             fetch_btn.setVisible(has_models_hook or not has_login)
 
     def _set_login_busy(self, busy: bool):
@@ -612,7 +610,7 @@ class ProviderEditCard(ProviderForm):
         锁定；自定义服务商取下拉文本，空回落 "chat"。
         """
         if self.preset_provider:
-            p = provider_catalog.get(self.preset_provider)
+            p = editor_settings.provider_template(self.preset_provider)
             return str((p.capability_type if p else "") or "chat").strip()
         combo = getattr(self, "capabilityCombo", None)
         return (combo.currentText().strip() if combo is not None else "") or "chat"

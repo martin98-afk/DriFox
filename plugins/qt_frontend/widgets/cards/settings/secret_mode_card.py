@@ -15,7 +15,7 @@ from ....qt.info_bar import InfoBar, InfoBarPosition
 
 from ....dependencies import base_settings
 from ....utils.design_tokens import Colors, font_size_css
-from ....dependencies import secret_store
+from ....dependencies import secret_preferences
 from ....utils.appearance import get_font_family_css, get_icon
 from .base_settings_card import _selected_row_qss
 from .expand_height_mixin import DynamicHeightExpandCardMixin
@@ -144,8 +144,8 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
 
         self._rows: dict[str, _ModeRow] = {}
         for mode, title, desc in (
-            (secret_store.MODE_KEYRING, "系统钥匙串", "本机存系统凭证库，私有云仓库保存明文"),
-            (secret_store.MODE_PASSWORD, "密码加密", "私有云仓库保存密文，换机用同一密码解锁"),
+            (secret_preferences.MODE_KEYRING, "系统钥匙串", "本机存系统凭证库，私有云仓库保存明文"),
+            (secret_preferences.MODE_PASSWORD, "密码加密", "私有云仓库保存密文，换机用同一密码解锁"),
         ):
             row = _ModeRow(title, desc, self.view)
             row.selected.connect(lambda m=mode: self._on_row_selected(m))
@@ -182,7 +182,7 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         self._switching = True
         try:
             current = self._current_mode()
-            encrypted = current != secret_store.MODE_NONE
+            encrypted = current != secret_preferences.MODE_NONE
             self._encrypt_switch.setChecked(encrypted)
             for mode, row in self._rows.items():
                 row.set_selected(encrypted and mode == current)
@@ -190,7 +190,7 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             self._switching = False
 
         # 密码子区（仅密码方式显示）
-        is_password = current == secret_store.MODE_PASSWORD
+        is_password = current == secret_preferences.MODE_PASSWORD
         # 锁定判据必须走 secrets_locked（由 _apply_secret_mode 按解密结果设定）：
         # _cipher_backup 语义是「未解密密文的回写备份」，已解锁时为便于落盘仍可能
         # 留存，据此判断会把正常解锁态误报成「等待解锁」。
@@ -200,7 +200,7 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             "状态：" + ("等待解锁（密钥已同步但未解锁）" if locked else "密码已设置") if is_password else ""
         )
         self._pwd_btn.setText("输入密码解锁" if locked else ("修改密码" if self._has_password() else "设置密码"))
-        self._forget_btn.setEnabled(secret_store.SecretStore().available)
+        self._forget_btn.setEnabled(secret_preferences.available())
 
         if self.isExpand:
             # 展开态下内容变化会改变高度，mixin 负责重算
@@ -227,21 +227,21 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
 
     def _has_password(self) -> bool:
         """是否已有加密密码（内存持有 / 存在未解密密文）"""
-        return bool(getattr(self.cfg, "_secret_password", "")) or bool(getattr(self.cfg, "_cipher_backup", {}))
+        return secret_preferences.has_password()
 
     # ── 交互 ──
 
     def _current_mode(self) -> str:
-        return str(self.cfg.secret_mode.value or secret_store.MODE_KEYRING)
+        return str(self.cfg.secret_mode.value or secret_preferences.MODE_KEYRING)
 
     def _on_switch_changed(self, checked: bool):
         if self._switching:
             return
         current = self._current_mode()
-        if checked and current == secret_store.MODE_NONE:
-            self._switch_to(secret_store.MODE_KEYRING)
-        elif not checked and current != secret_store.MODE_NONE:
-            self._switch_to(secret_store.MODE_NONE)
+        if checked and current == secret_preferences.MODE_NONE:
+            self._switch_to(secret_preferences.MODE_KEYRING)
+        elif not checked and current != secret_preferences.MODE_NONE:
+            self._switch_to(secret_preferences.MODE_NONE)
 
     def _on_row_selected(self, mode: str):
         if self._switching:
@@ -263,27 +263,23 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             self._refresh()
             return
         new_password = ""
-        if target == secret_store.MODE_PASSWORD:
+        if target == secret_preferences.MODE_PASSWORD:
             _old, new_password = self._prompt_setup_password(require_old=False)
             if not new_password:
                 self._refresh()
                 return
-        ok, message = self.cfg.switch_secret_mode(target, new_password)
+        ok, message = secret_preferences.switch_mode(target, new_password)
         if not ok:
             self._notify(False, "切换失败", message or "无法切换加密方式")
-        elif target == secret_store.MODE_PASSWORD and secret_store.SecretStore().available:
-            # 与 _on_set_password 同款：新密码写入本机钥匙串。漏掉这步会让本次
-            # 运行用内存密码正常工作，但下次启动钥匙串读不到 → 必弹解锁窗。
-            self.cfg.remember_secret_password(new_password)
         if ok:
             self._sync_mode_change()
         self._refresh()
 
     def _sync_mode_change(self):
         if self.cfg.personal_cloud_connected.value:
-            from ....dependencies import sync
+            from ....dependencies import personal_sync
 
-            sync().request_sync(after_change=True)
+            personal_sync.request_sync(after_change=True)
 
     def _ensure_unlocked(self) -> bool:
         """存在未解密密文时弹解锁窗；返回密钥是否已就绪"""
@@ -292,18 +288,16 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         result = {"ok": False}
 
         def _on_unlocked(password: str, remember: bool):
-            result["ok"] = self.cfg.unlock_secrets(password)
+            result["ok"] = secret_preferences.unlock(password, remember)
             if result["ok"]:
-                if remember:
-                    self.cfg.remember_secret_password(password)
                 if self.cfg.personal_cloud_connected.value:
-                    from ....dependencies import sync
+                    from ....dependencies import personal_sync
 
-                    sync().request_sync(after_change=True)
+                    personal_sync.request_sync(after_change=True)
             else:
                 dialog.set_error("密码不正确，请重试")
 
-        dialog = SecretUnlockDialog(can_remember=secret_store.SecretStore().available, parent=self.window())
+        dialog = SecretUnlockDialog(can_remember=secret_preferences.available(), parent=self.window())
         dialog.unlocked.connect(_on_unlocked)
         dialog.forgotPassword.connect(self._on_forgot_password)
         dialog.exec_()
@@ -332,21 +326,16 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         old_password, new_password = self._prompt_setup_password(require_old=self._has_password())
         if not new_password:
             return
-        if self._has_password() and old_password != getattr(self.cfg, "_secret_password", ""):
-            # 已解锁状态改密码：直接比对内存中的当前密码
-            self._notify(False, "密码设置失败", "旧密码不正确")
+        ok, message = secret_preferences.change_password(old_password, new_password)
+        if not ok:
+            self._notify(False, "密码设置失败", message)
             return
-        if not self.cfg.set_secret_password(new_password):
-            self._notify(False, "密码设置失败", "无法完成重新加密")
-            return
-        if secret_store.SecretStore().available:
-            self.cfg.remember_secret_password(new_password)
         self._sync_mode_change()
         self._notify(True, "密码已更新", "密钥已用新密码重新加密；请牢记，密码无法找回")
         self._refresh()
 
     def _on_forget_remembered(self):
-        self.cfg.forget_secret_password()
+        secret_preferences.forget_password()
         self._notify(True, "已清除", "本机记住的密码已删除，下次启动需要输入密码")
 
     def _on_forgot_password(self):
@@ -361,7 +350,7 @@ class SecretModeSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         dialog.exec_()
 
     def _do_reset_locked_secrets(self):
-        self.cfg.reset_locked_secrets()
+        secret_preferences.reset_after_confirmation()
         self._notify(True, "已重置", "已清空所有已保存 API Key 并切换为明文模式")
         self._refresh()
 

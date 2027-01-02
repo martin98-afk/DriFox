@@ -398,7 +398,7 @@ def test_context_pipeline_hides_internal_plugin_and_policy_ids():
 
 
 def test_context_message_map_colors_message_kinds():
-    from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import _message_cards
+    from plugins.context_pipeline.services.context_preview import _message_cards
 
     items = _message_cards(
         "system prompt",
@@ -418,7 +418,7 @@ def test_context_message_map_colors_message_kinds():
 
 
 def test_context_preview_aligns_message_changes_without_shifting_following_messages():
-    from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import _message_changes
+    from plugins.context_pipeline.services.context_preview import _message_changes
 
     before = [
         {"identity": "system", "kind": "system", "label": "系统提示", "tokens": 4, "text": "rules"},
@@ -455,7 +455,7 @@ def test_context_preview_aligns_message_changes_without_shifting_following_messa
 
 
 def test_context_preview_detects_changes_beyond_the_visible_excerpt():
-    from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import _message_cards, _message_changes
+    from plugins.context_pipeline.services.context_preview import _message_cards, _message_changes
 
     before = _message_cards("", [{"role": "assistant", "content": "x" * 5000 + "A"}])
     after = _message_cards("", [{"role": "assistant", "content": "x" * 5000 + "B"}])
@@ -470,7 +470,7 @@ def test_context_preview_detects_changes_beyond_the_visible_excerpt():
 
 
 def test_context_summary_is_not_user_input():
-    from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import _message_cards, _message_changes
+    from plugins.context_pipeline.services.context_preview import _message_cards, _message_changes
 
     user = {"role": "user", "content": "保留兼容性"}
     latest = {"role": "user", "content": "接下来呢？"}
@@ -492,7 +492,7 @@ def test_context_summary_is_not_user_input():
 
 
 def test_context_preview_keeps_distinct_tool_ids_separate():
-    from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import _message_cards, _message_changes
+    from plugins.context_pipeline.services.context_preview import _message_cards, _message_changes
 
     item = {"role": "tool", "name": "search", "content": "ok"}
     before = _message_cards("", [{**item, "tool_call_id": "one"}])

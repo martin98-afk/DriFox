@@ -66,6 +66,7 @@ _HISTORY_COMMANDS = frozenset(
         "rename_project",
         "bind_new_project",
         "ensure_project_root",
+        "recover_project_workspace",
         "edit_project_settings",
         "replace_additional_workspace",
         "delete_project",
@@ -78,6 +79,8 @@ _HISTORY_COMMANDS = frozenset(
         "scan_archives_async",
         "export_project_archive",
         "import_project_archive",
+        "import_project_bundle",
+        "export_bound_project",
         "import_from_json",
         "release_messages_except",
         "flush",
@@ -391,6 +394,15 @@ def history():
         if _view is None:
             _view = _HistoryView()
         return _view
+
+
+def import_project_url(url):
+    """Local confirmed URL flow. No URL dispatch on the worker gateway or client-supplied cleanup path."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("缺少项目链接")
+    download = operation("storage.project_transfer")("downloaded_archive")
+    with download(url) as archive:
+        return history().import_project_bundle(archive)
 
 
 def require_local():

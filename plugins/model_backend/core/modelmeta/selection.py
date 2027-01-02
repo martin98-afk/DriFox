@@ -159,6 +159,39 @@ def _model_overrides(overrides: dict, provider: str, model: str) -> dict:
     return values if isinstance(values, dict) else {}
 
 
+def normalize_thinking(config, model_name, pname):
+    if model_name and config.get("声明_支持思考") in (None, ""):
+        caps = model_capabilities.get_model_capabilities(model_name, pname)
+        if not caps.get("supports_thinking", False):
+            for key in ("思考模式", "思考等级", "思考预算"):
+                config.pop(key, None)
+
+
+def model_values(overrides, provider, model):
+    from copy import deepcopy
+
+    values = _model_overrides(overrides, provider, model)
+    return {k: deepcopy(v) for k, v in values.items() if k in constants.MODEL_LEVEL_KEYS}
+
+
+def declared_values(overrides, provider, model):
+    values = model_values(overrides, provider, model)
+    return {k: v for k, v in values.items() if k in model_capabilities.DECLARED_CAPABILITY_KEYS}
+
+
+def parameter_snapshot(configs, overrides, cid, model):
+    """Both parameter editors see the same model-only projection, including the effective budget."""
+    from copy import deepcopy
+
+    source = configs.get(cid) or {}
+    provider = source.get("provider_name", cid)
+    values = model_values(overrides, provider, model)
+    config = finalize_config(dict(source, provider_name=provider), model, values)
+    normalize_thinking(config, model, provider)
+    config["最大Token"] = model_capabilities.resolve_context_limit(config)
+    return provider or cid or "无", {k: deepcopy(v) for k, v in config.items() if k in constants.MODEL_LEVEL_KEYS}, model
+
+
 def resolve_config(configs: dict, overrides: dict, config_id: str, model_name: str) -> dict:
     cid = config_id or provider_profile.chat_fallback_candidate(configs)
     if cid not in configs:
@@ -171,11 +204,7 @@ def resolve_config(configs: dict, overrides: dict, config_id: str, model_name: s
     declared = {k: values[k] for k in model_capabilities.DECLARED_CAPABILITY_KEYS if k in values}
     config = model_capabilities.apply_model_defaults(config, model_name, declared=declared, provider=pname)
     config.update(values)
-    if model_name and config.get("声明_支持思考") in (None, ""):
-        caps = model_capabilities.get_model_capabilities(model_name, pname)
-        if not caps.get("supports_thinking", False):
-            for key in ("思考模式", "思考等级", "思考预算"):
-                config.pop(key, None)
+    normalize_thinking(config, model_name, pname)
     return config
 
 
@@ -394,3 +423,38 @@ def frontend_send_model_status(config, known_provider_ids):
     ):
         return {"ready": False, "model": name, "setup_id": cid, "disabled": False}
     return {"ready": False, "model": name, "setup_id": "", "disabled": bool(name)}
+
+
+def matching_providers(configs, model):
+    return [cid for cid in configs if model_belongs(configs, model, cid)]
+
+
+def disambiguate(configs, aliases, model_name, candidates, saved_model, messages, current=None):
+    """Prefer session identity and recent assistant evidence. Window state is opt-in."""
+    if not model_name or not candidates:
+        return ""
+    if len(candidates) == 1:
+        return candidates[0]
+    if isinstance(saved_model, dict) and str(saved_model.get("model_name") or "") == model_name:
+        cid = str(saved_model.get("config_id") or "")
+        if cid in candidates:
+            return cid
+    if messages:
+        for msg in reversed(messages):
+            if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                continue
+            if str(msg.get("model_name") or "") != model_name:
+                continue
+            cid = str(msg.get("config_id") or "")
+            if cid in candidates:
+                return cid
+            hint = str(msg.get("provider_name") or "")
+            if hint:
+                cid = provider_id(configs, hint, aliases) or ""
+                if cid in candidates:
+                    return cid
+    if current and current[1] == model_name:
+        cur_cid = current[0]
+        if cur_cid in candidates:
+            return cur_cid
+    return ""

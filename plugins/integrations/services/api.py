@@ -21,9 +21,19 @@ def _sync(*args, **kwargs):
 
 def register(services):
     publish_module = services.local_interfaces(register)
+    publish_module("desktop_gateway", "..local_service.desktop", "bind", "enabled_changed", "port_changed", "running")
+    publish_module("desktop_power", "..system.desktop_power", "restore", "apply", "release")
     services.provide("deployer", _deployer)
     services.provide("oauth", _oauth)
+    publish_module(
+        "mcp_authorization", "..mcp_oauth.desktop", "owner", "authorized", "authorize", "cancel", "revoke_confirmed",
+    )
+    publish_module("share_publication", "..net.edgeone_deployer", "publish_page", "link_duration_seconds")
     services.provide("sync", _sync)
+    publish_module(
+        "personal_sync", "..sync.desktop", "identity", "profile", "login_options", "subscribe", "login",
+        "save_nickname", "set_auto", "request_sync", "disconnect", "resume", "shutdown",
+    )
     publish_module("cloud_settings", "..sync.config_sync", "auto_enable_if_bound")
     publish_module("gateway_platform", "..contracts.gateway_platform", "GatewayPlatformDef")
     publish_module("gateway_platform_registry", "..registries.gateway_platform_registry", "GatewayPlatformRegistry")

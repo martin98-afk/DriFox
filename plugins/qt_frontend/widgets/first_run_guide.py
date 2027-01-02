@@ -9,7 +9,7 @@ from ..qt.controls import PrimaryPushButton, PushButton, ScrollArea, Transparent
 from ..dependencies import base_settings
 from ..utils.design_tokens import Colors, font_size_css
 from ..dependencies import safe_mode
-from ..dependencies import secret_store
+from ..dependencies import secret_preferences
 from ..utils.appearance import get_font_family_css, get_icon
 
 
@@ -162,13 +162,13 @@ class FirstRunGuide(ScrollArea):
 
     def _refresh_preferences(self):
         modes = {
-            secret_store.MODE_KEYRING: "本机使用系统钥匙串。开启云同步后，密钥以明文上传。",
-            secret_store.MODE_PASSWORD: "密码加密 · 换设备后可用同一密码解锁密钥。",
-            secret_store.MODE_NONE: "API Key 以明文保存在本机。开启云同步后，私有仓库也会保存明文密钥。",
+            secret_preferences.MODE_KEYRING: "本机使用系统钥匙串。开启云同步后，密钥以明文上传。",
+            secret_preferences.MODE_PASSWORD: "密码加密 · 换设备后可用同一密码解锁密钥。",
+            secret_preferences.MODE_NONE: "API Key 以明文保存在本机。开启云同步后，私有仓库也会保存明文密钥。",
         }
         mode = self.cfg.secret_mode.value
         hint = modes.get(mode, "选择供应商密钥的保存方式。")
-        if mode == secret_store.MODE_KEYRING and not secret_store.SecretStore().available:
+        if mode == secret_preferences.MODE_KEYRING and not secret_preferences.available():
             hint = "钥匙串不可用，密钥将在本机以明文保存。开启云同步后也会上传明文，可改用密码加密。"
         self.key_status.setText(hint)
         connected = self.cfg.personal_cloud_connected.value

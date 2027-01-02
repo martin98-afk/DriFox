@@ -90,9 +90,13 @@ def test_shared_window_replay(qapp, qtbot, monkeypatch):
         session_events._rebind_command_shortcuts({})
 
     handlers = SimpleNamespace(register=lambda *args: None, _handlers={})
-    builtin = SimpleNamespace(FunctionCommandHandlers=handlers, rebind_command_shortcuts=notify)
+    from plugins.session_backend.core.commands import builtin_commands
+
+    builtin = SimpleNamespace(FunctionCommandHandlers=handlers, rebind_command_shortcuts=notify,
+                              bind_ui_command=builtin_commands.bind_ui_command,
+                              unbind_ui_command=builtin_commands.unbind_ui_command)
     monkeypatch.setattr(dependencies, "builtin_commands", builtin)
-    monkeypatch.setattr(dependencies, "engine_commands", lambda: manager)
+    monkeypatch.setattr(command_manager.CommandManager, "_instance", manager)
     monkeypatch.setattr(dependencies, "command_parser", command_manager)
     monkeypatch.setattr(
         tray_manager.TrayManager, "get_instance", lambda: SimpleNamespace(_setup_global_hotkey=lambda: None)

@@ -182,3 +182,173 @@ def restore(history, session, sid, project, worktree):
     ) is False:
         raise OSError("恢复的会话未能保存")
     return target, created
+
+
+def empty_session(session):
+    from ..core.conversation.message_content import _is_hook_message
+
+    return not session or not any(
+        msg.get("role") in ("user", "assistant", "tool") and not _is_hook_message(msg)
+        for msg in session.messages
+    )
+
+
+def save_decision(session):
+    """Return a decision for the view. Only the owner of the view can discard the pending draft."""
+    from ..core.conversation.message_content import counts_as_session_input
+
+    if not session or getattr(session, "is_temp", False):
+        return "skip"
+    if getattr(session, "_has_user_message_cached", False) and session.messages:
+        return "save"
+    if any(
+        isinstance(message, dict) and message.get("_hook_injected") is True and message.get("_delivery_id")
+        for message in session.messages
+    ):
+        return "save"
+    if empty_session(session):
+        return "discard" if getattr(session, "_empty_history_cleanup_pending", False) else "skip"
+    session._empty_history_cleanup_pending = False
+    if any(map(counts_as_session_input, session.messages)):
+        session._has_user_message_cached = True
+        return "save"
+    return "save" if (getattr(session, "metadata", None) or {}).get("_ephemeral_session") else "skip"
+
+
+def temporary_rows(sessions):
+    from ..dependencies import session_preview
+
+    out = []
+    seen = set()
+    for session in sessions:
+        if session is None or not getattr(session, "is_temp", False):
+            continue
+        sid = str(getattr(session, "session_id", "") or "")
+        if not sid or sid in seen:
+            continue
+        seen.add(sid)
+        try:
+            if empty_session(session):
+                continue
+            messages = list(getattr(session, "messages", None) or [])
+        except Exception:
+            continue
+        if not messages:
+            continue
+        title = str(getattr(session, "topic_summary", "") or getattr(session, "name", "") or "临时会话")
+        out.append(
+            {
+                "session_id": sid,
+                "title": title,
+                "preview": str(session_preview.get_message_preview(messages) or ""),
+                "last_time": str(getattr(session, "last_updated", "") or ""),
+                "message_count": len(messages),
+            }
+        )
+    out.sort(key=lambda item: item["last_time"], reverse=True)
+    return out
+
+
+def merge_metadata(session, session_record) -> None:
+    """把历史记录里最新的 metadata 合并进会话对象（模型选择以记录为准）。
+
+    runner 运行中 ``resolve_session_for_runner`` 返回旧会话对象，其 metadata
+    可能落后于 DB（用户后来选的模型）；不合并则恢复/补 hook 落盘会用旧
+    metadata 覆盖记录，表现为团队会话恢复后各成员模型选择丢失。
+    """
+    if session is None or not isinstance(session_record, dict):
+        return
+    db_meta = session_record.get("metadata")
+    if not isinstance(db_meta, dict):
+        return
+    cur = getattr(session, "metadata", None)
+    if not isinstance(cur, dict):
+        cur = {}
+        session.metadata = cur
+    # 活动 runner 可能仍持有旧选择。历史中已移除覆盖时也要恢复为跟随全局。
+    if cur is not db_meta:
+        from ..dependencies import agent_runtimes
+
+        agent_runtimes.inherit(cur, agent_runtimes.session_choice(db_meta), replace=True)
+    for key, value in db_meta.items():
+        if key == "model" and isinstance(value, dict) and str(value.get("model_name") or ""):
+            cur["model"] = dict(value)
+        elif key not in cur:
+            cur[key] = value
+
+
+def _fill_missing_providers(session, configs, preferred, lookup):
+    """关窗时只扫增量，旧数据中同一模型只查一次，无法消歧则留空。"""
+
+    messages = session.messages
+    cursor = getattr(session, "_provider_backfill_upto", 0)
+    resolved = {}
+    for i in range(cursor if cursor <= len(messages) else 0, len(messages)):
+        msg = messages[i]
+        if msg.get("role") != "assistant" or msg.get("provider_name") or not (model := msg.get("model_name")):
+            continue
+        if not isinstance(model, str) or not configs:
+            continue
+        if model not in resolved:
+            cid = preferred
+            target = lookup(configs, model, preferred=cid)
+            if target:
+                key = target[0]
+                info = configs[key]
+                resolved[model] = info.get("display_name") or (key if key == cid else info.get("provider_name") or key)
+            else:
+                resolved[model] = None
+        if display := resolved[model]:
+            msg["provider_name"] = display
+    session._provider_backfill_upto = len(messages)
+
+
+def save_local(history, session, *, current_project, worktree, team, closing, providers=None):
+    """Offline fallback only. The active session owns the ID, project, title and pin intent."""
+    if getattr(session, "is_temp", False):
+        return False
+    sid = getattr(session, "session_id", None)
+    if closing and providers:
+        _fill_missing_providers(session, *providers)
+    messages = session.messages if closing else list(session.messages)
+    common = {
+        "compaction_state": getattr(session, "compaction_state", {}),
+        "compaction_cache": getattr(session, "compaction_cache", {}),
+        "system_prompt": getattr(session, "system_prompt", "") or "",
+        "metadata": metadata_for(session),
+        "worktree_path": worktree or "",
+        **team,
+        **usage_for(session),
+    }
+    pin = not closing and getattr(session, "pin_on_first_save", False) is True
+    if sid is not None and history.update_session_by_id(sid, messages, **common):
+        # 标题生成可能先创建历史，仍要向同一条记录补写置顶位。
+        if pin and not history.set_session_pinned(sid, True):
+            raise OSError("新会话置顶失败")
+    else:
+        initial = {}
+        edited = getattr(session, "user_edited_title", False)
+        if not closing or edited:
+            initial["title"] = getattr(session, "topic_summary", "") or ""
+        if edited:
+            initial["user_edited_title"] = True
+        if pin:
+            initial["pinned"] = True
+        project = project_for(history, sid, current_project, session)
+        if history.save_session(messages, session_id=sid, project=project, **initial, **common) is False:
+            # 归档中或内容已释放，存储端会拒绝写入。保留脏标记与首次置顶请求。
+            return False
+    if pin:
+        session.pin_on_first_save = False
+    return True
+
+
+def flush_history(history, session_id, *, asynchronous):
+    if asynchronous:
+        return history.flush_pending_async()
+    history.flush()
+    if session_id:
+        index = history.find_index_by_session_id(session_id)
+        if index is not None:
+            return history.get_current_title(index)
+    return None

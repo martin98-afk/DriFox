@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+from plugins.session_backend.services.clients import by_scope
 
 from tests.ui.test_history_first_paint import _reset_to_empty_session, _seed_history
 
@@ -24,9 +25,9 @@ def test_visual_delivery(ui_app, qtbot, ui_capture, tmp_path, request):
     pm = PluginManager()
     plugin = pm._discover_and_register("artifacts-manager")
     assert plugin is not None
-    mw.backend.agent_manager._load_one_plugin_hooks(pm, plugin)
-    request.addfinalizer(lambda: mw.backend.agent_manager.cleanup_plugin_artifacts(plugin.name))
-    prompt = mw.backend.agent_manager.get_agent_system_prompt("build")
+    by_scope(mw._window_id).backend.agent_manager._load_one_plugin_hooks(pm, plugin)
+    request.addfinalizer(lambda: by_scope(mw._window_id).backend.agent_manager.cleanup_plugin_artifacts(plugin.name))
+    prompt = by_scope(mw._window_id).backend.agent_manager.get_agent_system_prompt("build")
     assert prompt.count("<visual_delivery>") == 1
     registry = UIPluginRegistry.get_instance()
     assert registry.load_plugin(plugin.name, plugin.path)

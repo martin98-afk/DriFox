@@ -14,7 +14,7 @@ from PyQt5.QtGui import QColor, QDesktopServices
 from PyQt5.QtWidgets import QHBoxLayout, QPushButton, QVBoxLayout
 
 from ... import window_registry
-from ...dependencies import base_events, base_paths, base_state, event_bus
+from ...dependencies import base_events, base_state, event_bus
 from ...qt.controls import BodyLabel, CaptionLabel, PushButton
 from ...qt.dialogs import MaskDialogBase
 from ...qt.info_bar import InfoBar
@@ -53,26 +53,23 @@ def _project_history_ready(window) -> bool:
 
 
 class _ProjectUrlImportThread(QThread):
-    """后台线程：从 URL 下载 .drifox_project 项目压缩包，避免 UI 冻结。
+    """用户确认后在后台下载并导入，只把结构化回执交回界面。"""
 
-    finished 信号携带 (file_path, error)，二者有且仅有一个非空。
-    """
+    completed = pyqtSignal(object, str)
 
-    finished = pyqtSignal(str, str)
-
-    def __init__(self, url: str):
+    def __init__(self, url):
         super().__init__()
         self._url = url
-        self.download_path = None
 
     def run(self):
-        try:
-            from ...dependencies import project_transfer
+        from ...dependencies import import_project_url
 
-            self.download_path = project_transfer.download(self._url)
-            self.finished.emit(str(self.download_path), "")
-        except Exception as e:
-            self.finished.emit("", str(e))
+        try:
+            receipt = import_project_url(self._url)
+        except Exception as exc:
+            self.completed.emit(None, str(exc))
+        else:
+            self.completed.emit(receipt, "")
 
 
 def _file_export_notice(skipped):
@@ -89,18 +86,15 @@ class _ProjectExportThread(QThread):
 
     exportDone = pyqtSignal(str, str, object)
 
-    def __init__(self, history_manager, project_name: str, root_dir: str, output_path: str = ""):
+    def __init__(self, history_manager, project_name: str, output_path: str):
         super().__init__()
         self._hm = history_manager
         self._project_name = project_name
-        self._root_dir = root_dir
         self._output_path = output_path
 
     def run(self):
         try:
-            result = self._hm.export_project_archive(
-                self._project_name, self._root_dir, self._output_path, with_summary=True
-            )
+            result = self._hm.export_bound_project(self._project_name, self._output_path)
             if result:
                 self.exportDone.emit(result["path"], "", result.get("skipped_files"))
             else:
@@ -1084,10 +1078,7 @@ class ProjectMixin(ConversationHost):
         if not save_path.lower().endswith(".drifox_project"):
             save_path += ".drifox_project"
 
-        root_dir = ""
-        if self.backend:
-            root_dir = self._build_project_root_dir_map([project_name]).get(project_name, "")
-        self._export_thread = _ProjectExportThread(self.history_manager, project_name, root_dir, save_path)
+        self._export_thread = _ProjectExportThread(self.history_manager, project_name, save_path)
         self._export_thread.exportDone.connect(
             lambda zp, err, skipped: self._on_project_export_done(zp, err, project_name, skipped)
         )
@@ -1214,14 +1205,14 @@ class ProjectMixin(ConversationHost):
             return
         thread = _ProjectUrlImportThread(url)
         jobs[thread] = None
-        thread.finished.connect(self._on_project_url_import_result)
+        thread.completed.connect(self._on_project_url_import_result)
         thread.finished.connect(thread.deleteLater)
 
         def show_progress():
             if thread in jobs and self._qt_widget_alive(self):
                 jobs[thread] = InfoBar.info(
                     title="",
-                    content="正在下载项目压缩包…",
+                    content="正在下载并导入项目压缩包…",
                     duration=-1,
                     parent=TabManagerWindow.get_instance() or self.window(),
                 )
@@ -1229,7 +1220,9 @@ class ProjectMixin(ConversationHost):
         QTimer.singleShot(350, show_progress)
         thread.start()
 
-    def _do_import_project_archive(self, zip_path: str, *, summaries: list[str] | None = None) -> bool:
+    def _do_import_project_archive(
+        self, zip_path: str, *, summaries: list[str] | None = None, receipt=None
+    ) -> bool:
         """执行项目压缩包导入，含项目文件的自动恢复"""
 
         # 批量导入只更新一条摘要，保留失败文件名与每个恢复路径。
@@ -1241,68 +1234,38 @@ class ProjectMixin(ConversationHost):
             show(title="", content=message, duration=duration, parent=TabManagerWindow.get_instance() or self.window())
 
         try:
-            result = self.history_manager.import_project_archive(zip_path)
-            if result and (result.get("session_count") or result.get("total")):
-                project_name = (result.get("project_name") or "导入项目")[:40]
-                count = result["session_count"]
-                summary = f"项目「{project_name}」已导入 {count} / {result.get('total', count)} 个会话"
-                if result.get("copies"):
-                    summary += f"，其中 {result['copies']} 个另存为副本，原会话已保留"
-                warnings = []
-                if result.get("missing"):
-                    warnings.append(f"项目包缺少 {result['missing']} 个会话文件")
-                if result.get("missing_files"):
-                    warnings.append(f"项目包缺少 {result['missing_files']} 个项目文件")
-                for key, label in (("pending", "等待重试"), ("failed", "导入失败"), ("file_errors", "文件解包失败")):
-                    items = result.get(key)
-                    if items:
-                        names = "、".join(Path(item).name for item in items[:3])
-                        warnings.append(f"{len(items)} 项{label}（{names}{'…' if len(items) > 3 else ''}）")
-                if result.get("skipped_files"):
-                    warnings.append(_file_export_notice(result["skipped_files"]))
-                if warnings:
-                    summary += "\n" + "\n".join(warnings)
-
-                # ── 项目文件恢复 ──
-                extract_dir = result.get("extract_dir")
-                if extract_dir:
-                    try:
-                        from ...dependencies import project_transfer
-
-                        known_root = self._build_project_root_dir_map([project_name]).get(project_name, "")
-                        restored = project_transfer.restore_files(result, self._default_workspaces_dir(), known_root)
-                        if restored:
-                            restore_path = restored["path"]
-                            if restored["original"]:
-                                self._update_project_root_dir(project_name, restore_path)
-                            summary += (
-                                f"\n已保留原文件，导入副本位于 {restore_path}"
-                                if restored["conflict"]
-                                else f"\n项目文件已恢复到 {restore_path}"
-                            )
-                    except Exception as e:
-                        logger.error(f"[MainWidget] 恢复项目文件失败: {e}", exc_info=True)
-                        feedback(InfoBar.warning, f"{summary}\n文件恢复失败，暂存位置为 {extract_dir}")
-                        return True
-
-                feedback(
-                    InfoBar.warning if warnings else InfoBar.success, summary, 6500 if warnings or extract_dir else 3000
-                )
-                return bool(count)
-            feedback(InfoBar.warning, "导入失败，压缩包中没有有效的会话数据", 3000)
-            return False
+            result = receipt if receipt is not None else self.history_manager.import_project_bundle(zip_path)
+            if result["status"] == "empty":
+                feedback(InfoBar.warning, "导入失败，压缩包中没有有效的会话数据", 3000)
+                return False
+            project = result["project"]
+            summary = f"项目「{project[:40]}」已导入 {result['imported']} / {result['total']} 个会话"
+            if result["copies"]:
+                summary += f"，其中 {result['copies']} 个另存为副本，原会话已保留"
+            issues = result["issues"]
+            for key, kind in (("missing", "会话"), ("missing_files", "项目")):
+                if key in issues:
+                    summary += f"\n项目包缺少 {issues[key]} 个{kind}文件"
+            for key, label in (("pending", "等待重试"), ("failed", "导入失败"), ("file_errors", "文件解包失败")):
+                if key in issues:
+                    item = issues[key]
+                    names = "、".join(item["names"])
+                    summary += f"\n{item['count']} 项{label}（{names}{'…' if item['count'] > 3 else ''}）"
+            if "skipped_files" in issues:
+                summary += "\n" + _file_export_notice(issues["skipped_files"])
+            if "staged" in issues:
+                summary += f"\n文件恢复失败，暂存位置为 {issues['staged']}"
+            if restored := result["restored"]:
+                if restored["original"]:
+                    self._update_project_root_dir(project, restored["path"])
+                label = "已保留原文件，导入副本位于 " if restored["conflict"] else "项目文件已恢复到 "
+                summary += f"\n{label}{restored['path']}"
+            feedback(InfoBar.success if result["status"] == "complete" else InfoBar.warning, summary, 6500)
+            return bool(result["imported"])
         except Exception as e:
             logger.error(f"[MainWidget] 导入项目异常: {e}", exc_info=True)
             feedback(InfoBar.error, f"导入失败，{e}")
             return False
-
-    def _resolve_restore_path(self, project_name, original_root):
-        """兼容已打开的旧导入对话框。"""
-        from ...dependencies import project_transfer
-
-        root = self._build_project_root_dir_map([project_name]).get(project_name, "")
-        target, _ = project_transfer.restore_target(project_name, original_root, self._default_workspaces_dir(), root)
-        return str(target)
 
     def _update_project_root_dir(self, project_name: str, restore_path: str):
         """导入后更新项目的根目录指向恢复路径"""
@@ -1562,57 +1525,17 @@ class ProjectMixin(ConversationHost):
             pass
 
     def _recover_dead_workdir(self, project: str, workdir: Optional[str]) -> Optional[str]:
-        """工作目录已失效时回落到主仓库根并写回缓存/DB（返回修正后的路径）
-
-        场景：会话曾在 ``<主仓库>/.worktrees/<名>`` 下工作，该工作树被删
-        （本程序删/外部 git worktree remove/手动删目录）。此时缓存与
-        project_workdir 表里仍是死路径，工作树页会显示「工作目录不存在」，
-        文件工具也指向一个不存在的目录。主仓库本身还在，直接回主树最省事。
-
-        非 ``.worktrees`` 形态的死路径（如另一台机器的 ``C:/Users/xxx``）无法
-        推断归属，原样返回，由调用方走「无根目录 → 建临时工作目录」的既有路径。
-        但如果死路径就在默认工作区根目录内（``workspaces/<项目>``，常见于换机
-        同步或用户手动删了项目文件夹），则就地补建该目录：路径不变、项目定义
-        不被打断，文件树也不再报「项目目录不存在」。
-        """
+        """只应用存储端核实过归属的恢复结果。"""
         if not workdir:
             return workdir
         try:
-            from ...dependencies import project_meta
-
-            recovered = project_meta.recover_workspace_location(workdir)
-        except Exception as e:
-            logger.warning(f"[MainWidget] 工作目录有效性检查失败，保持原值: {e}")
+            recovered = self.history_manager.recover_project_workspace(project, workdir)
+        except Exception as exc:
+            logger.warning(f"[MainWidget] 工作目录恢复失败: {exc}")
             return workdir
-
-        if recovered == workdir:
-            return workdir
-        if not recovered:
-            # 默认工作区内的死路径（项目目录被外部删除/换机同步）→ 就地补建：
-            # 路径保持原值，用户的项目定义不被打断（文件树不再报「目录不存在」）。
-            # 其余形态（他机路径/未挂载盘）不猜，保持用户设置。
-            if self._is_under_default_workspaces(workdir):
-                try:
-                    os.makedirs(workdir, exist_ok=True)
-                    logger.info(f"[MainWidget] 项目目录已被外部删除，已自动重建: {workdir}")
-                    return workdir
-                except OSError as e:
-                    logger.warning(f"[MainWidget] 自动重建项目目录失败: {workdir}: {e}")
-            return workdir
-
-        # 回落到主树：同步实例缓存与持久层，避免下次启动又读到死路径
-        self._current_workdir[project] = recovered
-        try:
-            original = self.history_manager.project_workspaces(project)
-            if original and Path(original[0]) == Path(workdir):
-                self.history_manager.edit_project_settings(
-                    project, project, original, [recovered, *original[1:]], workspaces_only=True
-                )
-        except Exception as e:
-            logger.warning(f"[MainWidget] 回落主树后写回工作目录失败: {e}")
-
-        logger.info(f"[MainWidget] 工作目录已失效，回落到主仓库: project={project} {workdir} → {recovered}")
-        return recovered
+        if recovered and recovered != workdir:
+            self._current_workdir[project] = recovered
+        return recovered or workdir
 
     def _sync_startup_working_directory(self):
         """启动时只提交执行端工作，不阻塞 Qt；旧回执不能覆盖切换后的视图。"""
@@ -1752,30 +1675,3 @@ class ProjectMixin(ConversationHost):
             )
         except Exception as e:
             logger.warning(f"[MainWidget] 项目变更广播失败: {e}")
-
-    def _default_workspaces_dir(self) -> Path:
-        """默认工作区根目录（含「设置 → 通用 → 默认项目目录」的用户覆盖）"""
-        override = ""
-        # QObject 未初始化（__new__ 桩）时 getattr 会抛 RuntimeError 而非
-        # AttributeError，必须走 __dict__ 取值
-        cfg = self.__dict__.get("cfg")
-        if cfg is not None:
-            try:
-                override = str(cfg.default_workspaces_dir.value or "")
-            except Exception:
-                override = ""
-        return base_paths.get_default_workspaces_dir(override)
-
-    def _is_under_default_workspaces(self, path: str) -> bool:
-        """路径是否位于默认工作区根目录下
-
-        判两处：当前生效根（可能是用户自定义）与内置默认根。后者覆盖「用户先
-        改了默认目录、旧项目还指在内置 workspaces 下」的场景。
-        """
-        from ...dependencies import project_meta
-
-        try:
-            roots = {self._default_workspaces_dir(), base_paths.get_default_workspaces_dir("")}
-            return project_meta.inside_workspace_roots(path, roots)
-        except OSError, ValueError:
-            return False

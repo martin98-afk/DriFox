@@ -144,6 +144,14 @@ def forget_host(plugin: str, host: Any = None) -> None:
         _plugin_hosts.pop(plugin or "", None)
 
 
+def release_window_bindings(window, keys):
+    """窗口销毁只释放当时仍属于该作用域的绑定，不把整个登记表交给表现层。"""
+    scopes = frozenset(keys)
+    for plugin, bound in tuple(_plugin_hosts.items()):
+        if bound is window or str(getattr(bound, "_window_id", None) or "") in scopes:
+            forget_host(plugin, bound)
+
+
 def reset_hosts() -> None:
     """测试用：清空全部绑定。"""
     _plugin_hosts.clear()

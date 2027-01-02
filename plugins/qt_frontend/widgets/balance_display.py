@@ -34,7 +34,6 @@ class BalanceDisplay(QWidget):
         self._current_provider = ""
         self._current_config_id = ""  # 当前显示结果对应的 config_id（竞态校验）
         # ★ singleton 信号连接跟踪（销毁时统一断开，防泄漏）
-        self._singleton_connections: list = []
         self.destroyed.connect(self._disconnect_singleton_connections)
 
         # 布局：图标 + 金额
@@ -70,26 +69,15 @@ class BalanceDisplay(QWidget):
         # ★ 用量聚合（T6）：余额结果由进程级单例 UsageService 广播
         # （缓存命中 / 后台抓取结果均经此信号），本组件只负责消费显示。
         # UsageService 只存 config 快照不持窗口引用；本连接随组件销毁自动断开。
-        from ..dependencies import base_usage
+        from ..dependencies import provider_usage
 
-        self._reg_sig(base_usage().balance_ready, self.show_balance_result)
+        self._release_balance = provider_usage.subscribe_balance(self.show_balance_result)
 
         self.setToolTip("余额查询")
 
-    # ── singleton 信号连接管理 ──────────────────────────
-    def _reg_sig(self, signal, slot) -> None:
-        """注册 singleton 信号连接，自动跟踪以便销毁时统一断开"""
-        signal.connect(slot)
-        self._singleton_connections.append((signal, slot))
-
     def _disconnect_singleton_connections(self) -> None:
-        """断开所有 _singleton_connections 中的连接（destroyed 信号触发）"""
-        for signal, slot in self._singleton_connections:
-            try:
-                signal.disconnect(slot)
-            except (TypeError, RuntimeError):
-                pass
-        self._singleton_connections.clear()
+        if release := self.__dict__.pop("_release_balance", None):
+            release()
 
     def __del__(self) -> None:
         """析构兜底：再次清理 singleton 连接"""
@@ -115,9 +103,9 @@ class BalanceDisplay(QWidget):
     def _has_balance_support(self, provider_name: str) -> bool:
         """服务商是否支持余额查询（providers 插件声明 balance_fetcher）"""
         try:
-            from ..dependencies import provider_catalog
+            from ..dependencies import provider_usage
 
-            return provider_catalog.has_balance_support(provider_name)
+            return provider_usage.supports_balance(provider_name)
         except Exception:
             return False
 
@@ -157,7 +145,7 @@ class BalanceDisplay(QWidget):
         过期结果（用户已切换服务商/配置）通过 config_id 校验直接忽略。
         """
         # 过期结果（用户已切换服务商）直接忽略
-        if config_id != self._current_config_id:
+        if config_id != self._current_config_id or provider_name != self._current_provider:
             return
         self._loading = False
 

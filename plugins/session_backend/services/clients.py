@@ -13,11 +13,14 @@ from uuid import uuid4
 
 from ..core.conversation.backend import ChatBackend, _put_hook_message
 from ..core.conversation.service import ConversationService
+from . import execution_queries
 from ..dependencies import selection_api
 from . import session_access
 ModelSelection = selection_api.ModelSelection
 
 _COMMANDS = {
+    "remember_directory": execution_queries.remember_directory,
+    "select_runtime": execution_queries.select_runtime,
     "set_tool_permission_controller": ChatBackend.set_tool_permission_controller,
     "apply_agent_permissions": ChatBackend.apply_agent_permissions,
     "refresh_management_session": ChatBackend.refresh_management_session,
@@ -59,6 +62,12 @@ _COMMANDS = {
     "warm_lsp": ChatBackend._prewarm_lsp_imports,
 }
 _READS = {
+    "member_options": execution_queries.member_options,
+    "task_roles": execution_queries.task_roles,
+    "spawn_roles": execution_queries.spawn_roles,
+    "agents_ready": lambda backend: backend.agent_manager is not None,
+    "workspace_extras": execution_queries.workspace_extras,
+    "project_directory": execution_queries.project_directory,
     "active_allowed": session_access.active_allowed,
     "lifecycle_status": session_access.lifecycle_status,
     "owns_session": ChatBackend.owns_session,
@@ -515,6 +524,18 @@ class Client:
             else:
                 store.clear_old_subagent_tasks(14)
             return True
+        if name == "join_team_member":
+            from .team_identity import join
+
+            return join(backend, *args)
+        if name == "team_handoff_source":
+            from .team_identity import handoff_source
+
+            return handoff_source(backend, *args)
+        if name == "transfer_team_member":
+            from .team_identity import transfer
+
+            return transfer(backend, *args, **kwargs)
         if name == "team_template_action":
             from .team_templates import template_action
 

@@ -350,7 +350,7 @@ class TestLoadSessionTeamMarks:
 
     @pytest.fixture
     def context(self, qapp, monkeypatch):
-        from plugins.qt_frontend import dependencies
+        from plugins.session_backend.services import team_identity as dependencies
         from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         window = MagicMock()
@@ -367,6 +367,7 @@ class TestLoadSessionTeamMarks:
 
         def load(sid, run="", agent="build"):
             record = {"session_id": sid, "team_run_id": run, "team_name": "dev", "agent_name": agent}
+            window.history_manager = SimpleNamespace(peek_session_record=lambda key: record.copy())
             OpenAIChatToolWindow._sync_team_markers_from_record(window, record)
 
         return load, window, sessions, teams

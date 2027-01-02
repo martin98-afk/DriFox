@@ -82,7 +82,7 @@ def test_plugin_tabs_keep_icon_until_asset_changes(tmp_path, qtbot, monkeypatch)
     icon("red")
     plugin = SimpleNamespace(icon_config={"light": path})
     manager = SimpleNamespace(get_plugin=lambda name: plugin)
-    monkeypatch.setattr(dependencies, "plugin_catalog", manager)
+    monkeypatch.setattr("plugins.extension_host.services.ui_catalog._manager", lambda: manager)
     for i in range(3):
         panel.open_card_tab(str(i), str(i), QWidget(), activate=False, plugin_name="sample")
     old = panel._tab_icons[-1]

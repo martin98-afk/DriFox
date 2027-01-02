@@ -73,25 +73,6 @@ REGION_LABELS = {
 # 不是界面位置的槽位（服务、同步、文件打开接管等）不进入位置清单
 _IGNORED_SLOTS = frozenset({"service", "sync_directory", "sync_file", "file_opener"})
 
-# 真正构成「可打开界面入口」的位置类型。插件扩展只列带这些位置（或声明布局服务）
-# 的插件；设置面板、欢迎页内容、输入框按钮、纯命令等附属贡献不算独立 UI 插件。
-UI_ENTRY_KINDS = frozenset(
-    {
-        "sidebar",
-        "card",
-        "window",
-        "layout",
-        "workbench_tab",
-        "workspace_page",
-        "titlebar_tab",
-        "titlebar_list",
-        "titlebar_widget",
-    }
-)
-
-# 声明即表示会直接改造界面（如聊天区浮层、桌面覆盖）的布局服务能力
-LAYOUT_CAPABILITY = "service.desktop-studio:layout"
-
 _LAYOUT_PLACES = {
     ("chat", "float"): "聊天区浮层",
     ("chat", "cover"): "聊天区覆盖",
@@ -356,19 +337,6 @@ def collect_plugin_places(registry: Any) -> Dict[str, List[Dict[str, Any]]]:
     return places
 
 
-def declares_layout(manifest: Any) -> bool:
-    """插件清单是否声明了界面工坊布局服务（直接改界面类插件）。"""
-    caps = manifest.get("capabilities") if isinstance(manifest, dict) else None
-    return isinstance(caps, list) and LAYOUT_CAPABILITY in caps
-
-
-def _is_ui_plugin(places: List[Dict[str, Any]], direct_ui: bool) -> bool:
-    """是否属于插件扩展收录的界面插件：有界面入口位置，或会直接改界面。"""
-    if direct_ui:
-        return True
-    return any(isinstance(place, dict) and place.get("kind") in UI_ENTRY_KINDS for place in places or ())
-
-
 def collect_catalog(pm: Any, registry: Any = None) -> Dict[str, Any]:
     """界面插件及其界面位置清单（``plugin.entries.catalog`` 与侧栏计数共用）。
 
@@ -382,79 +350,12 @@ def collect_catalog(pm: Any, registry: Any = None) -> Dict[str, Any]:
             registry = UIPluginRegistry.get_instance()
         except Exception:  # noqa: BLE001
             registry = None
-    infos: list = []
     if pm is not None:
         try:
-            infos = list(pm.list_plugins() or ())
-        except Exception:  # noqa: BLE001
-            infos = []
-    if not infos:
-        return {"plugins": [], "total": 0}
-    found = collect_plugin_places(registry)
-    items: List[Dict[str, Any]] = []
-    for info in infos:
-        name = str(getattr(info, "name", "") or "").strip()
-        if not name:
-            continue
-        places = found.pop(name, [])
-        manifest = getattr(info, "manifest", {}) or {}
-        direct_ui = declares_layout(manifest)
-        if not _is_ui_plugin(places, direct_ui):
-            continue
-        display = manifest.get("display_name") if isinstance(manifest, dict) else ""
-        if isinstance(display, dict):
-            display = display.get("zh") or display.get("en")
-        title = str(display or name).strip() or name
-        try:
-            enabled = bool(pm.is_enabled(name)) and not bool(getattr(info, "disabled_by_user", False))
-        except Exception:  # noqa: BLE001
-            enabled = False
-        blocked = bool(getattr(info, "load_blocked", False))
-        layout = direct_ui or any(place.get("kind") == "layout" for place in places)
-        # 位置只供展示。只有管理器与注册表都认可的布局插件可以提供动作。
-        commands = [
-            place["key"] for place in places
-            if layout and enabled and not blocked and place.get("kind") == "command"
-        ]
-        components = getattr(info, "components", {}) or {}
-        items.append(
-            {
-                "name": name,
-                "title": title,
-                "version": str(getattr(info, "version", "") or ""),
-                "description": str(getattr(info, "description", "") or ""),
-                "system": bool(getattr(info, "is_system", False)),
-                "enabled": enabled,
-                "blocked": blocked,
-                "layout_commands": commands,
-                "components": [str(k) for k, v in components.items() if v] if isinstance(components, dict) else [],
-                "places": places,
-                "direct_ui": direct_ui,
-            }
-        )
-    # 插件清单可用时，注册表里存在、管理器未列出的界面入口也补上位置。
-    # 管理器尚未扫描出任何插件时不从注册表臆造全量插件清单。
-    if items:
-        for name, places in found.items():
-            if not _is_ui_plugin(places, False):
-                continue
-            items.append(
-                {
-                    "name": name,
-                    "title": name,
-                    "version": "",
-                    "description": "",
-                    "system": False,
-                    "enabled": True,
-                    "blocked": False,
-                    "components": [],
-                    "places": places,
-                    "direct_ui": False,
-                    "layout_commands": [],
-                }
-            )
-    items.sort(key=lambda item: (item["system"], not item["enabled"], item["title"].lower(), item["name"]))
-    return {"plugins": items, "total": len(items)}
+            return pm.ui_entries(collect_plugin_places(registry))
+        except Exception:
+            pass
+    return {"plugins": [], "total": 0}
 
 
 def extra_hub_plugins(covered: Any, pm: Any, registry: Any = None) -> List[Dict[str, Any]]:

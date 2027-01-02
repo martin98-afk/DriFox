@@ -235,6 +235,7 @@ def test_restored_chat_retains_team_for_routing(route_env):
         "team_name": "恢复团队",
         "agent_name": "build",
     }
+    chat.history_manager = SimpleNamespace(peek_session_record=lambda key: record.copy())
     OpenAIChatToolWindow._sync_team_markers_from_record(chat, record)
     assert tm.get_member_run_id("restored-sess") == "restored-run"
     assert tm.send_task("restored-sess", "build", "review", "其他团队成员")

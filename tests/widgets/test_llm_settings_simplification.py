@@ -1,5 +1,6 @@
 """系统设置与能力页的离屏回归，模型目录与 MCP 服务均使用本地桩。"""
 
+from tests.mcp_settings_harness import bind_connections
 import queue
 import weakref
 from collections.abc import Callable
@@ -95,7 +96,7 @@ def _mcp_card(get_servers: Callable[[], list] = list, status=()):
     QObject.__init__(bridge)
     bridge.cfg = SimpleNamespace(mcp_enabled=SimpleNamespace(value=True))
     bridge._get_servers = get_servers
-    bridge._get_mcp_manager = lambda: SimpleNamespace(get_status=lambda: status, get_tool_schemas_by_server=dict)
+    bridge.clients = bind_connections(bridge, Mock(get_status=lambda: status))
     return bridge
 
 
@@ -141,15 +142,14 @@ def test_reconnect_uses_one_server_snapshot_for_all_gate_checks(monkeypatch):
     monkeypatch.setattr(mcp_lsp_safety, "is_session_denied", lambda key: key == "local-7")
     get_servers = Mock(return_value=servers)
     card = _mcp_card(get_servers, [{"name": "local-5", "connected": True}])
-    card._hot_connect = Mock()
     card.refresh_connections()
-    assert [call.args[0] for call in card._hot_connect.call_args_list] == [
+    assert [call.args[0] for call in card.clients.connect_server_background.call_args_list] == [
         item["name"] for item in servers if item["name"] not in pending | {"local-5", "local-7"}
     ]
     get_servers.assert_called_once()
 
 
-def test_server_list_resolves_credentials_from_the_rendered_snapshot(monkeypatch):
+def test_server_list_omits_raw_credentials_from_the_rendered_snapshot(monkeypatch):
     servers = [
         {"name": name, "_source": f"/plugins/{name}/.mcp.json", "credential": {"label": "Key"}}
         for name in ("alpha", "beta")
@@ -160,10 +160,12 @@ def test_server_list_resolves_credentials_from_the_rendered_snapshot(monkeypatch
     card.cfg = card.mcpListCard.cfg
     card._mcp_icon_uri = lambda data: ""
     mcp = Mock()
-    monkeypatch.setattr(dependencies, "mcp", mcp)
+    monkeypatch.setattr(dependencies, "mcp_settings", mcp)
     mcp.get_credential.side_effect = lambda plugin, name: f"{plugin}/{name}"
     group = card._mcp_schema()["sections"][0]["rows"][0]["groups"][0]
-    assert [row["cred"]["value"] for row in group["items"]] == ["alpha/alpha", "beta/beta"]
+    assert [row["cred"]["label"] for row in group["items"]] == ["Key", "Key"]
+    assert all("value" not in row["cred"] for row in group["items"])
+    mcp.get_credential.assert_not_called()
     get_servers.assert_called_once()
 
 
@@ -190,9 +192,10 @@ def test_security_fields_round_trip_without_duplicate_writes(monkeypatch):
     values = {}
     cfg.get = values.get
     cfg.set = values.__setitem__
-    monkeypatch.setattr(dependencies, "sandbox", SimpleNamespace(read_approval_policy=lambda cfg: {"timeout_sec": 0}))
+    from plugins.tool_backend.toolkit import security_settings
+
+    monkeypatch.setattr(security_settings, "_config", lambda: cfg)
     card = LLMSettingsCard.__new__(LLMSettingsCard)
-    card._sandbox_cfg = lambda: cfg
     card.securityWebSection = Mock()
     writers = card._security_writers()
     assert writers.keys() == card._security_values().keys()

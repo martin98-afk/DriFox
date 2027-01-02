@@ -2,6 +2,17 @@
 
 from . import _manager
 from .api import _host_service
+from .mcp_settings import apply_modes as apply_modes, connection_mode as connection_mode, remove_user_server as remove_user_server
+from .mcp_settings import save_editor as save_editor, server_description as server_description
+from .mcp_settings import source_owner as source_owner, user_source as user_source
+from .ui_catalog import command_options as command_options, edit_metadata as edit_metadata, entry_group as entry_group
+from .ui_catalog import icon_paths as icon_paths, search_entries as search_entries, ui_entries as ui_entries
+
+
+def review_trial(**request):
+    from .studio import review_trial as review
+
+    return review(**request)
 
 
 def get_schema(name):
@@ -251,3 +262,135 @@ def apply_item_toggle(plugin, component, item_id, enabled):
         manager.set_component_enabled(plugin, component, True)
     manager.set_item_enabled(plugin, component, item_id, enabled)
     return True, enabling_parent
+
+
+def submit_switch(key, enabled, *, components, defer):
+    """一次已确认的设置写入。调度器只收到绑定目标的单次重载和显示所需的回执。"""
+    if type(enabled) is not bool or not isinstance(key, str):
+        raise ValueError("无效的组件开关")
+    parts = key.split(":", 3)
+    if not all(parts) or (parts[0], len(parts)) not in {("comp", 3), ("item", 4)}:
+        raise ValueError("无效的组件标识")
+    _, plugin, component, *items = parts
+    if component not in {"tools", "agents", "context_tiers", "budget_resolvers"} or component not in components:
+        raise ValueError("当前页面未开放该组件")
+    if items:
+        changed, parent = apply_item_toggle(plugin, component, items[0], enabled)
+    else:
+        changed, parent = apply_component_toggle(plugin, component, enabled), False
+    if not changed:
+        return None
+    receipt = {
+        "plugin": plugin,
+        "component": component,
+        "parent_enabled": parent,
+        "rebuild": not items or parent,
+        "refresh_children": bool(items) or enabled,
+    }
+    used = False
+
+    def finish():
+        nonlocal used
+        if used:
+            return {}
+        used = True
+        try:
+            # 同一帧内连续切换时，已被后续写入覆盖的请求不能卸载当前启用的组件。
+            if items:
+                if is_item_enabled(plugin, component, items[0]) != enabled:
+                    return {}
+                return on_plugin_item_toggled(plugin, component, items[0], enabled)
+            if is_component_enabled(plugin, component) != enabled:
+                return {}
+            return on_plugin_component_toggled(plugin, component, enabled)
+        finally:
+            invalidate_item_index()
+
+    defer(finish, receipt.copy())
+    return receipt
+
+
+def component_state(name, component, registered_count):
+    enabled = is_component_enabled(name, component)
+    side_effect_only = component == "tools" and enabled and not registered_count and not disabled_items(name, component)
+    return enabled, side_effect_only
+
+
+def context_labels():
+    from .settings_ui import manifest_label
+
+    labels = {}
+    for info in list_plugins():
+        title = manifest_label(info.manifest)
+        labels[info.name] = title if title and title != info.name else "扩展插件"
+    return labels
+
+
+def missing_context_modules(registered_sources, registered_tiers, labels):
+    """按稳定 ID、声明来源及同插件标签核对未注册或冲突的上下文层。"""
+    modules = []
+    for plugin in list_plugins():
+        if not plugin.has_component("context_tiers"):
+            continue
+        disabled = set(disabled_items(plugin.name, "context_tiers"))
+        for item in declared_context_items(plugin.name):
+            plugin_source = f"plugin:{plugin.name}"
+            registered_source = registered_sources.get(item.id, "")
+            if registered_source == plugin_source:
+                continue
+            # 组件项 id 是文件名 stem，注册 id 是 tier 类属性（如 tool_shape.py → tool_result_shape）。
+            # 按同插件已注册 tier 的 label 兜底识别，避免把已注册层误报为未注册。
+            item_label = (item.label or "").split("·")[-1].strip()
+            if item_label and any(
+                registered_sources.get(tier_id) == plugin_source
+                and tier == item_label
+                for tier_id, tier in registered_tiers.items()
+            ):
+                continue
+            if not is_enabled(plugin.name):
+                status = "所属插件未启用"
+            elif plugin.load_blocked:
+                reason = (plugin.deps_conflict_reason or plugin.plugin_deps_reason or
+                          plugin.version_reason or plugin.api_reason or "当前环境无法加载")
+                status = f"插件加载受阻 · {reason}"
+            elif not is_component_enabled(plugin.name, "context_tiers"):
+                status = "上下文处理层组件已停用"
+            elif item.id in disabled:
+                status = "此处理模块已停用"
+            elif registered_source:
+                owner = labels.get(registered_source.removeprefix("plugin:"), "扩展插件")
+                status = f"模块 ID 冲突 · 当前由「{owner}」提供"
+            else:
+                status = "插件已启用，但处理层未注册"
+            if registered_source and registered_source != plugin_source and "ID 冲突" not in status:
+                owner = labels.get(registered_source.removeprefix("plugin:"), "扩展插件")
+                status += f" · ID 冲突，当前由「{owner}」提供"
+            modules.append({
+                "id": item.id,
+                "label": item.display_label,
+                "description": item.description or "启用并加载后可查看处理阶段",
+                "active": False,
+                "enabled": False,
+                "can_add": False,
+                "selected": False,
+                "status": status,
+                "source_label": labels.get(plugin.name, "扩展插件"),
+                "registered": False,
+            })
+    return modules
+
+
+def reload_outcome(name):
+    """按实际生效版本归类。不向窗口转发原始错误和运行对象。"""
+    from drifox_zero.loaders.live_source import reload_status
+
+    components = (runtime_snapshot(name) or {}).get("components", {})
+    states = {components.get(key) for key in ("services", "ui")}
+    receipt = reload_status(name)
+    if "failed" in states:
+        return "failed", {}
+    if receipt.get("state") == "partial" and receipt.get("pending"):
+        return "partial", {key: list(receipt.get(key, ())) for key in ("applied", "pending")}
+    if "retained" in states or receipt.get("state") == "retained" or receipt.get("error_type"):
+        return "retained", {k: receipt.get(k) for k in ("file", "line", "reason_detail", "reason", "symbol")}
+    return "current", {}

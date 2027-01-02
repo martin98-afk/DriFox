@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+from plugins.session_backend.services.clients import by_scope
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QPushButton
 
@@ -428,7 +429,7 @@ def test_team_dialog_draft_return_and_exit(
     qtbot.waitUntil(lambda: view._current_session_id == sid)
     roles = ["leader", "plan", "build", "review"]
     monkeypatch.setattr(
-        view.backend.agent_manager,
+        by_scope(view._window_id).backend.agent_manager,
         "list_agents",
         lambda *a, **k: [SimpleNamespace(name=n, mode="all") for n in roles],
     )

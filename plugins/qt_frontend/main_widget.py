@@ -5,7 +5,6 @@ import contextlib
 import copy
 import os
 import sys
-import tempfile
 import threading
 import time
 import weakref
@@ -43,8 +42,7 @@ from .qt.info_bar import InfoBar, InfoBarPosition
 from .utils.app_icon import AppIcon
 
 from .dependencies import constants
-from .dependencies import chat_session
-ChatSession = chat_session.ChatSession
+from .dependencies import session_projection
 from .dependencies import builtin_commands
 from .dependencies import command_parser
 from .dependencies import model_metadata
@@ -68,7 +66,7 @@ from .utils.design_tokens import (
 )
 from .utils.theme_manager import theme_manager
 from .utils.scroll_tuning import ScrollIdleTimer
-from .dependencies import base_paths
+from .dependencies import temporary_pages
 from .utils.appearance import get_icon
 
 # ── App Widget 导入 ──
@@ -163,7 +161,6 @@ from .widgets.conversation.message_batches_mixin import (
 from .widgets.conversation.model_selection_mixin import ModelSelectionMixin
 from .widgets.conversation.project_mixin import (
     ProjectMixin,
-    _ProjectUrlImportThread,
     _ProjectExportThread as _ProjectExportThread,
     _ProjectImportOptionDialog as _ProjectImportOptionDialog,
 )
@@ -400,90 +397,6 @@ def _warmup_avatar_text_cache() -> None:
         warmup_avatar_text()
     except Exception:  # noqa: BLE001 - 预热失败不影响功能
         logger.debug("[MainWidget] 头像字体预热失败", exc_info=True)
-
-
-# ── 临时页归属：psutil 首次调用后台预热 ─────────────────────────
-# macOS 首次 psutil.Process(...).create_time() 会冷初始化解进程信息（实测
-# 55~156ms，栈 psutil._psosx._get_kinfo_proc），不得在 UI 线程调用。
-_self_create_time: float | None = None
-_self_create_time_lock = threading.Lock()
-_temp_owner_pending_windows: set[str] = set()
-_temp_owner_write_lock = threading.Lock()
-_temp_owner_warmup_thread: threading.Thread | None = None
-# 本进程正在使用/刚创建临时页目录的窗口 id：启动清扫后台并发时保护
-_live_temp_window_ids: set[str] = set()
-
-
-def _atomic_write_text(path: Path, text: str) -> None:
-    """同目录临时文件 + os.replace 原子替换（防并发读方读到半写 json）；失败清理临时文件。"""
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        os.replace(tmp_name, path)
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-
-
-def _prepare_temp_owner_create_time(window_id: str) -> float | None:
-    """返回已缓存的进程启动时间；未就绪时登记 window_id 并启动后台预热。"""
-    global _temp_owner_warmup_thread
-    thread = None
-    with _self_create_time_lock:
-        value = _self_create_time
-        if value is None:
-            _temp_owner_pending_windows.add(window_id)
-            if _temp_owner_warmup_thread is None:
-                thread = threading.Thread(
-                    target=_fill_temp_owner_create_time,
-                    name="temp-owner-create-time",
-                    daemon=True,
-                )
-                _temp_owner_warmup_thread = thread
-    if thread is not None:
-        thread.start()
-    return value
-
-
-def _fill_temp_owner_create_time() -> None:
-    """后台线程：取本进程启动时间并回填待补写的归属文件（仅文件系统，不碰 Qt）。"""
-    global _self_create_time, _temp_owner_warmup_thread
-    try:
-        import psutil
-
-        value = float(psutil.Process(os.getpid()).create_time())
-    except Exception:
-        value = 0.0
-    with _self_create_time_lock:
-        _self_create_time = value
-        pending = list(_temp_owner_pending_windows)
-        _temp_owner_pending_windows.clear()
-        _temp_owner_warmup_thread = None
-    if not pending or value <= 0.0:
-        return
-    try:
-        import json
-
-        owner_dir = OpenAIChatToolWindow._temp_owner_dir()
-        with _temp_owner_write_lock:
-            for window_id in pending:
-                path = owner_dir / f"{window_id}.json"
-                if not path.is_file():
-                    continue
-                try:
-                    data = json.loads(path.read_text(encoding="utf-8"))
-                except Exception:
-                    continue
-                if int(data.get("pid") or 0) != os.getpid():
-                    continue
-                data["create_time"] = value
-                _atomic_write_text(path, json.dumps(data))
-    except Exception:
-        pass
 
 
 class OpenAIChatToolWindow(
@@ -752,66 +665,32 @@ class OpenAIChatToolWindow(
         # 回调里只做弱引用判活 + 信号发射（自动排队到主线程）；槽里 wid 匹配 +
         # 判忙守卫后 drain。busy 期入队维持「本轮结束 drain」原契约（interrupt/new
         # 语义依赖本轮结束后才执行），空闲期入队立即消费，否则永久滞留。
-        from .dependencies import action_queue
+        from .dependencies import window_actions
 
-        _mw_weak = weakref.ref(self)
+        owner = weakref.ref(self)
 
-        def _enqueue_observer(wid: str):
-            mw = _mw_weak()
-            if mw is None or getattr(mw, "_is_destroyed", False):
-                return
-            mw._action_enqueued.emit(str(wid))
+        def emit(signal, *args):
+            window = owner()
+            if window is None or getattr(window, "_is_destroyed", False):
+                return False
+            getattr(window, signal).emit(*args)
+            return True
 
-        action_queue.add_enqueue_observer(_enqueue_observer)
-        self._enqueue_observer = _enqueue_observer  # 保活引用（destroyed 时反注册）
-        self.destroyed.connect(lambda: action_queue.remove_enqueue_observer(_enqueue_observer))
-        # 信号 → 槽接线：观察者只在入队线程 emit，真正 drain 在主线程槽内做
-        # （缺这条接线 = 信号空操作 = 空闲期入队仍无人消费，回到挂死现场）
+        def owns(sid):
+            backend = getattr(owner(), "backend", None)
+            return backend is not None and backend.owns_session(sid)
+
         self._action_enqueued.connect(self._on_action_enqueued, Qt.ConnectionType.QueuedConnection)
-
-        # 团队开窗实时处理器：worker 线程调用 submit_immediate → 这里只做
-        # 弱引用判活 + 信号发射（自动排队主线程），窗口创建在槽内立即执行，
-        # 不受 busy 守卫限制（create/add 要创建即生效）。
-
-        def _team_spawn_handler(wid: str, payload: dict) -> bool:
-            mw = _mw_weak()
-            if mw is None or getattr(mw, "_is_destroyed", False):
-                return False
-            if str(wid) != str(getattr(mw, "_window_id", "") or ""):
-                return False
-            mw._team_spawn_now.emit(str(wid), dict(payload or {}))
-            return True
-
-        action_queue.register_immediate_handler("team_spawn", _team_spawn_handler)
-        self._team_spawn_handler = _team_spawn_handler  # 保活引用
-        self.destroyed.connect(lambda: action_queue.unregister_immediate_handler("team_spawn", _team_spawn_handler))
         self._team_spawn_now.connect(self._on_team_spawn_now)
-
-        # 团队退出实时处理器：team_manage(action=leave) 由工具层提交，
-        # 主线程立即走完整 UI 退出（停 watcher / 清标记 / 胶囊与分组移除 /
-        # 权限恢复 / 默认智能体回切），避免"离开后左侧团队框还在"。
-        def _team_leave_handler(wid: str, payload: dict) -> bool:
-            mw = _mw_weak()
-            if mw is None or getattr(mw, "_is_destroyed", False):
-                return False
-            wid_s = str(wid or "")
-            if wid_s != str(getattr(mw, "_window_id", "") or ""):
-                # 会话化：成员身份 = session_id，仅处理归属本窗口的会话
-                owned = False
-                try:
-                    backend = getattr(mw, "backend", None)
-                    owned = bool(backend is not None and backend.owns_session(wid_s))
-                except Exception:
-                    owned = False
-                if not owned:
-                    return False
-            mw._team_leave_now.emit(wid_s)
-            return True
-
-        action_queue.register_immediate_handler("team_leave", _team_leave_handler)
-        self._team_leave_handler = _team_leave_handler  # 保活引用
-        self.destroyed.connect(lambda: action_queue.unregister_immediate_handler("team_leave", _team_leave_handler))
         self._team_leave_now.connect(self._on_team_leave_now)
+        close_actions = window_actions.subscribe(
+            self._window_id,
+            lambda wid: emit("_action_enqueued", wid),
+            lambda wid, payload: emit("_team_spawn_now", wid, payload),
+            lambda sid: emit("_team_leave_now", sid),
+            owns,
+        )
+        self.destroyed.connect(lambda: close_actions())
 
         # 创建后端（后端自己创建所有组件）- 需要在 super() 之前创建并初始化
         # 因为 setup_ui() 中会用到 self.backend.get_primary_agents()
@@ -993,9 +872,9 @@ class OpenAIChatToolWindow(
         # ★ 用量聚合（T6）：套餐用量结果由进程级单例 UsageService 广播
         # （全局缓存 + 单例轮询，N tab × 同 provider 只发 1 路请求），
         # 替代旧的 per-window _coding_plan_result_ready 信号桥接。
-        from .dependencies import base_usage
+        from .dependencies import provider_usage
 
-        self._reg_sig(base_usage().coding_plan_ready, self._on_coding_plan_result)
+        self._release_plan = provider_usage.subscribe_plan(self._on_coding_plan_result)
         # ★ 模型列表定时刷新（P1-12 / 波7）：进程级单例，跨窗口共一份 active 集。
         # 首次调用须在主线程（QTimer 归属主线程）；active 集由配置重建。
         from .dependencies import editor_settings
@@ -1269,6 +1148,8 @@ class OpenAIChatToolWindow(
             except (TypeError, RuntimeError):
                 pass
         self._singleton_connections.clear()
+        if stop := self.__dict__.pop("_stop_personal_sync", None):
+            stop()
 
     def __del__(self) -> None:
         """析构兜底：再次清理 singleton 连接"""
@@ -1607,23 +1488,11 @@ class OpenAIChatToolWindow(
 
         config_id = config_id or self._current_provider_name
         model_name = model_name or self._current_model_name
-        declared: dict = {}
-        model_overrides = getattr(self.cfg, "llm_model_overrides", None)
-        if not model_overrides or not model_name:
-            return declared
-        override_data = model_overrides.value or {}
-        overrides = None
-        if config_id:
-            pname = self._valid_configs.get(config_id, {}).get("provider_name", config_id)
-            overrides = override_data.get(f"{pname}||{model_name}")
-        # 向后兼容：旧格式（纯模型名）兜底
-        if overrides is None:
-            overrides = override_data.get(model_name, {})
-        if overrides:
-            for key in model_metadata.DECLARED_CAPABILITY_KEYS:
-                if key in overrides:
-                    declared[key] = overrides[key]
-        return declared
+        from .dependencies import model_selection
+
+        return model_selection.declared_values(
+            self._model_override_snapshot(), self._provider_def_name(config_id), model_name
+        )
 
     def _current_model_declared_capabilities(self) -> dict:
         return self._model_declared_capabilities()
@@ -1650,17 +1519,9 @@ class OpenAIChatToolWindow(
         （不摘不补）；未声明 → 查 caps（带 provider 走分区精确查，防同名模型串味）。
         在 model_overrides 叠加后调用，防止旧覆盖数据回补思考字段。
         """
-        model_name = model_name or self._current_model_name
-        if not model_name:
-            return
-        if config.get("声明_支持思考") not in (None, ""):
-            return  # 声明优先：用户显式声明思考能力，caps 不得反向覆盖
+        from .dependencies import model_selection
 
-        caps = model_metadata.get_model_capabilities(model_name, self._provider_def_name(config_id))
-        if not caps.get("supports_thinking", False):
-            config.pop("思考模式", None)
-            config.pop("思考等级", None)
-            config.pop("思考预算", None)
+        model_selection.normalize_thinking(config, model_name or self._current_model_name, self._provider_def_name(config_id))
 
     def _resolve_model_config_for(self, config_id: str, model_name: str) -> Dict:
         from .dependencies import model_selection
@@ -1727,17 +1588,14 @@ class OpenAIChatToolWindow(
 
         return model_selection.effective_session_config(session, self._get_current_model_config())
 
+    def _model_override_snapshot(self):
+        item = getattr(getattr(self, "cfg", None), "llm_model_overrides", None)
+        return item.value or {} if item else {}
+
     def _model_overrides_for(self, provider_name: str, model_name: str) -> Dict:
-        """按「provider_name||模型名」取 llm_model_overrides（兼容旧纯模型名 key）。"""
-        cfg = getattr(self, "cfg", None)
-        model_overrides = getattr(cfg, "llm_model_overrides", None) if cfg is not None else None
-        if not model_overrides or not model_name:
-            return {}
-        override_data = model_overrides.value or {}
-        overrides = override_data.get(f"{provider_name}||{model_name}") if provider_name else None
-        if overrides is None:
-            overrides = override_data.get(model_name, {})
-        return overrides or {}
+        from .dependencies import model_selection
+
+        return model_selection.model_values(self._model_override_snapshot(), provider_name, model_name)
 
     def _finalize_model_config(self, config: Dict, model_name: str) -> Dict:
         from .dependencies import model_selection
@@ -2346,8 +2204,7 @@ class OpenAIChatToolWindow(
 
             if not current():
                 return None
-            detached = ChatSession()
-            detached.messages = snapshot
+            detached = session_projection.branch_preview(snapshot)
             display = prepare_history_display(detached)
             if not current():
                 return None
@@ -2667,17 +2524,12 @@ class OpenAIChatToolWindow(
         # ★ 关键：PyQt 不会自动断开 singleton → window 的跨对象连接（widget 销毁
         # 只断开 parent-owned 信号），必须用 _reg_sig 跟踪并在 destroyed 时清理。
         try:
-            from .dependencies import sync
+            from .dependencies import personal_sync
 
-            self._reg_sig(
-                sync().settingsRestored,
-                self._apply_synced_model_selection,
+            self._stop_personal_sync = personal_sync.subscribe(
+                restored=self._apply_synced_model_selection, done=self._on_cloud_sync_done,
             )
-            self._reg_sig(sync().syncDone, self._on_cloud_sync_done)
-            # 启动恢复：设置大卡懒构建（3500ms 预热已移除），云同步不能等
-            # 用户打开设置卡片；延迟 1.5s 后台取 token 后自动 enable
-            _sync_svc = sync()
-            QTimer.singleShot(1500, _sync_svc.resume_if_bound)
+            QTimer.singleShot(1500, personal_sync.resume)
         except Exception:
             pass
 
@@ -3071,9 +2923,6 @@ class OpenAIChatToolWindow(
         - 用户可以在快捷键管理器中为它们分配全局快捷键
         - 也可以通过 /settings、/history 等斜杠命令打开
         """
-        from .dependencies import engine_commands, command_parser
-
-        cmd_mgr = engine_commands()
 
         # card_id → (中文描述, 实际 toggle 方法引用)
         # 直接用 toggle 方法而非裸 toggle_card，确保命令路径与按钮路径行为一致
@@ -3092,15 +2941,7 @@ class OpenAIChatToolWindow(
         for card_id, (description, toggle_method) in _SYSTEM_CARD_COMMANDS.items():
             # 注册 handler：忽略 args 参数，直接调用 toggle 方法
             self._function_command_handlers[card_id] = lambda _args, m=toggle_method: m()
-            if cmd_mgr.has_command(card_id):
-                continue
-            cmd_mgr.register(
-                name=card_id,
-                command_type=command_parser.CommandType.FUNCTION,
-                description=description,
-                argument_hint="",
-                source="",
-            )
+            builtin_commands.register_card(card_id, description)
 
     def _open_workbench_history(self):
         """快捷键/命令入口：打开会话历史（对话区左侧停靠区常驻浮动卡）
@@ -4035,7 +3876,6 @@ class OpenAIChatToolWindow(
         from PyQt5.QtGui import QKeySequence
         from PyQt5.QtWidgets import QShortcut
 
-        from .dependencies import engine_commands
 
         def _resolve_target(parent):
             # 工作区页面与对话共用内容栈，命令始终由当前会话执行。
@@ -4088,66 +3928,42 @@ class OpenAIChatToolWindow(
 
         cache: list = OpenAIChatToolWindow._window_shortcut_cache.setdefault(win_id, [])
 
-        cmd_mgr = engine_commands()
-        # 同键序列冲突预检：同一窗口内多条命令共用同一快捷键时，Qt 的
-        # QShortcutMap 判定 ambiguous，只发 activatedAmbiguously（无人监听 →
-        # 表现是按键完全无反应且无任何报错）。这里在建 QShortcut 前先统计，
-        # 冲突则明确告警并列出全部占用者，避免用户面对「按了没反应」无从下手。
-        _key_owners: Dict[str, list] = {}
-        for entries in cmd_mgr._commands.values():
-            for cmd_def in entries.values():
-                if not cmd_def.shortcut:
-                    continue
-                _key_owners.setdefault(cmd_def.shortcut.lower(), []).append(cmd_def.name)
-        _conflict_keys: set = set()
-        for _key, _names in _key_owners.items():
-            if len(_names) > 1:
-                _conflict_keys.add(_key)
+        bindings, conflicts = builtin_commands.shortcut_plan()
+        for key, names in conflicts.items():
+            logger.warning(f"[Shortcut] 快捷键冲突 '{key}' 被 {len(names)} 条命令共用: {names}")
+        for name, key_seq in bindings:
+            qs = QShortcut(QKeySequence(key_seq), shortcut_parent)
+            qs.setProperty(OpenAIChatToolWindow._COMMAND_SHORTCUT_MARKER, True)
+
+            def _on_shortcut(n=name, parent=shortcut_parent):
+                try:
+                    target = _resolve_target(parent)
+                    if target is None:
+                        return
+                    # 命令有参数 → 插入 /cmd 到输入框，自动触发参数卡片
+                    if target._command_has_params(n):
+                        logger.debug(f"[Shortcut] '{n}' → 插入文本（有参数）")
+                        target._insert_command_text_fallback(n)
+                    elif target._has_command_handler(n):
+                        logger.debug(f"[Shortcut] '{n}' → 直接执行（无参数+有handler）")
+                        target._execute_command(n)
+                    else:
+                        logger.debug(f"[Shortcut] '{n}' → 插入文本（无handler）")
+                        target._insert_command_text_fallback(n)
+                except Exception:
+                    logger.warning(f"[Shortcut] '{n}' 处理异常", exc_info=True)
+
+            def _on_ambiguous(k=key_seq, n=name):
+                # 兜底诊断：预检之外仍出现的 ambiguous（如其他组件注册了同键
+                # QShortcut）也留痕，不然现象就是「按键毫无反应」。
                 logger.warning(
-                    f"[Shortcut] 快捷键冲突 '{_key}' 被 {len(_names)} 条命令共用: "
-                    f"{sorted(_names)} —— 该键将完全不触发，请在快捷键管理器中改绑"
+                    f"[Shortcut] 快捷键 '{k}' 命中多条绑定（命令 /{n} 未能触发）—— "
+                    f"请在快捷键管理器中为冲突命令改绑不同按键"
                 )
 
-        for entries in cmd_mgr._commands.values():
-            for cmd_type, cmd_def in entries.items():
-                if not cmd_def.shortcut:
-                    continue
-                key_seq = cmd_def.shortcut
-
-                qs = QShortcut(QKeySequence(key_seq), shortcut_parent)
-                qs.setProperty(OpenAIChatToolWindow._COMMAND_SHORTCUT_MARKER, True)
-
-                name = cmd_def.name
-
-                def _on_shortcut(n=name, parent=shortcut_parent):
-                    try:
-                        target = _resolve_target(parent)
-                        if target is None:
-                            return
-                        # 命令有参数 → 插入 /cmd 到输入框，自动触发参数卡片
-                        if target._command_has_params(n):
-                            logger.debug(f"[Shortcut] '{n}' → 插入文本（有参数）")
-                            target._insert_command_text_fallback(n)
-                        elif target._has_command_handler(n):
-                            logger.debug(f"[Shortcut] '{n}' → 直接执行（无参数+有handler）")
-                            target._execute_command(n)
-                        else:
-                            logger.debug(f"[Shortcut] '{n}' → 插入文本（无handler）")
-                            target._insert_command_text_fallback(n)
-                    except Exception:
-                        logger.warning(f"[Shortcut] '{n}' 处理异常", exc_info=True)
-
-                def _on_ambiguous(k=key_seq, n=name):
-                    # 兜底诊断：预检之外仍出现的 ambiguous（如其他组件注册了同键
-                    # QShortcut）也留痕，不然现象就是「按键毫无反应」。
-                    logger.warning(
-                        f"[Shortcut] 快捷键 '{k}' 命中多条绑定（命令 /{n} 未能触发）—— "
-                        f"请在快捷键管理器中为冲突命令改绑不同按键"
-                    )
-
-                qs.activated.connect(_on_shortcut)
-                qs.activatedAmbiguously.connect(_on_ambiguous)
-                cache.append(qs)
+            qs.activated.connect(_on_shortcut)
+            qs.activatedAmbiguously.connect(_on_ambiguous)
+            cache.append(qs)
 
     def _command_has_params(self, name: str) -> bool:
         """检查命令是否定义了参数（用于快捷键触发的参数卡片决策）
@@ -4155,10 +3971,8 @@ class OpenAIChatToolWindow(
         命令定义了 parameters（如 --flag、--key=value）时返回 True，
         快捷键触发时走插入文本路径，让参数卡片自动弹出。
         """
-        from .dependencies import engine_commands
 
-        cmd_def = engine_commands().get_command(name)
-        return bool(cmd_def and cmd_def.parameters)
+        return command_parser.has_parameters(name)
 
     def _has_command_handler(self, name: str) -> bool:
         """检查命令名是否有对应的 Python 处理器
@@ -4176,8 +3990,8 @@ class OpenAIChatToolWindow(
         # 全局注册的处理器
         if builtin_commands.FunctionCommandHandlers.has(name):
             return True
-        from .dependencies import engine_session_events
-        if engine_session_events.command_listener(name):
+        from .dependencies import session_intents
+        if session_intents.handles(name):
             return True
         # 硬编码内置命令
         if name in ("new", "new-window", "branch"):
@@ -4269,19 +4083,7 @@ class OpenAIChatToolWindow(
             # _team_load_degraded=True 让 _on_send_clicked 继续 send_message。
             _cmd_name = exc.command_name or command_name
             _remainder = exc.remainder or args
-            from .dependencies import engine_commands
-
-            _cmd_mgr = engine_commands()
-            # 🛡️ 兜底：select_prompt 匹配不到对应 section 时（如 --create 无等号、
-            # 空参数、未知参数）返回空字符串，回退到完整 body，避免注入空提示词。
-            # 与 PROMPT/AGENT 分支（`if not selected_text: selected_text = replacement`）一致。
-            _selected = _cmd_mgr.select_prompt(_cmd_name, _remainder) or ""
-            if not _selected:
-                # CommandNeedDegrade 均来自 FUNCTION 命令，取 FUNCTION 类型定义回退
-
-                _cmd_def = _cmd_mgr._commands.get(_cmd_name, {}).get(command_parser.CommandType.FUNCTION)
-                if _cmd_def:
-                    _selected = _cmd_def.prompt_text
+            _selected = command_parser.fallback_prompt(_cmd_name, _remainder)
             _session = self.session_manager.get_current_session()
             if _session:
                 _session.metadata.pop("_pending_skill", None)
@@ -4315,29 +4117,29 @@ class OpenAIChatToolWindow(
 
     def _check_secret_unlock(self):
         """密码加密模式下密钥未解锁 → 弹窗要求输入密码（启动后一次性）"""
-        if not self.cfg.secrets_locked or self.cfg._unlock_prompt_claimed:
-            return
-        self.cfg._unlock_prompt_claimed = True
-        self._prompt_secret_unlock()
+        from .dependencies import secret_preferences
+
+        if secret_preferences.claim_unlock_prompt():
+            self._prompt_secret_unlock()
 
     def _prompt_secret_unlock(self):
-        from .dependencies import secret_store
+        from .dependencies import secret_preferences
         from .widgets.secret_unlock_dialog import SecretUnlockDialog
 
         # parent 取顶层主窗口（Tab 模式下为 TabManagerWindow），而非 self 这个
         # 嵌入 QStackedWidget 的子 widget——MaskDialogBase 用 parent 尺寸铺遮罩，
         # 传子 widget 会导致遮罩只覆盖聊天区、弹窗层级/定位异常。
-        dialog = SecretUnlockDialog(can_remember=secret_store.SecretStore().available, parent=self.window())
+        dialog = SecretUnlockDialog(can_remember=secret_preferences.available(), parent=self.window())
         dialog.unlocked.connect(lambda password, remember: self._on_secret_unlocked(dialog, password, remember))
         dialog.forgotPassword.connect(self._on_secret_password_forgotten)
         dialog.exec_()
 
     def _on_secret_unlocked(self, dialog, password: str, remember: bool):
-        if not self.cfg.unlock_secrets(password):
+        from .dependencies import secret_preferences
+
+        if not secret_preferences.unlock(password, remember):
             dialog.set_error("密码不正确，请重试")
             return
-        if remember:
-            self.cfg.remember_secret_password(password)
         # 明文就绪后刷新模型配置，让需要 key 的服务商立即可用
         try:
             self._load_model_configs()
@@ -4345,9 +4147,9 @@ class OpenAIChatToolWindow(
             logger.exception("[SecretUnlock] 刷新模型配置失败")
         if self.cfg.personal_cloud_connected.value:
             try:
-                from .dependencies import sync
+                from .dependencies import personal_sync
 
-                sync().request_sync()
+                personal_sync.request_sync()
             except Exception:
                 logger.exception("[SecretUnlock] 解锁后恢复云端 API Key 失败")
 
@@ -4365,7 +4167,9 @@ class OpenAIChatToolWindow(
         dialog.exec_()
 
     def _do_reset_locked_secrets(self):
-        self.cfg.reset_locked_secrets()
+        from .dependencies import secret_preferences
+
+        secret_preferences.reset_after_confirmation()
         logger.warning("[SecretUnlock] 用户选择忘记密码：已清空所有已保存 API Key")
         try:
             self._load_model_configs()
@@ -4616,68 +4420,11 @@ class OpenAIChatToolWindow(
 
         底部参数卡与选模浮层二级页共用同一口径，避免两处加载逻辑漂移。
         """
-        current_name = self._current_provider_name if self._current_provider_name else "无"
+        from .dependencies import model_selection
 
-        # 卡内能力查询（思考等级下拉等）需要 ProviderDef.name 走插件 per-model
-        # 层；config_id 查注册表必落空（2026-10-13 用户实测：参数卡无思考配置）
-        provider_def_name = self._current_provider_def_name()
-
-        # 关键修复：从 _valid_configs 读取（已通过 _load_model_configs 合并了 providers 插件默认参数）
-        # 而不是从 saved_providers 直接读（绕过默认值合并，会丢"温度"、"最大Token"等字段）
-        config = {}
-        if current_name in self._valid_configs:
-            config = self._valid_configs[current_name].copy()
-
-        # 叠加模型默认值（三层兜底：硬编码 > 模型能力 > 已有配置）
-        # 当服务商不在 providers 插件（自定义服务商）时，温度/top_p 等参数仍能有合理默认值
-        # declared 提前传声明子集：overrides 在下方才 update（P1-9 批 b effective 时序）
-        config = model_metadata.apply_model_defaults(
-            config,
-            self._current_model_name,
-            declared=self._current_model_declared_capabilities(),
-            provider=provider_def_name,
+        return model_selection.parameter_snapshot(
+            self._valid_configs, self._model_override_snapshot(), self._current_provider_name, self._current_model_name
         )
-
-        # 叠加用户按模型名保存的覆盖值（最高优先级）
-        # 按「服务商名||模型名」隔离同名模型
-        model_overrides = getattr(self.cfg, "llm_model_overrides", None)
-        if model_overrides and self._current_model_name:
-            override_data = model_overrides.value or {}
-            overrides = None
-            if self._current_provider_name:
-                pname = self._valid_configs.get(self._current_provider_name, {}).get(
-                    "provider_name", self._current_provider_name
-                )
-                overrides = override_data.get(f"{pname}||{self._current_model_name}")
-            # 向后兼容：旧格式（纯模型名）兜底
-            if overrides is None:
-                overrides = override_data.get(self._current_model_name, {})
-            if overrides:
-                config.update(overrides)
-        # 模型覆盖数据可能回补思考字段，以 models.dev 为准重新检查
-        self._ensure_thinking_fields(config)
-
-        # 两个参数页都回传整表，先显示预算实际采用的值，避免改温度时把旧默认值写回声明。
-        config["最大Token"] = model_metadata.resolve_context_limit(config)
-
-        # 移除连接信息、元数据字段和无关的额外字段
-        for pop_key in [
-            "备注",
-            "获取地址",
-            "模型名称",
-            "API_URL",
-            "API_KEY",
-            "provider_name",
-            "name",
-            "config_id",
-            "display_name",
-            "认证方式",
-            *constants.PROVIDER_MANAGED_KEYS,  # 服务商级管理键（非模型参数）
-            *constants.provider_quota_exclude_keys(),  # 套餐用量查询字段不应出现在模型参数配置中
-        ]:
-            config.pop(pop_key, None)
-
-        return provider_def_name or current_name, config, self._current_model_name
 
     def _load_model_config_to_card(self):
         """加载当前模型配置到底部参数卡（仅参数配置，不显示连接信息）"""
@@ -4711,9 +4458,15 @@ class OpenAIChatToolWindow(
 
         session = self.session_manager.get_current_session()
         try:
-            if not agent_runtimes.set_session_choice(session, session_id, runtime_id):
+            if not session or session.session_id != session_id:
                 return
-            _edit_session(self, session, "runtime", runtime_id=runtime_id)
+            select = getattr(self.backend, "select_runtime", None)
+            if callable(select):
+                if not select(session_id, runtime_id):
+                    return
+            elif not agent_runtimes.set_session_choice(session, session_id, runtime_id):
+                # 离线预览没有执行连接，只变更自己的展示副本。
+                return
         except ValueError:
             self._show_model_params_in_picker()
             return
@@ -5798,11 +5551,9 @@ class OpenAIChatToolWindow(
 
     def _show_reload_status(self, name):
         """同一插件只显示一次失败提示，恢复或卸载时自动清掉。"""
-        from .dependencies import plugin_catalog
+        from .dependencies import ui_control
 
-        snapshot = plugin_catalog.runtime_snapshot(name) or {}
-        components = snapshot.get("components", {})
-        states = {components.get(key) for key in ("services", "ui")}
+        outcome, receipt = ui_control.reload_outcome(name)
         parent = TabManagerWindow.get_instance() or self.window()
         existing = next(
             # 提示条直接挂在宿主下。普通保存不需要为此遍历所有历史消息及其子控件。
@@ -5813,13 +5564,10 @@ class OpenAIChatToolWindow(
             ),
             None,
         )
-        from drifox_zero.loaders.live_source import reload_status
-
-        receipt = reload_status(name)
         title = f"{name} 热重载未生效"
-        if "failed" in states:
+        if outcome == "failed":
             text = "组件未能加载。请在插件设置中查看详情。"
-        elif receipt.get("state") == "partial" and receipt.get("pending"):
+        elif outcome == "partial":
             title = f"{name} 部分更新已生效"
 
             def files(paths):
@@ -5827,7 +5575,7 @@ class OpenAIChatToolWindow(
                 return first if len(paths) == 1 else f"{first} 等 {len(paths)} 个文件"
 
             text = f"已更新 {files(receipt['applied'])}。{files(receipt['pending'])} 仍用旧版。"
-        elif "retained" in states or receipt.get("state") == "retained" or receipt.get("error_type"):
+        elif outcome == "retained":
             detail = self._reload_failure_detail(receipt)
             if receipt.get("reason") == "definition_removed":
                 text = f"{detail}。重启 DriFox 后删除才会生效，或恢复原定义后保存重试。"
@@ -6149,32 +5897,24 @@ class OpenAIChatToolWindow(
                 {"window_id": self._window_id, "main_widget": self},
             )
 
-    @pyqtSlot(str, str)
-    def _on_project_url_import_result(self, file_path: str, error: str):
-        """后台下载完成后的回调（主线程执行）"""
+    @pyqtSlot(object, str)
+    def _on_project_url_import_result(self, receipt, error: str):
+        """后台已完成下载和恢复，Qt 仅展示回执并刷新已有视图。"""
         thread = self.sender()
         progress = self.__dict__.get("_project_downloads", {}).pop(thread, None)
         if self._qt_widget_alive(progress):
             progress.close()
-        try:
-            if error:
-                InfoBar.error(
-                    title="下载失败",
-                    content=error,
-                    duration=4000,
-                    parent=TabManagerWindow.get_instance() or self.window(),
-                )
-                return
-            if self._do_import_project_archive(file_path):
-                self._refresh_project_selector()
-                self._notify_history_data_changed()
-        finally:
-            # 仅清理本次下载实际创建的文件，不按用户选择或拖入的压缩包路径推断归属。
-            if isinstance(thread, _ProjectUrlImportThread) and thread.download_path is not None:
-                try:
-                    thread.download_path.unlink(missing_ok=True)
-                except OSError as exc:
-                    logger.warning(f"清理项目下载缓存失败: {exc}")
+        if error or receipt is None:
+            InfoBar.error(
+                title="项目导入失败",
+                content=error or "未收到导入结果",
+                duration=4000,
+                parent=TabManagerWindow.get_instance() or self.window(),
+            )
+            return
+        if self._do_import_project_archive("", receipt=receipt):
+            self._refresh_project_selector()
+            self._notify_history_data_changed()
 
     def _ensure_temp_workdir(self, project: str) -> str:
         """确保项目有临时工作目录
@@ -6211,16 +5951,9 @@ class OpenAIChatToolWindow(
         - 每次同步刷新归属文件（pid + 进程启动时间），供跨进程清扫判活
         """
         try:
-            window_id = str(self._window_id)
-            # mkdir 前先登记：后台启动清扫并发枚举时不得清掉本进程刚建的目录
-            _live_temp_window_ids.add(window_id)
-            # 绝对路径：开发环境 get_app_data_dir() 返回相对 .drifox，workdir 会
-            # 直接作为工具/子进程 cwd，相对路径依赖进程 cwd，换启动目录即失效
-            temp_dir = os.path.abspath(str(base_paths.get_app_data_dir() / "tmp-sessions" / window_id))
-            os.makedirs(temp_dir, exist_ok=True)
+            temp_dir = temporary_pages.open_page(str(self._window_id))
             self._has_temp_workspace = True
             self._projected_temp_workdir = temp_dir
-            self._write_temp_owner(window_id)
             if self.backend and self.backend.tool_resources:
                 self.backend.tool_resources.set_workdir(temp_dir)
             return temp_dir
@@ -6229,169 +5962,15 @@ class OpenAIChatToolWindow(
             return ""
 
     @staticmethod
-    def _temp_owner_dir() -> Path:
-        """临时页目录归属登记目录（放在工作目录之外，不污染用户文件）"""
-        return base_paths.get_app_data_dir() / "tmp-sessions" / ".owners"
-
-    @classmethod
-    def _write_temp_owner(cls, window_id: str) -> None:
-        """登记临时页目录归属：pid + 进程启动时间
-
-        单实例开关默认关闭，多开/调试时另一进程的首窗清扫会遍历
-        tmp-sessions —— 没有归属信息就只能盲删，正在用的临时页目录
-        会被清空。psutil 不可用时 create_time 记 0（仅按 pid 判活）。
-
-        UI 线程只先落 pid（psutil 首次调用阻塞 55~156ms）；create_time 未就绪时
-        由后台线程算好后回填（见 _fill_temp_owner_create_time）。
-        """
+    def _write_temp_owner(window_id):
         try:
-            import json
-            import time
-
-            pid = os.getpid()
-            owner_dir = cls._temp_owner_dir()
-            owner_dir.mkdir(parents=True, exist_ok=True)
-            with _temp_owner_write_lock:
-                create_time = _prepare_temp_owner_create_time(window_id)
-                payload = {
-                    "pid": pid,
-                    "create_time": float(create_time or 0.0),
-                    "ts": time.time(),
-                }
-                _atomic_write_text(owner_dir / f"{window_id}.json", json.dumps(payload))
-        except Exception as e:
-            logger.warning(f"[MainWidget] 写临时页归属文件失败: {e}")
+            temporary_pages.register(window_id)
+        except Exception as exc:
+            logger.warning(f"[MainWidget] 临时页登记失败: {exc}")
 
     @staticmethod
-    def _pid_alive(pid: int, expect_create: float = 0.0) -> bool:
-        """进程是否仍存活；给 expect_create 时同时比对启动时间（防 pid 复用）
-
-        Windows 上不得用 os.kill(pid, 0) 判活：CPython 的 nt 实现把它
-        当 TerminateProcess，会直接杀掉目标进程。
-        """
-        if not pid or pid <= 0:
-            return False
-        try:
-            import psutil
-
-            if not psutil.pid_exists(pid):
-                return False
-            if not expect_create:
-                return True
-            return abs(float(psutil.Process(pid).create_time()) - expect_create) <= 2.0
-        except Exception:
-            pass
-        try:
-            if sys.platform == "win32":
-                import ctypes
-                from ctypes import wintypes
-
-                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-                kernel32.OpenProcess.restype = wintypes.HANDLE
-                handle = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
-                if not handle:
-                    return False
-                try:
-                    code = wintypes.DWORD()
-                    if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                        return True  # 无法判定 → 保守保留
-                    return code.value == 259  # STILL_ACTIVE
-                finally:
-                    kernel32.CloseHandle(handle)
-            os.kill(pid, 0)
-            return True
-        except Exception:
-            return True  # 无法判定 → 保守保留，宁留残留不误删
-
-    @classmethod
-    def _temp_owner_alive(cls, window_id: str) -> bool:
-        """临时页目录的归属进程是否仍存活（无归属文件 → False）"""
-        try:
-            import json
-
-            owner_file = cls._temp_owner_dir() / f"{window_id}.json"
-            if not owner_file.is_file():
-                return False
-            data = json.loads(owner_file.read_text(encoding="utf-8"))
-            return cls._pid_alive(int(data.get("pid") or 0), float(data.get("create_time") or 0.0))
-        except Exception:
-            return False
-
-    @staticmethod
-    def _rmtree_force(path) -> bool:
-        """删除目录树（清只读位重试），返回是否彻底删除
-
-        git 对象默认带只读属性，Windows 上裸 rmtree 会 WinError 5 静默失败，
-        只留下 .git/objects 空壳 —— 历史清扫日志报「已删除 N 个」而目录仍在
-        的根因。
-        """
-        import shutil
-        import stat as _stat
-
-        def _retry(func, failed_path, _excinfo):
-            try:
-                os.chmod(failed_path, _stat.S_IWRITE)
-                func(failed_path)
-            except OSError:
-                pass
-
-        try:
-            shutil.rmtree(path, onexc=_retry)
-            return not os.path.exists(path)
-        except Exception:
-            return False
-
-    @staticmethod
-    def _cleanup_orphan_temp_pages(skip_ids: set[str] | None = None):
-        """启动清扫：删除归属进程已死的临时页残留目录
-
-        临时页目录本应随窗口关闭删除；崩溃/强杀会残留。归属文件
-        （.owners/<window_id>.json）记录的进程仍存活时跳过：单实例默认
-        关闭，另一个实例启动时不得清空本实例正在用的临时工作目录。
-        skip_ids: 调用方进程自己的窗口 id（后台清扫与本进程新建临时页并发时保护）；
-        本进程已登记的临时页窗口（_live_temp_window_ids）自动并入跳过集合。
-        """
-        try:
-            skip = set(skip_ids or ())
-            skip.update(_live_temp_window_ids)
-            base = base_paths.get_app_data_dir() / "tmp-sessions"
-            if not base.is_dir():
-                return
-            removed = 0
-            kept = 0
-            failed = 0
-            for child in list(base.iterdir()):
-                if not child.is_dir() or child.name == ".owners":
-                    continue
-                if child.name in skip or OpenAIChatToolWindow._temp_owner_alive(child.name):
-                    kept += 1
-                    continue
-                if OpenAIChatToolWindow._rmtree_force(child):
-                    removed += 1
-                else:
-                    failed += 1
-            # 清孤儿归属文件 + 空 .owners 目录
-            owner_dir = base / ".owners"
-            if owner_dir.is_dir():
-                for owner_file in list(owner_dir.iterdir()):
-                    if not (base / owner_file.stem).is_dir():
-                        try:
-                            owner_file.unlink()
-                        except OSError:
-                            pass
-                try:
-                    if not any(owner_dir.iterdir()):
-                        owner_dir.rmdir()
-                except OSError:
-                    pass
-            if removed or kept or failed:
-                logger.info(
-                    f"[MainWidget] 启动清扫：删除 {removed} 个临时页残留目录"
-                    + (f"，保留 {kept} 个存活页（归属进程在跑）" if kept else "")
-                    + (f"，{failed} 个删除失败（文件被占用）" if failed else "")
-                )
-        except Exception as e:
-            logger.warning(f"[MainWidget] 启动清扫临时页目录失败: {e}")
+    def _cleanup_orphan_temp_pages(skip_ids=None):
+        temporary_pages.cleanup_orphans(skip_ids)
 
     def _on_title_edit_finished(self):
         """标题编辑完成 - 保存用户编辑的标题"""
@@ -6466,12 +6045,7 @@ class OpenAIChatToolWindow(
             # 临时对话页：退出时删除整页临时目录（对齐 closeEvent 行为）
             if win.__dict__.get("_is_temp_scope", False):
                 try:
-                    import shutil
-
-                    shutil.rmtree(
-                        str(base_paths.get_app_data_dir() / "tmp-sessions" / str(getattr(win, "_window_id", ""))),
-                        ignore_errors=True,
-                    )
+                    temporary_pages.release(str(getattr(win, "_window_id", "")))
                 except Exception:
                     pass
             try:
@@ -6517,9 +6091,9 @@ class OpenAIChatToolWindow(
         self._release_drop_targets()
         # 清理本窗口的动作队列（防 _queues/_draining 随窗口数无界增长）
         try:
-            from .dependencies import action_queue
+            from .dependencies import window_actions
 
-            action_queue.get_action_queue().clear(self._window_id)
+            window_actions.release(self._window_id)
         except Exception:
             pass
 
@@ -6596,9 +6170,9 @@ class OpenAIChatToolWindow(
                     for w in window_registry.alive_window_instances()
                 )
                 if not _same_config_alive:
-                    from .dependencies import base_usage
+                    from .dependencies import provider_usage
 
-                    base_usage().unregister(_cid)
+                    provider_usage.release(_cid)
         except Exception:
             pass
 
@@ -6666,9 +6240,8 @@ class OpenAIChatToolWindow(
 
             # 🔧 泄漏修复（M6）：断开全局单例 coding_plan_ready，关窗后不再幽灵回调
             try:
-                from .dependencies import base_usage
-
-                base_usage().coding_plan_ready.disconnect(self._on_coding_plan_result)
+                if release := self.__dict__.pop("_release_plan", None):
+                    release()
             except (TypeError, RuntimeError):
                 pass
 
@@ -6684,9 +6257,7 @@ class OpenAIChatToolWindow(
             # 保留的临时会话（_temp_sessions）同样用这份目录，关窗一并清掉
             if self.__dict__.get("_is_temp_scope", False) or self.__dict__.get("_temp_sessions") or self.__dict__.get("_has_temp_workspace"):
                 try:
-                    import shutil
-
-                    shutil.rmtree(str(base_paths.get_app_data_dir() / "tmp-sessions" / str(self._window_id)), ignore_errors=True)
+                    temporary_pages.release(str(self._window_id))
                 except Exception as e:
                     logger.warning(f"[MainWidget] 清理临时页目录失败: {e}")
 
@@ -6702,8 +6273,8 @@ class OpenAIChatToolWindow(
         try:
             if not _init_in_progress and not window_registry.alive_window_instances():
                 workdir = self._current_workdir.get(self._current_project)
-                if workdir and self.backend and (memory := self.backend.memory_manager):
-                    memory.set_working_directory(self._current_project, workdir)
+                if workdir and self.backend:
+                    self.backend.remember_directory(self._current_project, workdir)
         except Exception as exc:
             logger.warning(f"[MainWidget] 关窗保存工作目录失败: {exc}")
 

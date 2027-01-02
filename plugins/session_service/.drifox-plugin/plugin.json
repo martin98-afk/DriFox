@@ -55,6 +55,7 @@
       "session.agents",
       "session.builtin_commands",
       "session.chat_engine",
+      "session.projection",
       "session.chat_session",
       "session.clients_api",
       "session.command_manager_api",
@@ -459,6 +460,7 @@
     "registration_port": "session.implementation.register"
   },
   "reload_paths": {
+    "window_actions.py": ["services"],
     "connection.py": [
       "services"
     ],

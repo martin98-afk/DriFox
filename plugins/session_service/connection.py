@@ -151,7 +151,30 @@ def _stream_projection(name, *, errors=False):
     return project
 
 
+def _contains_activity(sid):
+    return bool(sid) and any(row.session_id == sid for row in activity("list_active")())
+
+
+def _close_activity(sid, discard, stop_visible):
+    """只清目标会话。已结束的未读行由前端移除，错误行不再触发停止。"""
+    row = activity("activity")(sid) if sid else None
+    if row is None:
+        return "absent"
+    discard(sid)
+    if _public_state(row) == "error":
+        activity("dismiss_error")(sid)
+        return "dismissed"
+    stop_visible(sid)
+    if activity("snapshot")(sid).get("running") or activity("pending_count")(sid):
+        activity("stop")(sid)
+    return "closed"
+
+
 def activity(name):
+    if name == "contains":
+        return _contains_activity
+    if name == "close_activity":
+        return _close_activity
     if name == "stream_projection":
         return _stream_projection
     if name == "public_states":

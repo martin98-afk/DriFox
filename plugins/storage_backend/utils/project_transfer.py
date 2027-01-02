@@ -4,7 +4,7 @@ import os
 import re
 import shutil
 import tempfile
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 
@@ -29,6 +29,20 @@ def download(url: str) -> Path:
         if isinstance(exc, requests.exceptions.ConnectionError):
             raise ConnectionError("网络连接失败") from exc
         raise
+
+
+@contextmanager
+def downloaded_archive(url):
+    """Keep ownership of downloaded files, including if the import or its window disappears."""
+    url = url.strip()
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    path = download(url)
+    try:
+        yield str(path)
+    finally:
+        with suppress(OSError):
+            path.unlink(missing_ok=True)
 
 
 def restore_target(project_name, original, workspace, known_root=""):

@@ -297,7 +297,8 @@ class TestTeamProjectInjectPoints:
         assert session.originating_project == "团队项目"
         assert win.backend.history_manager.save_session.call_args.kwargs["project"] == "团队项目"
 
+        win._current_project = "团队项目"
         win._do_join_team("review")
-        manager.get_project_for_run_id.assert_called_with("run-1", team_name="demo")
+        manager.get_project_for_run_id.assert_called_with("run-1")
         manager.get_team_project.assert_not_called()
         win._apply_team_project.assert_called_once_with("团队项目")

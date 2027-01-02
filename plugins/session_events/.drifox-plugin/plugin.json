@@ -31,6 +31,8 @@
       "event.activity_feed": "activity_feed",
       "event.conversation_activity": "conversation_activity",
       "event.run_events": "run_events",
+      "event.view_events": "view_events",
+      "event.session_intents": "session_intents",
       "event.session_events": "session_events",
       "event.event_types": "event_types",
       "event.activity_feed_api": "activity_feed_api",
@@ -51,6 +53,7 @@
     "events.py": [
       "services"
     ],
+    "view_events.py": ["services"],
     "session_events.py": [
       "services"
     ]

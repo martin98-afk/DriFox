@@ -95,6 +95,7 @@
       "session.agent_policy": "agent_policy",
       "session.builtin_commands": "builtin_commands",
       "session.chat_engine": "chat_engine",
+      "session.projection": "projection",
       "session.chat_session": "chat_session",
       "session.command_parser": "command_parser",
       "session.dialogue_engine": "dialogue_engine",

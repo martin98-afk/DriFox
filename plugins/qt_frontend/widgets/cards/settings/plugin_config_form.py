@@ -186,6 +186,7 @@ class PluginConfigForm(QWidget):
         self._layout = layout
 
         schema = ui_settings.schema_for(plugin_name)
+        self._form_schema = schema
         self._form_fields = schema.form_fields if schema else []
         for f in self._form_fields:
             self._build_field(f)
@@ -400,9 +401,9 @@ class PluginConfigForm(QWidget):
     def echo(self) -> None:
         """整张表单共享当前配置快照，避免逐字段读盘和重复查找 schema。"""
         schema = ui_settings.schema_for(self._plugin_name)
-        if not self._rows or schema is None or schema.form_fields != self._form_fields:
+        if not self._rows or schema is None or schema is not self._form_schema or schema.form_fields != self._form_fields:
             return
-        values = ui_settings.form_values(self._plugin_name)
+        values = ui_settings.form_values(self._plugin_name, expected_schema=self._form_schema)
         self._echoing = True
         try:
             for field in self._form_fields:
@@ -443,11 +444,10 @@ class PluginConfigForm(QWidget):
         """
         if self._echoing:
             return
-        schema = ui_settings.schema_for(self._plugin_name)
-        target_field = schema.get_field(key) if schema else None
+        target_field = next((f for f in self._form_fields if f.key == key), None)
         control = self._rows.get(key)
         # 换代后旧控件可能在失焦时发信号，禁止写入已经变更的字段。
-        if control is None or target_field is None or target_field not in self._form_fields:
+        if control is None or target_field is None:
             return
         if target_field.type == "bool":
             value: object = control.isChecked()
@@ -461,7 +461,11 @@ class PluginConfigForm(QWidget):
             if text == self._echoed.get(key, ""):
                 return
             value = text.strip()
-        saved, actual = ui_settings.save_form_field(self._plugin_name, key, value, expected_field=target_field)
+        saved, actual = ui_settings.save_form_field(
+            self._plugin_name, key, value, expected_field=target_field, expected_schema=self._form_schema,
+        )
+        if not saved and actual is None:
+            return
         # 包括开关在内，写入失败或环境变量覆盖时恢复实际生效值。
         self._echoing = True
         try:
@@ -470,9 +474,6 @@ class PluginConfigForm(QWidget):
             self._echoing = False
         if not saved:
             return
-        from ....dependencies import event_bus
-
-        event_bus().publish("plugin.config.changed", plugin_name=self._plugin_name, key=key)
         self.valueChanged.emit(key)
 
     # ── 状态判定与搜索 ────────────────────────────────────

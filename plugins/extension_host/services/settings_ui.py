@@ -78,9 +78,9 @@ def config_status(plugin):
     return _status(plugin, schema_for(plugin))
 
 
-def _field(plugin, key, *, public=False):
-    schema = schema_for(plugin)
-    field = schema.get_field(key) if schema is not None else None
+def _field(schema, key, *, public=False):
+    matches = [f for f in schema.fields if f.key == key] if schema else []
+    field = matches[0] if len(matches) == 1 else None
     if field is None or field.hidden or field.type in ("link", "action"):
         raise ValueError("配置字段未声明或不在设置表单中")
     if public and (field.env or field.type == "password"):
@@ -88,39 +88,57 @@ def _field(plugin, key, *, public=False):
     return field
 
 
-def form_values(plugin):
+def form_values(plugin, *, expected_schema=None):
     """Local user form only: existing visible fields, excluding hidden/action/link."""
     schema = schema_for(plugin)
-    if schema is None:
+    if schema is None or (expected_schema is not None and schema is not expected_schema):
         return {}
     values = plugin_config_store.PluginConfigStore().effective_values(plugin)
+    if schema_for(plugin) is not schema:
+        return {}
     return {f.key: values[f.key] for f in schema.form_fields
             if f.type not in ("link", "action") and f.key in values}
 
 
-def save_form_field(plugin, key, value, *, expected_field):
+def save_form_field(plugin, key, value, *, expected_field, expected_schema=None):
     """Persist and re-read a visible desktop form field; refuse stale controls."""
-    field = _field(plugin, key)
-    if field != expected_field:
+    schema = schema_for(plugin)
+    if expected_schema is not None and schema is not expected_schema:
+        return False, None
+    field = _field(schema, key)
+    if field is not expected_field:
         return False, None
     store = plugin_config_store.PluginConfigStore()
-    saved = store.set_values(plugin, {key: value})
-    return saved, store.get(plugin, key)
+    try:
+        saved = store.set_values(plugin, {key: value}, expected_schema=schema)
+    except ValueError:
+        return False, None
+    if saved:
+        from ..dependencies import event_bus
+
+        event_bus().publish("plugin.config.changed", plugin_name=plugin, key=key)
+    actual = store.get(plugin, key)
+    return (saved, actual) if schema_for(plugin) is schema else (False, None)
 
 
 def public_value(plugin, key):
     """Public settings readers may not access environment, hidden or password fields."""
-    _field(plugin, key, public=True)
-    return plugin_config_store.PluginConfigStore().get(plugin, key)
+    schema = schema_for(plugin)
+    _field(schema, key, public=True)
+    value = plugin_config_store.PluginConfigStore().get(plugin, key)
+    if schema_for(plugin) is not schema:
+        raise ValueError("声明已变化，请重新查询")
+    return value
 
 
 def save_public_fields(plugin, changes, *, expected=None, expected_schema=None):
     """Explicit public fields only, preserving the existing store's atomic CAS."""
-    if expected_schema is not None and schema_for(plugin) is not expected_schema:
+    schema = schema_for(plugin)
+    if expected_schema is not None and schema is not expected_schema:
         return False
     for key in changes.keys() | (expected or {}).keys():
-        _field(plugin, key, public=True)
-    return plugin_config_store.PluginConfigStore().set_values(plugin, changes, expected=expected)
+        _field(schema, key, public=True)
+    return plugin_config_store.PluginConfigStore().set_values(plugin, changes, expected=expected, expected_schema=schema)
 
 
 def pipeline_groups():
@@ -305,3 +323,33 @@ def runtime_detail(plugin, *, page=1):
     from ..capabilities.inspection import inspect_plugins
 
     return inspect_plugins("detail", plugin=plugin, page=page, limit=30)
+
+
+def discover_skills():
+    from .skill_inventory import discover_skills as discover
+
+    return discover()
+
+
+def hooks_file():
+    from ..dependencies import base_paths
+
+    try:
+        pm = _manager()
+        if pm.is_initialized():
+            return pm.get_global_hooks_file()
+    except Exception:
+        pass
+    return Path(base_paths.get_app_data_dir()) / "plugins" / "user-custom" / "hooks" / "hooks.json"
+
+
+def save_server_key(name, source, value):
+    """仅供本机用户表单。再次定位本轮来源，写入时不返回凭据内容。"""
+    from ..dependencies import mcp
+    from .mcp_settings import _current, source_owner
+
+    row = _current(_manager()).get(name)
+    if not row or not source or row.get("_source") != source or not row.get("credential"):
+        return False
+    plugin = source_owner(row)
+    return bool(plugin and mcp.set_credential(plugin, name, value.strip()))

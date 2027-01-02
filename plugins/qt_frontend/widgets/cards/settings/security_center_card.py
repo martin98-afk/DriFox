@@ -11,7 +11,7 @@ import weakref
 
 from loguru import logger
 
-from ....dependencies import dispatch, sandbox, sandbox_config
+from ....dependencies import dispatch, security_settings
 from ....utils.design_tokens import Colors, font_size_css
 from ....utils.appearance import get_font_family_css
 from .model_picker import ModelPickerRow
@@ -159,24 +159,11 @@ class _ListEditorCard(QWidget):
         """
 
     # ── 配置联动（供测试直接调用的稳定接口见 _add_path_entry/_remove_path_entry）──
-    def _dotted_key(self) -> str:
-        # 各编辑区的完整配置键（plan 参考实现的两分法漏了 network 前缀）
-        return {
-            "whitelist": "path.whitelist",
-            "blacklist": "path.blacklist",
-            "allow_prefixes": "command.allow_prefixes",
-            "confirm_prefixes": "command.confirm_prefixes",
-            "blacklist_domains": "network.blacklist_domains",
-            "delete_exempt": "delete.exempt_paths",
-        }[self._key]
+    def _rule_name(self):
+        return {"whitelist": "path_whitelist", "blacklist": "path_blacklist"}.get(self._key, self._key)
 
     def _entries(self) -> list:
-        return list(sandbox_config().get(self._dotted_key()) or [])
-
-    def _write_entries(self, entries: list) -> None:
-        cfg = sandbox_config()
-        cfg.set(self._dotted_key(), entries)
-        cfg.save()
+        return security_settings.security_view()["values"][self._rule_name()]
 
     def _add_current(self):
         text = self._input.text().strip()
@@ -186,18 +173,11 @@ class _ListEditorCard(QWidget):
         self._input.clear()
 
     def _remove_at(self, index: int):
-        entries = self._entries()
-        if 0 <= index < len(entries):
-            entries.pop(index)
-            self._write_entries(entries)
+        security_settings.change_rule(self._rule_name(), remove=index)
         self.reload()
 
-    # 供测试直接调用的稳定接口
     def _add_path_entry(self, key: str, value: str):
-        entries = self._entries()
-        if value not in entries:
-            entries.append(value)
-            self._write_entries(entries)
+        security_settings.change_rule(self._rule_name(), add=value)
         self.reload()
 
     def _remove_path_entry(self, key: str, index: int):
@@ -267,7 +247,7 @@ class SecurityCenterCard(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("securityCenter")
-        self._cfg = sandbox_config()
+        self._security = security_settings.security_view()
         self._snapshot_cache = None  # (count, size_bytes) 最近一次后台统计结果
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 0, 6, 8)
@@ -283,7 +263,7 @@ class SecurityCenterCard(QWidget):
             "工具执行前检查默认关闭，需手动开启后才会拦截。"
             "进程配额与垃圾桶不受本开关影响，始终按各自设置生效。"
         )
-        self.sandbox_switch.setChecked(bool(self._cfg.get("sandbox_enabled")))
+        self.sandbox_switch.setChecked(bool(self._security["values"].get("sandbox_enabled")))
         self.sandbox_switch.checkedChanged.connect(self._on_sandbox_toggled)
 
         # 名单编辑区（挂入下方三大分组卡，不再各自折叠）
@@ -328,7 +308,7 @@ class SecurityCenterCard(QWidget):
             "命令黑名单（如 cacls）、网络外传、文件黑名单与手动加严的前缀仍会拦。\n"
             "⚠ 需先开启「工具执行前检查」，否则本开关不生效。"
         )
-        self.delete_switch.setChecked(bool(self._cfg.get("delete_protection")))
+        self.delete_switch.setChecked(bool(self._security["values"].get("delete_protection")))
         self.delete_switch.checkedChanged.connect(self._on_delete_toggled)
 
         # 垃圾桶软删除开关（与审批独立；组内收纳，见 _build_data_group）
@@ -341,7 +321,7 @@ class SecurityCenterCard(QWidget):
             "开启后：删除命令执行前，目标先移动到垃圾箱目录（backups/deletes），原命令不再实际删除。\n"
             "关闭时：不保留，删除即真删（原命令正常删除目标）。"
         )
-        self.trash_switch.setChecked(bool(self._cfg.get("delete.trash_enabled")))
+        self.trash_switch.setChecked(bool(self._security["values"].get("trash_enabled")))
         self.trash_switch.checkedChanged.connect(self._on_trash_toggled)
 
         # 删除豁免：这些路径内的删除不弹审批（如 tests/），也不做快照
@@ -375,7 +355,7 @@ class SecurityCenterCard(QWidget):
             "普通命令里的 URL 只当文本（如 commit message 里的链接），不会触发审批。\n"
             "⚠ 需先开启「工具执行前检查」。"
         )
-        self.net_switch.setChecked(bool(self._cfg.get("network.enabled")))
+        self.net_switch.setChecked(bool(self._security["values"].get("network_enabled")))
         self.net_switch.checkedChanged.connect(self._on_network_toggled)
 
         # ── 系统级工具豁免开关（外层）──
@@ -389,7 +369,7 @@ class SecurityCenterCard(QWidget):
             "不影响 deny 类危险命令（如 cacls，仍硬拦）。\n"
             "⚠ 需先开启「工具执行前检查」。"
         )
-        self.sys_switch.setChecked(bool(self._cfg.get("sys_tools_bypass")))
+        self.sys_switch.setChecked(bool(self._security["values"].get("sys_tools_bypass")))
         self.sys_switch.checkedChanged.connect(self._on_sys_toggled)
 
         for switch in (self.sandbox_switch, self.trash_switch, self.net_switch, self.delete_switch, self.sys_switch):
@@ -441,16 +421,13 @@ class SecurityCenterCard(QWidget):
             section.setVisible(key == selected)
 
     def _refresh_status(self):
-        checks = self._cfg.get("sandbox_enabled") is True
-        os_enabled = sandbox.os_sandbox_requested(self._cfg)
+        checks = self._security["checks"]
+        os_enabled = not self._security["trash_available"]
         self.sandbox_switch.setContent("文件与命令按下方规则检查。" if checks else "开启后应用下方规则，已有规则会保留。")
         for control in (self._files_group, self._command_group, self._net_group, self.delete_switch):
             control.setEnabled(checks)
-        self._net_domains.setEnabled(checks and bool(self._cfg.get("network.enabled")))
-        self._delete_exempt.setEnabled(
-            (checks and bool(self._cfg.get("delete_protection")))
-            or (not os_enabled and bool(self._cfg.get("delete.trash_enabled")))
-        )
+        self._net_domains.setEnabled(self._security["network_rules"])
+        self._delete_exempt.setEnabled(self._security["delete_exemptions"])
         self.trash_switch.setEnabled(not os_enabled)
         self.trash_switch.setContent(
             "OS 沙箱已开启，删除由受限进程执行。"
@@ -545,7 +522,7 @@ class SecurityCenterCard(QWidget):
         combo.setMinimumWidth(138)
         for value, label in (("read-only", "只读"), ("write", "仅工作区可写"), ("off", "当前用户权限")):
             combo.addItem(label, userData=value)
-        level = self._cfg.get("windows_file_access")
+        level = self._security["values"].get("windows_file_access")
         if combo.findData(level) < 0:
             combo.setPlaceholderText("请选择权限")
         combo.setCurrentIndex(combo.findData(level))
@@ -559,8 +536,7 @@ class SecurityCenterCard(QWidget):
         return panel
 
     def _on_file_access_changed(self, index: int):
-        self._cfg.set("windows_file_access", self.file_access_combo.itemData(index))
-        self._cfg.save()
+        self._security = security_settings.change_security("windows_file_access", self.file_access_combo.itemData(index))
 
     def _build_permission_modes(self) -> QWidget:
         panel = QWidget()
@@ -577,10 +553,10 @@ class SecurityCenterCard(QWidget):
             ("read-only", "只读", "允许查看文件，禁止写入。"),
             ("write", "工作区可写", "允许编辑当前项目，限制项目外写入。"),
         ]
-        if sys.platform == "darwin" or self._cfg.get("os_sandbox.level") == "write+net":
+        if self._security["show_network_mode"]:
             modes.append(("write+net", "工作区可写并禁网", "macOS 同时限制命令进程的网络访问。"))
         modes.append(("off", "当前用户权限", "命令可访问当前系统账户有权读写的文件。"))
-        active = self._cfg.get("os_sandbox.level") if self._cfg.get("os_sandbox.enabled") else "off"
+        active = self._security["values"]["os_level"]
         self.mode_buttons = {}
         self._mode_group = QButtonGroup(panel)
         for key, title, description in modes:
@@ -663,12 +639,12 @@ class SecurityCenterCard(QWidget):
         card.addGroupWidget(body)
 
         # 初值反映配置
-        policy = sandbox.read_approval_policy(self._cfg)
-        self._set_combo_by_data(self.approval_mode_combo, policy["mode"])
-        self._set_combo_by_data(self.approval_timeout_action_combo, policy["timeout_action"])
-        if policy["ai_model"]:
-            self.approval_model_combo.setCurrentData(policy["ai_model"])
-        self.approval_timeout_spin.setValue(policy["timeout_sec"])
+        policy = self._security["values"]
+        self._set_combo_by_data(self.approval_mode_combo, policy["approval_mode"])
+        self._set_combo_by_data(self.approval_timeout_action_combo, policy["approval_action"])
+        if policy["approval_model"]:
+            self.approval_model_combo.setCurrentData(policy["approval_model"])
+        self.approval_timeout_spin.setValue(policy["approval_timeout"])
 
         # 联动 + 写回
         self.approval_mode_combo.currentIndexChanged.connect(self._on_approval_changed)
@@ -709,8 +685,7 @@ class SecurityCenterCard(QWidget):
     def _on_approval_changed(self, *_):
         from ....dependencies import security_settings
 
-        security_settings.set_approval(
-            self._cfg,
+        self._security = security_settings.update_approval(
             mode=self.approval_mode_combo.currentData() or "manual",
             timeout_sec=int(self.approval_timeout_spin.value()),
             timeout_action=self.approval_timeout_action_combo.currentData() or "deny",
@@ -749,7 +724,7 @@ class SecurityCenterCard(QWidget):
 
         统一收窄避免每处 `int(cfg.get(...) or 0)` 触发 pyright reportArgumentType。
         """
-        raw = self._cfg.get(key)
+        raw = self._security["values"].get(key)
         if raw is None or isinstance(raw, (dict, list)):
             return default
         try:
@@ -869,7 +844,7 @@ class SecurityCenterCard(QWidget):
             spin.setSpecialValueText("不限")
             spin.setMinimumWidth(138)
             spin.setAccessibleName(text)
-            spin.setValue(self._int_cfg(f"job_limits.{key}"))
+            spin.setValue(self._int_cfg(f"job_{key}"))
             spin.setProperty("jobLimitKey", key)
             spin.valueChanged.connect(self._on_job_limit_changed)
             grid.addWidget(spin, row, 1)
@@ -926,8 +901,7 @@ class SecurityCenterCard(QWidget):
     # ══════════════════ EU-G10/G11/G9 回调 ══════════════════
 
     def _on_backup_limit_changed(self, value: int):
-        self._cfg.set("backup_limit_mb", int(value))
-        self._cfg.save()
+        self._security = security_settings.change_security("backup_limit_mb", int(value))
         self._sync_clean_btn_enabled()
         self._refresh_backup_hint()
 
@@ -1068,10 +1042,7 @@ class SecurityCenterCard(QWidget):
         if not isinstance(spin, SpinBox):
             return
         key = spin.property("jobLimitKey")
-        limits = dict(self._cfg.get("job_limits") or {})
-        limits[key] = int(value)
-        self._cfg.set("job_limits", limits)
-        self._cfg.save()
+        self._security = security_settings.change_security(f"job_{key}", value)
 
     # ── 名单编辑的 card 级稳定接口（按 key 路由到对应编辑区）──
     def _editor_for(self, key: str) -> _ListEditorCard:
@@ -1092,38 +1063,33 @@ class SecurityCenterCard(QWidget):
 
     # ── 开关回调：写回配置 ──
     def _on_sandbox_toggled(self, checked: bool):
-        self._cfg.set("sandbox_enabled", bool(checked))
-        self._cfg.save()
+        self._security = security_settings.change_security("sandbox_enabled", bool(checked))
         self._refresh_status()
         logger.info(f"[SecurityCenter] 沙箱开关 → {checked}")
 
     def _on_delete_toggled(self, checked: bool):
-        self._cfg.set("delete_protection", bool(checked))
-        self._cfg.save()
+        self._security = security_settings.change_security("delete_protection", bool(checked))
         self._refresh_status()
 
     def _on_trash_toggled(self, checked: bool):
-        self._cfg.set("delete.trash_enabled", bool(checked))
-        self._cfg.save()
+        self._security = security_settings.change_security("trash_enabled", bool(checked))
         self._refresh_status()
         logger.info(f"[SecurityCenter] 垃圾桶软删除 → {checked}")
 
     def _on_sys_toggled(self, checked: bool):
-        self._cfg.set("sys_tools_bypass", bool(checked))
-        self._cfg.save()
+        self._security = security_settings.change_security("sys_tools_bypass", bool(checked))
         logger.warning(f"[SecurityCenter] 系统级工具豁免 → {checked}")
 
     def _on_network_toggled(self, checked: bool):
-        self._cfg.set("network.enabled", bool(checked))
-        self._cfg.save()
+        self._security = security_settings.change_security("network_enabled", bool(checked))
         self._refresh_status()
 
     def _refresh_os_status(self):
-        if self._cfg.load_error:
+        if self._security["load_error"]:
             status = "安全配置读取失败，已阻止执行"
-        elif self._cfg.get("os_sandbox.enabled") is False:
+        elif self._security["execution_disabled"]:
             status = ""
-        elif not sandbox.sandbox_backend():
+        elif not self._security["has_backend"]:
             status = "系统沙箱不可用，受限命令已阻止。"
         elif not any(button.isChecked() for button in self.mode_buttons.values()):
             status = "权限配置无效，请重新选择。"
@@ -1140,7 +1106,7 @@ class SecurityCenterCard(QWidget):
     def _set_execution_mode(self, mode):
         from ....dependencies import security_settings
 
-        security_settings.set_execution_mode(self._cfg, mode)
+        self._security = security_settings.change_security("os_level", mode)
         self._refresh_os_status()
         self._refresh_status()
 

@@ -82,7 +82,7 @@ def test_inline_gallery_reuses_identical_content_without_rehash(monkeypatch):
 
 @pytest.mark.parametrize("kind", ["png", "jpg", "gif", "webp"])
 def test_direct_attachment_matches_uri_storage(tmp_path, monkeypatch, kind):
-    from plugins.qt_frontend import dependencies
+    from plugins.storage_backend.utils import attachments as dependencies
     from plugins.qt_frontend.widgets.conversation import helpers
 
     monkeypatch.setattr(dependencies, "base_paths", SimpleNamespace(get_app_data_dir=lambda: tmp_path))
@@ -100,20 +100,16 @@ def test_direct_attachment_matches_uri_storage(tmp_path, monkeypatch, kind):
 
 
 def test_storage_failure_still_sends_image(tmp_path, monkeypatch):
-    from plugins.qt_frontend import dependencies
     from plugins.qt_frontend.widgets.conversation.attachment_input_mixin import AttachmentInputMixin
 
     def fail(*args):
         raise OSError("read only")
 
-    monkeypatch.setattr(
-        dependencies,
-        "session_files",
-        SimpleNamespace(persist_image_chunks=fail, persist_vision_image_blocks_impl=fail),
-    )
+    monkeypatch.setattr(store, "persist_image_chunks", fail)
+    monkeypatch.setattr(store, "_persist_vision_image_blocks_impl", fail)
     path = tmp_path / "small.png"
     path.write_bytes(b"abc")
-    result = AttachmentInputMixin()._encode_image_attachments_to_multimodal("文本", [str(path)], "vision")
+    result = AttachmentInputMixin()._encode_image_attachments_to_multimodal("文本", [str(path)], "vision", session_id="sent")
     assert result == [
         {"type": "text", "text": "文本"},
         {"type": "image_url", "image_url": {"url": "data:image/png;base64,YWJj"}},
@@ -134,3 +130,20 @@ def test_direct_attachment_respects_threshold_and_aborted_stream(tmp_path):
     with path.open("wb") as stream:
         stream.truncate(8 * 1024 * 1024)
     assert helpers.persist_original_attachment(str(path), "s") is None
+
+
+def test_attachment_service_rejects_foreign_destination(tmp_path, monkeypatch):
+    from plugins.qt_frontend.dependencies import attachments
+    from plugins.storage_backend.utils import attachments as impl
+
+    monkeypatch.setattr(impl, "base_paths", SimpleNamespace(get_app_data_dir=lambda: tmp_path))
+    uri = "data:image/png;base64,YWJj"
+    assert attachments.inline_block(uri, "../other")["type"] == "image_url"
+    outside = tmp_path / "other"
+    outside.mkdir()
+    try:
+        (tmp_path / "screenshots").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    assert attachments.inline_block(uri, "sent")["type"] == "image_url"
+    assert not list(outside.iterdir())

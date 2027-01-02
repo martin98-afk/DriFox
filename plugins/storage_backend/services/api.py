@@ -3,6 +3,7 @@
 
 def register(services):
     publish_module = services.local_interfaces(register)
+    publish_module("attachments", "..utils.attachments", "original", "inline_block", "encode", "preview_chunks")
     publish_module(
         "image_utils",
         "..utils.image_utils",
@@ -26,7 +27,9 @@ def register(services):
         omitted_image_placeholder="_omitted_image_placeholder",
         persist_vision_image_blocks_impl="_persist_vision_image_blocks_impl",
     )
-    publish_module("project_transfer", "..utils.project_transfer", "download", "restore_files", "restore_target")
+    publish_module(
+        "project_transfer", "..utils.project_transfer", "download", "downloaded_archive", "restore_files", "restore_target"
+    )
     publish_module(
         "session_preview", "..utils.session_preview", "format_relative_time", "get_message_preview", "get_reply_preview"
     )

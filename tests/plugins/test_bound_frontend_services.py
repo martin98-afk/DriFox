@@ -7,7 +7,8 @@ from unittest.mock import Mock
 import pytest
 
 from plugins.session_backend.core.conversation.backend import ChatBackend
-from plugins.qt_frontend.dependencies import model_selection, project_transfer, security_settings
+from plugins.qt_frontend.dependencies import model_selection, security_settings
+from plugins.storage_backend.utils import project_transfer
 
 
 def test_model_match_keeps_configuration_and_rejects_ambiguous_history():

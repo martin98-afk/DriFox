@@ -20,7 +20,7 @@ def _memory(*args, **kwargs):
 
 
 def _history_edits(action, *args, **kwargs):
-    from . import history_contracts, history_edits, session_access, team_access, team_history, team_restore
+    from . import history_contracts, history_edits, session_access, team_access, team_history, team_identity, team_restore
 
     return {
         "history_set_pinned": history_contracts.set_pinned,
@@ -34,7 +34,16 @@ def _history_edits(action, *args, **kwargs):
         "history_restore_archive": history_contracts.restore_archive,
         "history_rename_legacy_archive": history_contracts.rename_legacy_archive,
         "history_reads": history_contracts.history_reads,
+        "hover_summary": history_contracts.hover_summary,
+        "empty_session": history_edits.empty_session,
+        "save_decision": history_edits.save_decision,
+        "temporary_rows": history_edits.temporary_rows,
+        "save_local": history_edits.save_local,
+        "flush_history": history_edits.flush_history,
+        "merge_metadata": history_edits.merge_metadata,
         "navigation_record": session_access.navigation_record,
+        "team_identity_view": team_identity.view,
+        "restore_team_identity": team_identity.restore_identity,
         "team_successor": team_restore.successor,
         "team_restore": team_restore.restore,
         "team_mail_target": team_access.mail_target,
@@ -89,6 +98,13 @@ def register(services):
         "..core.commands.builtin_commands",
         "FunctionCommandHandlers",
         "commands_registered",
+        "global_hotkey",
+        "shortcut_plan",
+        "register_card",
+        "command_origin",
+        "resolve_binding",
+        "bind_ui_command",
+        "unbind_ui_command",
         "command_directory",
         "label_catalog",
         "shortcut_directory",
@@ -109,7 +125,14 @@ def register(services):
     publish_module(
         "command_parser",
         "..core.commands.command_manager",
-        "CommandManager",
+        "detail",
+        "has_parameters",
+        "fallback_prompt",
+        "parse_input",
+        "resolve_token",
+        "parse_suffixed_name",
+        "parse_command_name",
+        "parse_active_params",
         "CommandNeedDegrade",
         "CommandParameter",
         "CommandType",
@@ -118,6 +141,10 @@ def register(services):
         "dialogue_engine", "..contracts.dialogue_engine", "ClassEngineFactory", "ENGINE_SLOT_UI", "EngineFactory"
     )
     publish_module("engine_registry", "..registries.engine_registry", "EngineRegistry", "create_engine_for_slot")
+    publish_module(
+        "projection", ".session_projection", "branch_preview", "from_record", "default_title",
+        "count_inputs", "contains_input", "accepts_snapshot", "merge",
+    )
     publish_module("message_merge", "..core.conversation.message_merge", "max_message_ts_ms", "merge_worker_messages")
     publish_module(
         "messages",

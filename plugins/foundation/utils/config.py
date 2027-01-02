@@ -1311,3 +1311,9 @@ def update_theme_options():
 
 # 注册解释器退出时关闭配置写入保护
 atexit.register(Settings._set_closing_down)
+
+
+def motion_override() -> bool:
+    """读取现有外观偏好，不触发设置初始化。"""
+    instance = Settings._instance
+    return instance is not None and bool(instance.ui_motion_always_on.value)

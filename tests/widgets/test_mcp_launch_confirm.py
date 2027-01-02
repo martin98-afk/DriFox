@@ -1,5 +1,6 @@
 """启动确认经 Qt 主线程显示，关闭与迟到的点击只影响对应请求。"""
 
+from tests.mcp_settings_harness import bind_connections
 import asyncio
 
 import pytest
@@ -99,7 +100,11 @@ def test_recovery_button_authorizes_or_opens_configured_page(qapp, qtbot, monkey
     manager = Mock()
     manager.enable_ephemeral.return_value = (True, [])
     card._get_servers = lambda: [config]
+    sources = Mock()
+    sources.get_mcp_servers = card._get_servers
+    monkeypatch.setattr("plugins.extension_host.services.settings_ui._manager", lambda: sources)
     card._get_mcp_manager = lambda: manager
+    bind_connections(card, manager)
     page = Mock()
     page.start_mcp_recovery = card.start_recovery
     registry = Mock()

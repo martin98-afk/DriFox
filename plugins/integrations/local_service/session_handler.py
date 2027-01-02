@@ -365,7 +365,10 @@ class APIHistoryManager:
 class APISessionHandler:
     """API 会话处理器：经会话服务驱动 ChatBackend（每条流一个独立嵌入式客户端）。"""
 
-    def __init__(self, widget_provider: Callable[[], Optional[Any]]):
+    def __init__(self, widget_provider: Callable[[], Optional[Any]], *, model_reader=None, workdir_reader=None):
+        # 兼容旧嵌入调用。桌面新入口只提供两个主线程读取操作，不向服务交付窗口。
+        self._model_reader = model_reader
+        self._workdir_reader = workdir_reader
         # widget_provider: 无参可调，返回当前活跃 MainWidget 或 None。
         # 每次调用实时查活跃窗口，避免绑死单实例（多 tab 下后建窗口静默覆盖先建窗口）。
         self._widget_provider = widget_provider
@@ -395,10 +398,13 @@ class APISessionHandler:
         """只在主线程查询当前窗口，避免向 HTTP 客户端透传自定义请求头等私有配置。"""
 
         def read():
-            widget = self._current_widget()
-            if widget is None:
-                return {}
-            cfg = widget._get_current_model_config() or {}
+            if self._model_reader is not None:
+                cfg = self._model_reader() or {}
+            else:
+                widget = self._current_widget()
+                if widget is None:
+                    return {}
+                cfg = widget._get_current_model_config() or {}
             fields = (
                 "provider", "provider_name", "config_id", "model", "模型名称", "温度", "最大令牌数",
                 "上下文窗口", "思考模式", "思考等级", "思考预算", "temperature", "max_tokens", "top_p",
@@ -427,10 +433,13 @@ class APISessionHandler:
         return self._get_api_history_manager()
 
     def _workdir(self) -> str:
-        widget = self._current_widget()
-        resources = getattr(widget, "_tool_resources", None) if widget is not None else None
         try:
-            workdir = resources.get_workdir() if resources is not None else ""
+            if self._workdir_reader is not None:
+                workdir = self._workdir_reader()
+            else:
+                widget = self._current_widget()
+                resources = getattr(widget, "_tool_resources", None) if widget is not None else None
+                workdir = resources.get_workdir() if resources is not None else ""
         except Exception:  # noqa: BLE001 - 工作目录读取失败按后端默认处理
             workdir = ""
         return str(workdir or "") or os.getcwd()

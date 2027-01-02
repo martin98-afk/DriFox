@@ -289,7 +289,7 @@ class TestSideEffectOnlyRow:
             "plugins.qt_frontend.widgets.cards.settings.plugin_components_card.estimate_component_tokens", lambda p, c: (0, 0, 0)
         )
         section = card._pool[_PLUGIN]
-        card._apply_state(section, (_PLUGIN, True, "", [_COMP]), None, pm)
+        card._apply_state(section, (_PLUGIN, True, "", [_COMP]), None, card._pm())
         row = _row(card)
         assert row._side_effect_only is True
         assert row.switch.isHidden()
@@ -302,7 +302,7 @@ class TestSideEffectOnlyRow:
             "plugins.qt_frontend.widgets.cards.settings.plugin_components_card.estimate_component_tokens", lambda p, c: (0, 0, 0)
         )
         section = card._pool[_PLUGIN]
-        card._apply_state(section, (_PLUGIN, True, "", [_COMP]), None, pm)
+        card._apply_state(section, (_PLUGIN, True, "", [_COMP]), None, card._pm())
         row = _row(card)
         assert row._side_effect_only is False
         assert not row.switch.isHidden()

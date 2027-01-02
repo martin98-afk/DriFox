@@ -43,6 +43,102 @@ from .shortcuts import (
 )
 
 
+def global_hotkey():
+    """Only a missing, not yet loaded command can use the shipped fallback."""
+    toggle = CommandManager.get_instance().get_command("toggle-window")
+    if toggle is not None:
+        return (toggle.shortcut or "").strip()
+    if commands_registered():
+        return ""
+    # 兜底：直接从系统文件读取
+    try:
+        cmd_path = Path(__file__).resolve().parents[3] / "system-commands" / "commands" / "toggle-window.md"
+        if not cmd_path.exists():
+            return ""
+        content = cmd_path.read_text(encoding="utf-8")
+        if not content.startswith("---"):
+            return ""
+        lines = content.splitlines()
+        close_idx = None
+        for i in range(1, len(lines)):
+            if lines[i].strip() == "---":
+                close_idx = i
+                break
+        if close_idx is None:
+            return ""
+        frontmatter = "\n".join(lines[1:close_idx])
+        meta = yaml.safe_load(frontmatter)
+        if not meta:
+            return ""
+        return (meta.get("shortcut", "") or "").strip()
+    except Exception:
+        return ""
+
+
+def shortcut_plan():
+    """Snapshot once so a UI replay never iterates a live command map."""
+    bindings, owners = [], {}
+    for row in command_directory():
+        key = row.get("shortcut")
+        if key:
+            bindings.append((row["name"], key))
+            owners.setdefault(key.lower(), []).append(row["name"])
+    return bindings, {key: sorted(names) for key, names in owners.items() if len(names) > 1}
+
+
+def register_card(name, description):
+    manager = CommandManager.get_instance()
+    if not manager.has_command(name):
+        manager.register(name=name, command_type=CommandType.FUNCTION, description=description)
+
+
+def command_origin(name, owner):
+    command = CommandManager.get_instance().get_command(name)
+    if command is None:
+        return "missing"
+    return "same" if owner and command.source == f"plugin:{owner}" else "external"
+
+
+def resolve_binding(name, owner, mapping):
+    """Prefer an explicit binding, then migrate a namespaced key, then use same-owner defaults."""
+    if name in mapping:
+        return mapping[name], True
+    legacy = f"{owner}:{name}"
+    if owner and ":" not in name and legacy in mapping:
+        key = mapping[legacy]
+        update_ui_command_shortcuts({name: key, legacy: None}, migrating=True)
+        return key, True
+    existing = CommandManager.get_instance().get_command(name)
+    if owner and existing and existing.source == f"plugin:{owner}":
+        return existing.shortcut, False
+    return "", False
+
+
+def bind_ui_command(name, description, owner, override, applied, mapping):
+    """Return ownership and whether the desktop needs to recreate its shortcuts."""
+    manager = CommandManager.get_instance()
+    existing = manager.get_command(name)
+    if existing is not None and not applied and not override:
+        if not owner or existing.source != f"plugin:{owner}":
+            return "external", False
+        key, _ = resolve_binding(name, owner, mapping)
+        changed = existing.shortcut != key
+        if changed:
+            existing.shortcut = key
+        return "shared", changed
+    key, explicit = resolve_binding(name, owner, mapping)
+    if existing is None or key or explicit:
+        manager.register(name=name, command_type=CommandType.FUNCTION, description=description,
+                         shortcut=key, source=f"plugin:{owner}" if owner else "")
+    return "owned", bool(key or explicit)
+
+
+def unbind_ui_command(name, owner):
+    manager = CommandManager.get_instance()
+    manager.unregister_typed(name, CommandType.FUNCTION, source=f"plugin:{owner}" if owner else "")
+    FunctionCommandHandlers._handlers.pop(name, None)
+
+
 def command_directory():
     """Only display records, including distinct commands with the same name."""
     return CommandManager.get_instance().get_all_commands()

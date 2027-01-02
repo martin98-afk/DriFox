@@ -6,25 +6,22 @@ import time
 from PyQt5 import sip
 from PyQt5.QtCore import QBuffer, QIODevice, Qt, QTimer, pyqtSignal
 
-from ....dependencies import sync
-from ....dependencies import repository
+from ....dependencies import personal_sync, secret_preferences
 from ....dependencies import base_settings
 from .web_settings_page import SettingsWebPage
 
 
 class PersonalInfoPage(SettingsWebPage):
-    _connection_done = pyqtSignal(object, str)
     _progress = pyqtSignal(str)
     _usage_ready = pyqtSignal(object)
 
     def __init__(self, parent=None):
         self.cfg = base_settings()
-        self.service = sync()
         self._cancel = None
         self._message = ""
         self._last_sync = ""
         self.secret_mode_card = None
-        self._logins = {name: repository.login_available(name) for name in ("Gitee", "GitHub")}
+        self._logins = personal_sync.login_options()
         self._avatar_key = None
         self._avatar_url = ""
         self._token_usage = None
@@ -43,14 +40,11 @@ class PersonalInfoPage(SettingsWebPage):
                      "secretPassword": self._on_secret_password, "secretForget": self._on_forget_secret_password},
             parent=parent,
         )
-        self._connection_done.connect(self._finish_connect)
         self._progress.connect(self._notify)
         self._usage_ready.connect(self._on_usage_ready)
         self.cfg.secret_mode.valueChanged.connect(self._refresh)
         self.cfg.secret_kdf_salt.valueChanged.connect(self._refresh)
-        self.service.stateChanged.connect(self._refresh)
-        self.service.profileChanged.connect(self._refresh)
-        self.service.syncDone.connect(self._show_result)
+        self.destroyed.connect(personal_sync.subscribe(changed=self._refresh, done=self._show_result))
         for item in (self.cfg.llm_saved_providers,
                      self.cfg.personal_cloud_connected, self.cfg.personal_nickname, self.cfg.personal_cloud_auto):
             item.valueChanged.connect(self._refresh)
@@ -59,12 +53,13 @@ class PersonalInfoPage(SettingsWebPage):
         self.secret_mode_card = card
         self._refresh()
 
-    def _secret_key_status(self):
-        mode = str(self.cfg.secret_mode.value or "keyring")
-        locked = bool(self.cfg.secrets_locked)
-        has_password = bool(self.cfg._secret_password or self.cfg._cipher_backup)
-        local_keys = self._provider_key_count()
-        ciphertexts = len(getattr(self.cfg, "_cipher_backup", {}))
+    @staticmethod
+    def _secret_key_status(profile):
+        mode = profile["secretMode"]
+        locked = profile["secretsLocked"]
+        has_password = profile["hasSecretPassword"]
+        local_keys = profile["secretKeyCount"]
+        ciphertexts = profile["cipherCount"]
         if locked:
             status = "密钥已锁定，请输入密码解锁"
         elif mode == "none":
@@ -102,17 +97,9 @@ class PersonalInfoPage(SettingsWebPage):
             card._on_forget_remembered()
             self._refresh()
 
-    def _provider_key_count(self):
-        try:
-            return sum(bool(info.get("API_KEY")) for info in self.cfg.llm_saved_providers.value.values()
-                       if isinstance(info, dict))
-        except Exception:
-            return 0
-
     def _values(self):
-        connected = bool(self.cfg.personal_cloud_connected.value)
-        account = self.service.profile if connected else None
-        avatar = self.service.avatar if account else None
+        profile = personal_sync.profile()
+        avatar = profile.pop("avatar")
         key = avatar if isinstance(avatar, bytes) else avatar.cacheKey() if avatar else None
         if key != self._avatar_key:
             self._avatar_key = key
@@ -126,25 +113,14 @@ class PersonalInfoPage(SettingsWebPage):
                 if thumb.save(buf, "PNG"):
                     self._avatar_url = "data:image/png;base64," + bytes(buf.data().toBase64()).decode("ascii")
 
-        try:
-            count = len(repository.sync_providers(self.cfg.llm_saved_providers.value))
-        except repository.SyncError:
-            count = "重名，请检查"
-
         self._kick_token_usage()
+        if profile["providerCount"] is None:
+            profile["providerCount"] = "重名，请检查"
         return {"profile": {
-            "logins": self._logins,
-            "secretMode": self.cfg.secret_mode.value,
-            "secretsLocked": bool(self.cfg.secrets_locked),
-            "hasSecretPassword": bool(self.cfg._secret_password or self.cfg._cipher_backup),
-            "secretKeyCount": self._provider_key_count(),
-            "providerCount": count,
-            "encryption": self._secret_key_status(),
-            "nickname": str(self.cfg.personal_nickname.value or ""), "avatar": self._avatar_url,
-            "login": account.login if account else "", "provider": account.provider if account else "",
-            "connected": connected, "auto": bool(self.cfg.personal_cloud_auto.value),
+            **profile, "logins": self._logins, "avatar": self._avatar_url,
+            "encryption": self._secret_key_status(profile),
             "authorizing": self._cancel is not None, "cancelling": bool(self._cancel and self._cancel.is_set()),
-            "status": self.service._state, "message": self._message,
+            "message": self._message,
             "lastSync": self._last_sync,
             "tokenUsage": self._token_usage, "usageLoading": self._usage_loading,
         }}
@@ -203,9 +179,8 @@ class PersonalInfoPage(SettingsWebPage):
                 self._last_sync = time.strftime("%H:%M")
             self._notify(message)
             if (ok and self.cfg.secrets_locked and self.isVisible() and self.secret_mode_card is not None
-                    and not self.cfg._unlock_prompt_claimed):
+                    and secret_preferences.claim_unlock_prompt()):
                 # 个人页可能是首次启动时唯一的界面，不能依赖创建聊天标签后才弹窗。
-                self.cfg._unlock_prompt_claimed = True
                 QTimer.singleShot(0, self._prompt_unlock)
 
     def _prompt_unlock(self):
@@ -213,19 +188,15 @@ class PersonalInfoPage(SettingsWebPage):
             self._on_secret_password()
 
     def _save_nickname(self, text):
-        self.cfg.set(self.cfg.personal_nickname, text.strip()[:40], save=True)
+        personal_sync.save_nickname(text)
         self._refresh()  # 昵称在封面直接回显，不覆盖云同步结果。
 
     def _toggle_auto(self, value):
-        enabled = value == "true"
-        self.cfg.set(self.cfg.personal_cloud_auto, enabled, save=True)
-        self.service.set_auto(enabled)
+        personal_sync.set_auto(value == "true")
         self._refresh()
 
     def _sync(self):
-        if self.cfg.personal_cloud_connected.value:
-            self.service.request_sync()
-        else:
+        if not personal_sync.request_sync():
             names = " 或 ".join(name for name, ready in self._logins.items() if ready)
             self._notify(f"请先选择 {names} 登录，授权后会自动开始首次同步。" if names else "当前版本尚未启用浏览器授权。")
 
@@ -235,44 +206,21 @@ class PersonalInfoPage(SettingsWebPage):
             self._notify("正在取消登录…")
 
     def _disconnect(self):
-        if self.cfg.personal_cloud_connected.value:
-            self.service.disconnect_account()
-            if not self.cfg.personal_cloud_connected.value:
-                self._last_sync = ""
-                self._notify("已断开，本地和远端配置均保留。")
+        if personal_sync.disconnect():
+            self._last_sync = ""
+            self._notify("已断开，本地和远端配置均保留。")
 
     def _login(self, provider):
-        from ....dependencies import secret_store
-
         if self._cancel or self.cfg.personal_cloud_connected.value:
             return
-        if not self._logins.get(provider):
-            self._notify(f"当前版本尚未启用 {provider} 浏览器授权。")
-            return
-        if not secret_store.SecretStore().available:
-            self._notify("系统凭据库不可用，未开始授权。")
-            return
         self._cancel = cancel = threading.Event()
+        self.destroyed.connect(cancel.set)
         self._notify(f"正在准备 {provider} 登录…")
 
-        def work():
-            account, error = None, ""
-            try:
-                account = repository.authorize(provider, cancel, self._progress.emit)
-            except repository.SyncError as exc:
-                error = str(exc)
-            except Exception:
-                error = f"{provider} 授权未完成，请检查网络和仓库权限。"
-            if not sip.isdeleted(self):
-                self._connection_done.emit(account, error)
+        def finished(message):
+            if not sip.isdeleted(self) and self._cancel is cancel:
+                self.destroyed.disconnect(cancel.set)
+                self._cancel = None
+                self._notify(message)
 
-        threading.Thread(target=work, name="AccountOAuth", daemon=True).start()
-
-    def _finish_connect(self, account, error):
-        cancelled = not self._cancel or self._cancel.is_set()
-        self._cancel = None
-        if cancelled:
-            error = "已取消登录。"
-        elif account and not self.service.connect_account(account):
-            error = "无法保存凭据或其他窗口正在同步。"
-        self._notify(error or "已登录。")
+        personal_sync.login(provider, cancel, self._progress.emit, finished)

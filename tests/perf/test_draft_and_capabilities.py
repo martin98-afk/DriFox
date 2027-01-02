@@ -135,7 +135,7 @@ def test_remove_one_of_many(qtbot, qapp, tmp_path):
 
 
 def test_skill_inventory(tmp_path):
-    from plugins.qt_frontend.widgets.cards.settings.list_setting_card import _parse_skill_dir
+    from plugins.extension_host.services.skill_inventory import _parse_skill_dir
     from tools.eol_guard import write_text_keep_eol
 
     folders = [tmp_path / f"demo-{i}" for i in range(240)]

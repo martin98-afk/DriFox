@@ -176,8 +176,7 @@ class WorkspaceSelector(QComboBox):
         """沿用会话的隔离规则，临时对话和独立工作树不带入其他目录。"""
         if not root:
             return []
-        memory = getattr(backend, "memory_manager", None)
-        extra = getattr(memory, "additional_workspaces", None)
+        extra = getattr(backend, "workspace_extras", None)
         if not project or not callable(extra) or getattr(host, "_is_temp_scope", False):
             return [root]
         paths = extra(project, root)

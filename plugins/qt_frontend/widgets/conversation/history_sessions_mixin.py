@@ -15,7 +15,7 @@ from ...dependencies import (
     base_state,
     base_tokens,
     builtin_commands,
-    chat_session,
+    session_projection,
     engine_messages,
     history_edits,
 )
@@ -56,7 +56,6 @@ from .session_support import (
 from .team_state import _mw_team_current_session_id
 from .window_host import ConversationHost
 
-ChatSession = chat_session.ChatSession
 
 
 def _restore_after_failed_switch(host, exc):
@@ -68,33 +67,6 @@ def _restore_after_failed_switch(host, exc):
         host._display_current_session()
         host._resume_session_stream_ui(active.session_id)
     InfoBar.warning("无法打开会话", "请刷新历史列表后重试。", parent=host.window())
-
-
-def _fill_missing_providers(host, session):
-    """关窗时只扫增量，旧数据中同一模型只查一次，无法消歧则留空。"""
-    from ...dependencies import model_selection
-
-    messages = session.messages
-    cursor = getattr(session, "_provider_backfill_upto", 0)
-    resolved = {}
-    for i in range(cursor if cursor <= len(messages) else 0, len(messages)):
-        msg = messages[i]
-        if msg.get("role") != "assistant" or msg.get("provider_name") or not (model := msg.get("model_name")):
-            continue
-        if not isinstance(model, str) or not host._valid_configs:
-            continue
-        if model not in resolved:
-            cid = host._current_provider_name
-            target = model_selection.history_target(host._valid_configs, model, preferred=cid)
-            if target:
-                key = target[0]
-                info = host._valid_configs[key]
-                resolved[model] = info.get("display_name") or (key if key == cid else info.get("provider_name") or key)
-            else:
-                resolved[model] = None
-        if display := resolved[model]:
-            msg["provider_name"] = display
-    session._provider_backfill_upto = len(messages)
 
 
 def _save_local_session(host, session, *, closing: bool) -> bool:
@@ -111,38 +83,21 @@ def _save_local_session(host, session, *, closing: bool) -> bool:
     worktree = getattr(host, "_last_known_worktree", None) if closing else None
     if worktree is None:
         worktree = host._get_current_worktree_path()
-    messages = session.messages if closing else list(session.messages)
-    common = {
-        "compaction_state": getattr(session, "compaction_state", {}),
-        "compaction_cache": getattr(session, "compaction_cache", {}),
-        "system_prompt": getattr(session, "system_prompt", "") or "",
-        "metadata": host._persistable_session_metadata(session),
-        "worktree_path": worktree or "",
-        **host._team_kwargs_for_session(session),
-        **host._api_usage_kwargs(session),
-    }
-    pin = (
-        not closing and getattr(session, "pin_on_first_save", False) is True and not getattr(session, "is_temp", False)
-    )
-    if sid is not None and history.update_session_by_id(sid, messages, **common):
-        # 标题生成可能先创建历史，仍要向同一条记录补写置顶位。
-        if pin and not history.set_session_pinned(sid, True):
-            raise RuntimeError("新会话置顶失败")
-    else:
-        initial = {}
-        edited = getattr(session, "user_edited_title", False)
-        if not closing or edited:
-            initial["title"] = getattr(session, "topic_summary", "") or ""
-        if edited:
-            initial["user_edited_title"] = True
-        if pin:
-            initial["pinned"] = True
-        project = host._resolve_session_project_fallback(sid, host._current_project, session=session)
-        if history.save_session(messages, session_id=sid, project=project, **initial, **common) is False:
-            # 归档中或内容已释放，存储端会拒绝写入。保留脏标记与首次置顶请求。
-            return False
-    if pin:
-        session.pin_on_first_save = False
+    providers = None
+    if closing:
+        from ...dependencies import model_selection
+
+        fields = ("模型名称", "模型列表", "display_name", "provider_name")
+        catalog = {
+            key: {field: info.get(field) for field in fields}
+            for key, info in (_mw_attr(host, "_valid_configs") or {}).items()
+        }
+        providers = (catalog, _mw_attr(host, "_current_provider_name"), model_selection.history_target)
+    if not history_edits(
+        "save_local", history, session, current_project=host._current_project, worktree=worktree,
+        team=host._team_kwargs_for_session(session), closing=closing, providers=providers,
+    ):
+        return False
     host._session_dirty = False
     return True
 
@@ -724,9 +679,7 @@ class HistorySessionMixin(ConversationHost):
         # 会话级角色同步（引擎已就绪）：团队会话按会话 metadata.agent；
         # 普通会话消费引擎未就绪期的暂存切换（_pending_agent_switch）。
         try:
-            from ...dependencies import tools_team_members
-
-            _sess_agent = tools_team_members.session_agent(session)
+            _sess_agent = history_edits("team_identity_view", session)["agent"]
         except Exception:  # noqa: BLE001
             _sess_agent = ""
         try:
@@ -1191,11 +1144,9 @@ class HistorySessionMixin(ConversationHost):
                 manager._drop_session_workspace_state(sid)
 
     def _discard_session_requests(self, sid: str) -> None:
-        from ...dependencies import action_queue
+        from ...dependencies import window_actions
 
-        action_queue.get_action_queue().clear_for_session(
-            self._window_id, sid, include_unbound=sid == self._current_session_id
-        )
+        window_actions.discard(self._window_id, sid, self._current_session_id)
         self._pending_message_queue = [e for e in self._pending_message_queue if e.get("session_id") != sid]
         self._refresh_queue_card()
 
@@ -1539,7 +1490,6 @@ class HistorySessionMixin(ConversationHost):
           metadata 团队身份（引擎角色/工具上下文用）+ 补登记 TeamManager 成员
         - 普通会话 → 清空投影标记与会话团队身份
         """
-        from ...dependencies import teams, tools_team_members
 
         sid = str((session_record.get("session_id") or "").strip() or _mw_team_current_session_id(self) or "")
         session_obj = None
@@ -1554,43 +1504,16 @@ class HistorySessionMixin(ConversationHost):
         except Exception:  # noqa: BLE001
             session_obj = None
 
-        record_run_id = (session_record.get("team_run_id") or "").strip()
-        if record_run_id:
-            self._team_run_id = record_run_id
-            self._team_name = (session_record.get("team_name") or "").strip()
-            self._team_agent_name = (session_record.get("agent_name") or "").strip()
-            # 会话 metadata 团队身份（引擎角色 / 工具上下文按会话解析）
-            if session_obj is not None:
-                try:
-                    tools_team_members.set_session_team_meta(
-                        session_obj,
-                        run_id=record_run_id,
-                        name=self._team_name,
-                        agent=self._team_agent_name,
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
-            # 补登记成员（恢复/打开历史团队会话 = 回到团队上下文；成员 id = session_id）
+        identity = history_edits(
+            "restore_team_identity", session_obj, sid, session_record, self.__dict__.get("history_manager")
+        )
+        if identity:
+            self._team_run_id = identity["run_id"]
+            self._team_name = identity["name"]
+            self._team_agent_name = identity["agent"]
+            if identity["registered"]:
+                self._sync_active_windows_to_team_manager()
             if sid and self._team_agent_name:
-                tm = teams()
-                _existing = None
-                try:
-                    for _m in tm.get_members() or []:
-                        if _m.get("window_id") == sid:
-                            _existing = _m
-                            break
-                except Exception:  # noqa: BLE001
-                    _existing = None
-                if _existing is None or _existing.get("agent_name") != self._team_agent_name:
-                    tm.join_team(
-                        window_id=sid,
-                        agent_name=self._team_agent_name,
-                        run_id=self._team_run_id,
-                        team_label=self._team_name,
-                    )
-                    self._sync_active_windows_to_team_manager()
-                elif not _existing.get("run_id"):
-                    tm.update_member_team(sid, self._team_run_id, self._team_name)
                 # 🛡️ 权限/角色对齐（幂等）
                 _ctrl = self.__dict__.get("_tool_permission_controller")
                 try:
@@ -1609,12 +1532,6 @@ class HistorySessionMixin(ConversationHost):
                 self._restore_normal_session_context()
             else:
                 self._restore_normal_session_context(projected_agent=projected_agent)
-            if session_obj is not None:
-                try:
-                    if (getattr(session_obj, "metadata", None) or {}).get("team"):
-                        tools_team_members.set_session_team_meta(session_obj, run_id="")
-                except Exception:  # noqa: BLE001
-                    pass
 
     def _ensure_team_session_start_hooks(self, session=None) -> bool:
         if self._is_destroyed or not self._team_run_id:
@@ -1924,26 +1841,9 @@ class HistorySessionMixin(ConversationHost):
             session_id = getattr(session, "session_id", "") if session else ""
             team_agent = getattr(self, "_team_agent_name", "") or ""
             window_id = getattr(self, "_window_id", "") or ""
-            # 每个 role 只解析一次（解析链内部有会话级缓存，这里再省一次 dict 构造）
-            cache: Dict[str, Any] = {}
-            for msg in messages:
-                if not isinstance(msg, dict) or msg.get("_identity"):
-                    continue
-                role = msg.get("role")
-                if role not in ("user", "assistant"):
-                    continue
-                # 团队任务邮件：发送者是成员而非用户，按其名落快照
-                sender = identities.team_mail_sender(msg)
-                if sender:
-                    msg["_identity"] = {"name": sender}
-                    continue
-                if role not in cache:
-                    cache[role] = identities.resolve_identity(
-                        role, session_id=session_id, team_agent=team_agent, window_id=window_id
-                    )
-                data = cache[role].to_dict()
-                if data:
-                    msg["_identity"] = data
+            identities.stamp_missing(
+                messages, session_id=session_id, team_agent=team_agent, window_id=window_id
+            )
         except Exception as e:
             logger.debug(f"[Identity] 身份快照补写跳过: {e}")
 
@@ -2444,9 +2344,7 @@ class HistorySessionMixin(ConversationHost):
             # 切过来会残留成员角色/权限（普通会话恢复用户权限与默认智能体）
             _fb_rec = {"session_id": session_id}
             try:
-                from ...dependencies import tools_team_members
-
-                _fb_meta = tools_team_members.session_team_meta(session)
+                _fb_meta = history_edits("team_identity_view", session)["team"]
                 if _fb_meta:
                     _fb_rec.update(
                         team_run_id=_fb_meta.get("run_id", ""),
@@ -2464,7 +2362,7 @@ class HistorySessionMixin(ConversationHost):
         self,
         session_id: str,
         current_project: str,
-        session: Optional["ChatSession"] = None,
+        session: Optional[Any] = None,
     ) -> str:
         """解析会话的项目归属兜底值：优先沿用已有归属，避免被默认项目覆盖。
 
@@ -2498,26 +2396,10 @@ class HistorySessionMixin(ConversationHost):
         return history_edits("usage", session)
 
     def _session_has_history_to_save(self, session) -> bool:
-        if not session:
-            return False
-        if getattr(session, "_has_user_message_cached", False) and session.messages:
-            return True
-        # Codex 风格 mailbox 投递是会话数据的一部分，即使当前会话还没有
-        # 真实用户轮次也必须保留 delivery，后续元数据/团队状态变更才能继续落库。
-        if any(
-            isinstance(message, dict) and message.get("_hook_injected") is True and message.get("_delivery_id")
-            for message in session.messages
-        ):
-            return True
-        if is_session_empty(session):
-            if getattr(session, "_empty_history_cleanup_pending", False):
-                self._discard_empty_session_history(session)
-            return False
-        session._empty_history_cleanup_pending = False
-        if any(map(engine_messages.counts_as_session_input, session.messages)):
-            session._has_user_message_cached = True
-            return True
-        return bool((getattr(session, "metadata", None) or {}).get("_ephemeral_session"))
+        decision = history_edits("save_decision", session)
+        if decision == "discard":
+            self._discard_empty_session_history(session)
+        return decision == "save"
 
     def _save_current_session_to_history(self):
         session = self.session_manager.get_current_session()
@@ -2540,31 +2422,7 @@ class HistorySessionMixin(ConversationHost):
 
     @staticmethod
     def _merge_record_metadata_into_session(session, session_record) -> None:
-        """把历史记录里最新的 metadata 合并进会话对象（模型选择以记录为准）。
-
-        runner 运行中 ``resolve_session_for_runner`` 返回旧会话对象，其 metadata
-        可能落后于 DB（用户后来选的模型）；不合并则恢复/补 hook 落盘会用旧
-        metadata 覆盖记录，表现为团队会话恢复后各成员模型选择丢失。
-        """
-        if session is None or not isinstance(session_record, dict):
-            return
-        db_meta = session_record.get("metadata")
-        if not isinstance(db_meta, dict):
-            return
-        cur = getattr(session, "metadata", None)
-        if not isinstance(cur, dict):
-            cur = {}
-            session.metadata = cur
-        # 活动 runner 可能仍持有旧选择。历史中已移除覆盖时也要恢复为跟随全局。
-        if cur is not db_meta:
-            from ...dependencies import agent_runtimes
-
-            agent_runtimes.inherit(cur, agent_runtimes.session_choice(db_meta), replace=True)
-        for key, value in db_meta.items():
-            if key == "model" and isinstance(value, dict) and str(value.get("model_name") or ""):
-                cur["model"] = dict(value)
-            elif key not in cur:
-                cur[key] = value
+        history_edits("merge_metadata", session, session_record)
 
     def _persist_authority(self, session, *, mode="save", worktree=None):
         backend = _mw_attr(self, "backend")
@@ -2602,25 +2460,11 @@ class HistorySessionMixin(ConversationHost):
         🛡️ R7 修复：team 邮件（_hook_event="TeamMail"）视为真实用户消息
         → worker 截断后新旧消息识别不再错位（mail 计入比对基数）
         """
-        return sum(map(engine_messages.counts_as_session_input, messages))
+        return session_projection.count_inputs(messages)
 
     @staticmethod
     def _contains_user_text(messages: List[Dict], text: str) -> bool:
-        """检查消息列表中是否包含指定文本的用户消息（用于文本指纹比对）
-
-        🛡️ R7 修复：team 邮件（_hook_event="TeamMail"）参与文本指纹比对
-        """
-        for msg in messages:
-            if not engine_messages.counts_as_session_input(msg):
-                continue
-            content = msg.get("content", "")
-            if isinstance(content, str) and content == text:
-                return True
-            if isinstance(content, list):
-                for part in content:
-                    if isinstance(part, dict) and part.get("type") == "text" and part.get("text") == text:
-                        return True
-        return False
+        return session_projection.contains_input(messages, text)
 
     def _get_team_members_snapshot_json(self, run_id: str = "") -> str:
         """获取团队成员快照 JSON 字符串（供会话落库，F3 第 2 层）。
@@ -2642,9 +2486,7 @@ class HistorySessionMixin(ConversationHost):
 
     def _team_kwargs_for_session(self, session) -> Dict:
         """窗口标记仅供显示，保存只认会话自身的团队身份。"""
-        from ...dependencies import tools_team_members
-
-        meta = tools_team_members.session_team_meta(session)
+        meta = history_edits("team_identity_view", session)["team"]
         if not meta:
             return {}
         return {
@@ -2672,22 +2514,15 @@ class HistorySessionMixin(ConversationHost):
             return None
 
         if self._persist_authority(session, worktree=_mw_attr(self, "_last_known_worktree")) is None:
-            _fill_missing_providers(self, session)
             if not _save_local_session(self, session, closing=True):
                 return None
 
         # 关窗只返回本次交给后台的会话 ID，退出则同步写完再取标题。
-        if flush_mode == "async":
-            flushed_id = self.history_manager.flush_pending_async()
-            self._notify_history_data_changed()
-            return flushed_id
-        self.history_manager.flush()
+        result = history_edits(
+            "flush_history", self.history_manager, self._current_session_id, asynchronous=flush_mode == "async"
+        )
         self._notify_history_data_changed()
-        if self._current_session_id:
-            idx = self.history_manager.find_index_by_session_id(self._current_session_id)
-            if idx is not None:
-                return self.history_manager.get_current_title(idx)
-        return None
+        return result
 
     # ── 会话写回（插件长任务结果并入当前会话）────────────────
 

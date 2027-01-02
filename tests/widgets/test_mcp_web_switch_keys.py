@@ -12,6 +12,7 @@
 修复：行开关 key 统一为 ``mcp_on:{name}``，与 values/writer 对齐。
 """
 
+from tests.mcp_settings_harness import bind_connections
 import sys
 from unittest.mock import MagicMock
 
@@ -93,19 +94,50 @@ def test_mode_round_trip_without_starting_or_rewriting_credentials(tmp_path, mon
     monkeypatch.setattr(pm, "_trigger_plugin_changed_hook", MagicMock())
     bridge = _McpListBridge.__new__(_McpListBridge)
     bridge.cfg = MagicMock()
-    bridge._get_pm = lambda: pm
+    monkeypatch.setattr("plugins.extension_host.services.mcp_settings._manager", lambda: pm)
     bridge._get_servers = pm.get_mcp_servers
-    bridge._hot_connect = MagicMock()
-    bridge._hot_disconnect = MagicMock()
+    clients = bind_connections(bridge, update=pm.update_mcp_server)
     bridge._refresh_status_dots = MagicMock()
     bridge._update_mcp_token_count = MagicMock()
     for mode in ("auto", "off", "always"):
-        bridge._pending_server_switches = {"wiki": mode}
+        bridge._pending_server_switches = {"wiki": (mode, str(path))}
         bridge._do_debounced_switch()
         assert bridge._connection_mode(pm.get_mcp_servers()[0]) == mode
         if mode != "always":
-            bridge._hot_connect.assert_not_called()
+            clients.connect_server_background.assert_not_called()
         saved = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]["wiki"]
         assert saved == {**original, "enabled": mode == "always", "onDemand": mode == "auto"}
-    bridge._hot_connect.assert_called_once()
-    assert bridge._hot_disconnect.call_count == 2
+    clients.connect_server_background.assert_called_once()
+    assert clients.disconnect_server_background.call_count == 2
+
+
+
+def test_source_changed_before_commit_cannot_retarget_another_server(monkeypatch):
+    from plugins.extension_host.services import mcp_settings
+
+    pm = MagicMock()
+    pm.get_mcp_servers.return_value = [{"name": "same", "_source": "/plugin/.mcp.json"}]
+    monkeypatch.setattr(mcp_settings, "_manager", lambda: pm)
+    old = "/user-custom/.mcp.json"
+    assert mcp_settings.apply_modes({"same": ("always", old)}, global_on=True) == [("same", "failed")]
+    assert not mcp_settings.remove_user_server("same", old)
+    assert mcp_settings.save_editor("same", "/plugin/.mcp.json", {"name": "same", "_source": old})
+    pm.update_mcp_server.assert_not_called()
+    pm.remove_mcp_server.assert_not_called()
+
+
+def test_web_projection_omits_secrets_and_unedited_empty_value(monkeypatch):
+    from plugins.tool_backend.toolkit import mcp_tools
+    from plugins.qt_frontend.widgets.cards.settings.mcp_setting_card import MCPServerRow
+
+    card, bridge = _make_card()
+    fake = MagicMock()
+    fake.get_credential.return_value = "sensitive"
+    monkeypatch.setattr(mcp_tools, "get_credential", fake.get_credential)
+    for config in ({"command": "node", "args": ["sensitive"]}, {"type": "http", "url": "http://u:sensitive@localhost"}):
+        data = dict(config, name="demo", credential={"label": "Key"}, _source="/owner/.mcp.json")
+        item = card._mcp_item(data, True, {}, MCPServerRow)
+        assert "sensitive" not in str(item) and "value" not in item["cred"]
+    fake.get_credential.assert_not_called()
+    card._write_mcp_value("mcp_cred:demo", "")
+    bridge._write_credential.assert_not_called()

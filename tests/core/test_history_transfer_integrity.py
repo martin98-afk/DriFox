@@ -568,7 +568,9 @@ def test_summary_warns_on_partial_import(monkeypatch):
         failed=["b.json"],
         skipped_files={"达到 50 MiB 上限": 2},
     )
-    view = SimpleNamespace(history_manager=SimpleNamespace(import_project_archive=lambda _: result))
+    manager = HistoryManager.__new__(HistoryManager)
+    manager.import_project_archive = lambda _: result
+    view = SimpleNamespace(history_manager=manager)
     warning = Mock()
     monkeypatch.setattr(ui.InfoBar, "warning", warning)
     monkeypatch.setattr(ui.TabManagerWindow, "get_instance", lambda: view)
@@ -589,7 +591,8 @@ def test_export_thread_delivers_skipped_file_counts(env, monkeypatch):
     monkeypatch.setattr(manager, "_collect_git_info", lambda _: {"root": str(root)})
     monkeypatch.setattr(manager, "_add_git_files_to_zip", lambda *_: (0, {"读取失败": 2}))
     path = str(root / "demo.drifox_project")
-    worker = ui._ProjectExportThread(manager, "默认项目", str(root), path)
+    monkeypatch.setattr(manager, "project_root_dirs", lambda names: {"默认项目": str(root)})
+    worker = ui._ProjectExportThread(manager, "默认项目", path)
     results = []
     worker.exportDone.connect(lambda *args: results.append(args))
     worker.run()
@@ -743,3 +746,59 @@ def test_history_archive_scope_and_confirmation_version(env):
     assert history_edits("history_delete_archive", str(path), current)
     assert not path.exists()
     assert not history_edits("history_delete_archive", str(path), current)
+
+
+def test_project_bundle_restores_only_exact_binding(env, monkeypatch):
+    from plugins.storage_backend.utils import project_transfer
+
+    manager, _, root = env
+    project = "甲" * 40 + "乙"
+    stage = root / "stage"
+    stage.mkdir()
+    (stage / "note").write_bytes(b"new")
+    target = root / "bound"
+    target.mkdir()
+    payload = dict(project_name=project, session_count=1, extract_dir=str(stage), original_root=str(target))
+    monkeypatch.setattr(manager, "import_project_archive", lambda _: payload)
+    monkeypatch.setattr(manager, "project_root_dirs", lambda names: {names[0]: str(target)})
+    result = manager.import_project_bundle("selected")
+    assert result["project"] == project and result["restored"]["original"]
+    assert (target / "note").read_bytes() == b"new"
+    assert "extract_dir" not in result
+
+    def fail(*args):
+        raise OSError("busy")
+
+    monkeypatch.setattr(project_transfer, "restore_files", fail)
+    result = manager.import_project_bundle("selected")
+    assert result["status"] == "partial" and result["imported"] == 1
+    assert result["issues"]["staged"] == str(stage)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_project_url_thread_owns_only_download(tmp_path, monkeypatch, fail):
+    from plugins.qt_frontend.widgets.conversation import project_mixin as ui
+    from plugins.storage_backend.utils import project_transfer
+
+    owned = tmp_path / "download"
+    owned.write_bytes(b"local")
+    selected = tmp_path / "selected"
+    selected.write_bytes(b"user")
+    monkeypatch.setattr(project_transfer, "download", lambda url: owned)
+    events = []
+
+    def consume(path):
+        assert path == str(owned) and owned.is_file()
+        if fail:
+            raise RuntimeError("busy")
+        return {"status": "complete", "project": "demo"}
+
+    from types import SimpleNamespace
+    from plugins.session_storage import connection
+
+    monkeypatch.setattr(connection, "history", lambda: SimpleNamespace(import_project_bundle=consume))
+    worker = ui._ProjectUrlImportThread("https://example.invalid")
+    worker.completed.connect(lambda result, error: events.append((result, error)))
+    worker.run()
+    assert not owned.exists() and selected.read_bytes() == b"user"
+    assert events == ([(None, "busy")] if fail else [({"status": "complete", "project": "demo"}, "")])

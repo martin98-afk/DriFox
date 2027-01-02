@@ -73,6 +73,7 @@
     },
     "registration_port": "storage.implementation.register",
     "uses": [
+      "storage.attachments",
       "storage.image_utils",
       "storage.databases",
       "storage.history_manager",
