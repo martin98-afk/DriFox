@@ -1716,7 +1716,7 @@ class ProjectMixin(ConversationHost):
             workdir = receipt["workdir"]
             view._current_workdir[project] = workdir
             view._last_synced_wd_key = (project, workdir)
-            if receipt["changed"]:
+            if receipt["changed"] or workdir != hint:
                 view._rerender_welcome_card()
             view._update_branch(workspace_roots=receipt["workspace_roots"])
             view._push_workbench_project(project, workdir)
@@ -1743,6 +1743,7 @@ class ProjectMixin(ConversationHost):
         # 之后走公共尾部（set_workdir + 欢迎卡/分支标签/插件联动刷新）
         if self.__dict__.get("_is_temp_scope", False):
             workdir = self._ensure_temp_page_workdir()
+            self._projected_temp_workdir = workdir or ""
         else:
             # 实例缓存优先（多窗口隔离的关键：保持自身选择，不受其他窗口 DB 写入影响）
             workdir = self._current_workdir.get(project)

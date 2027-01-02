@@ -830,34 +830,38 @@ class OpenAIChatToolWindow(
         self.backend.initialize(workdir=initial_workdir, prepare_attachments=self._prepare_background_attachments)
         # ── 批4：backend 延迟创建迁移至队列（N16-N19）+ 前置保护任务（4-0a/N21）──
         q = self._deferred_queue
+
+        def prepare(name):
+            self._safe_timer_call(lambda: self.backend.prepare_startup_async(name))
+
         q.register(
             "create_memory_manager",
-            lambda: self._safe_timer_call(self.backend.prepare_memory),
+            lambda: prepare("prepare_memory"),
             priority="idle",
             delay_ms=0,
         )
         q.register(
             "create_tool_resources",
-            lambda: self._safe_timer_call(self.backend.prepare_tools),
+            lambda: prepare("prepare_tools"),
             priority="critical",
             delay_ms=200,
         )
         # a1（#F22）：60ms 批预热 LSP 重链 import，把 N17 的 523ms import 锁拆两段
         q.register(
             "prewarm_import_lsp",
-            lambda: self._safe_timer_call(self.backend.warm_lsp),
+            lambda: prepare("warm_lsp"),
             priority="critical",
             delay_ms=60,
         )
         q.register(
             "create_engines",
-            lambda: self._safe_timer_call(self.backend.prepare_engines),
+            lambda: prepare("prepare_engines"),
             priority="critical",
             delay_ms=400,
         )
         q.register(
             "warm_git_cache",
-            lambda: self._safe_timer_call(self.backend.warm_git),
+            lambda: prepare("warm_git"),
             priority="idle",
             delay_ms=600,
         )
@@ -3872,52 +3876,14 @@ class OpenAIChatToolWindow(
                             自建 ConversationCore 执行栈；模型/工具数据类服务
                             已迁能力池 model.config / model.schema）
         """
-        # ── 工作目录取值优先级 ──
-        # 1. tool_resources.get_workdir() — 用户显式设置的项目根目录（最优先）
-        # 2. _current_workdir 实例缓存 — 本窗口最后一次设置的工作目录
-        # 3. 空串 — 未设置时返回空，绝不回退 os.getcwd()。
-        #    【修复】os.getcwd() 是软件启动目录（源码根/exe 目录），若恰好是 git
-        #    仓库（如 D:/work/DriFox），UI 插件会把启动目录误当项目根展示其 git 信息。
-        #    与 backend._build_worktree_context 修复模式一致：未设置 → 空串。
-        from loguru import logger
-
-        scope = self.__dict__.get("_new_session_context")
-        workdir = ""
-        if scope and scope[0] == self._current_session_id and scope[1]["project"] == self._current_project:
-            workdir = self.__dict__.get("_projected_temp_workdir", "") if scope[1]["temporary"] else self._current_workdir.get(self._current_project, "")
-        published = self.__dict__.get("_last_project_ctx")
-        if not workdir and published and published[0] == self._current_project and not self._is_temp_scope:
-            if published[1] == self._current_workdir.get(self._current_project):
-                workdir = published[1]
-        try:
-            if not workdir and self.backend and self.backend.tool_resources:
-                workdir = self.backend.tool_resources.get_workdir() or ""
-        except Exception as e:
-            logger.warning(f"[_build_ui_context] get_workdir failed: {e}")
-
-        if not workdir:
-            project = getattr(self, "_current_project", "")
-            workdir = self._current_workdir.get(project, "")
-            if workdir:
-                logger.debug(f"[_build_ui_context] workdir from _current_workdir cache: {workdir}")
-            elif project and self.backend and self.backend.memory_manager:
-                # 启动早期（首帧渲染早于 singleShot(0) 的 _sync_working_directory）
-                # 实例缓存与 tool_resources 尚未同步，从项目 DB 兜底恢复，
-                # 与 _resolve_project_workdir 的三级取值链一致。
-                try:
-                    workdir = self.backend.memory_manager.get_working_directory(project) or ""
-                except Exception:
-                    workdir = ""
-                if workdir:
-                    self._current_workdir[project] = workdir
-                    logger.debug(f"[_build_ui_context] workdir from project DB: {workdir}")
-
-        if not workdir:
-            logger.warning(
-                f"[_build_ui_context] workdir unset for project '{getattr(self, '_current_project', '')}'; "
-                f"returning empty project_root (avoid injecting software startup dir)"
-            )
-
+        # 欢迎页可能先于工作目录回执绘制。只读本窗口投影，不查执行端或项目库；
+        # 回执落地后会刷新使用 project_root 的插件页。临时会话不能借用普通项目目录。
+        state = self.__dict__
+        project = state.get("_current_project", "")
+        if state.get("_is_temp_scope", False):
+            workdir = state.get("_projected_temp_workdir") or ""
+        else:
+            workdir = state.get("_current_workdir", {}).get(project) or ""
         # 主题信息
         theme_id = ""
         theme_name = ""

@@ -368,6 +368,15 @@ class SessionClient(QObject):
     withdraw_interject = partialmethod(_send, "withdraw_interject")
     reclaim_pending_interjects = partialmethod(_send, "reclaim_pending_interjects")
     take_recovered_interjects = partialmethod(_send, "take_recovered_interjects")
+    def prepare_startup_async(self, name):
+        def settled(_result, error):
+            if error is not None:
+                from loguru import logger
+
+                logger.warning(f"启动准备 {name} 失败: {error}")
+
+        return self._transport.command(self._key, "submit_startup_preparation", settled, name)
+
     prepare_memory = partialmethod(_send, "prepare_memory")
     prepare_tools = partialmethod(_send, "prepare_tools")
     prepare_engines = partialmethod(_send, "prepare_engines")

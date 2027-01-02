@@ -3140,18 +3140,9 @@ class MessageBatchMixin(ConversationHost):
                 return cached
             self._welcome_card_cache.pop(self._window_id, None)
 
-        scope = self.__dict__.get("_new_session_context")
-        if scope and scope[0] == self._current_session_id and scope[1]["agent"] == self._current_agent:
-            agent_name, agent_desc = self._current_agent, scope[1]["agent_description"]
-        else:
-            agent = self.backend.get_agent(self._current_agent)
-            agent_name = agent.name if agent else ""
-            agent_desc = agent.description if agent else ""
-
+        # 欢迎卡工厂不消费智能体名称或描述，不为它查询会话后端。
         welcome_card = create_welcome_card(
             self,
-            agent_name,
-            agent_desc,
             mode=self._initial_welcome_mode(),
             context_provider=self._build_ui_context,
         )

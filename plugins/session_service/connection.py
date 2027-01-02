@@ -104,6 +104,9 @@ def _view_value(session, key, value):
     return result
 
 
+_STARTUP_PREPARATIONS = frozenset(("prepare_memory", "warm_lsp", "prepare_tools", "prepare_engines", "warm_git"))
+
+
 class SessionViews:
     def __init__(self):
         self.views = {}
@@ -422,7 +425,7 @@ class SessionViews:
             options = {"replay": True} if op == "command" and client.get("delta_replay") else {}
             payload = name, args, kwargs, positions, {} if op == "command" else None, version, policy
         if settled is not None:
-            single_result = name in (
+            single_result = name in _STARTUP_PREPARATIONS or name in (
                 "activate_history", "is_session_pinned", "team_view_snapshot", "team_management_snapshot",
                 "workspace_team_scope", "create_session", "select", "session_todos", "sync_startup_workdir",
                 "apply_shared_project",
@@ -601,6 +604,11 @@ class SessionViews:
         if name == "submit_shared_project":
             settled, *payload = args
             return self._request("command", token, "apply_shared_project", payload, kwargs, settled=settled)
+        if name == "submit_startup_preparation":
+            settled, preparation = args
+            if preparation not in _STARTUP_PREPARATIONS:
+                raise ValueError(f"无效的启动准备操作: {preparation}")
+            return self._request("command", token, preparation, (), {}, settled=settled)
         if name == "submit_startup_workdir":
             settled, *payload = args
             return self._request("command", token, "sync_startup_workdir", payload, kwargs, settled=settled)
