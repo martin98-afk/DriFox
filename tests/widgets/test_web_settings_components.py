@@ -608,7 +608,7 @@ def test_custom_send_tier_is_previewed_from_its_registered_output():
     assert preview["metrics"][0]["note"] == "移除了社区标记"
 
 
-def test_context_reorder_defers_preview_refresh_until_animation_finishes():
+def test_context_reorder_defers_preview_refresh_until_animation_finishes(monkeypatch):
     from plugins.context_pipeline.registries.context_policy_registry import ContextPolicyRegistry
     from plugins.qt_frontend.widgets.cards.settings.context_pipeline_page import ContextPipelinePage
 
@@ -627,6 +627,7 @@ def test_context_reorder_defers_preview_refresh_until_animation_finishes():
             raise AssertionError("此测试不应运行样例")
 
     registry = ContextPolicyRegistry()
+    monkeypatch.setattr(ContextPolicyRegistry, "get_instance", staticmethod(lambda: registry))
     registry.register(Tier("first", 1))
     registry.register(Tier("second", 2))
     page = ContextPipelinePage.__new__(ContextPipelinePage)

@@ -22,7 +22,9 @@ def test_overlapping_update_feedback(qtbot, monkeypatch):
     auto = checks[-1]
     checker.check_update()
     manual = checks[-1]
-    release = {"tag_name": checker.current_version}
+    from plugins.foundation.utils.config import Settings
+
+    release = {"tag_name": Settings.get_instance().current_version}
     auto.error.emit("限流")
     auto.check_finished.emit(release)
     failed.assert_not_called()

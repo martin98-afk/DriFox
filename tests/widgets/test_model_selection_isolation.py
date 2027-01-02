@@ -187,3 +187,30 @@ def test_sync_keeps_team_selection_and_reloads_provider_settings(provider, model
 
     assert (member._current_provider_name, member._current_model_name) == (provider, model)
     assert member._valid_configs[provider]["display_name"] == "同步后的配置名"
+
+
+@pytest.mark.parametrize("manual,expected", [(True, "cid-a"), (False, "cid-b")])
+def test_reload_publishes_only_final_window_selection(manual, expected):
+    stub = _make_load_stub("cid-a", "model-a2", {}, selected="cid-a")
+    stub._user_manually_selected_model = manual
+    stub._pending_model_restore = ("model-b", "Beta", "cid-b")
+    rendered = []
+    stub._update_model_selector_btn = lambda: rendered.append(stub._current_provider_name)
+    stub._load_model_configs()
+    assert rendered == [expected]
+    assert stub._pending_model_restore is None
+    assert stub._user_manually_selected_model
+    assert stub.cfg.llm_selected_model.value == "cid-a"
+
+
+def test_empty_reload_retains_pending_until_catalog_ready():
+    stub = _make_load_stub("", "", {}, saved={}, selected="cid-a")
+    stub._user_manually_selected_model = False
+    stub._pending_model_restore = ("model-b", "Beta", "cid-b")
+    stub._load_model_configs()
+    assert stub._pending_model_restore == ("model-b", "Beta", "cid-b")
+    stub.cfg.llm_saved_providers.value = _SAVED
+    stub._model_configs_force_pass = True
+    stub._load_model_configs()
+    assert (stub._current_provider_name, stub._current_model_name) == ("cid-b", "model-b")
+    assert stub._pending_model_restore is None

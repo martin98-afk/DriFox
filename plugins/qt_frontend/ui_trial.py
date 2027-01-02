@@ -13,7 +13,6 @@ import inspect
 import json
 from pathlib import Path
 import re
-import runpy
 import shutil
 import sys
 import tempfile
@@ -92,9 +91,6 @@ class _Entries:
         return True
 
 
-_CHOICE = Path("ui/studio-choice.json")
-
-
 def _check_paint(widget: QWidget, module: str, on_error) -> None:
     """只包裹本次试用自己定义的绘制方法。Qt 不会把虚函数异常传回 load。"""
     failed = False
@@ -151,30 +147,6 @@ class StudioChoice:
     question: str
     options: list[str]
     selected: str
-
-    @classmethod
-    def parse(cls, raw: bytes) -> StudioChoice:
-        if len(raw) > 4096:
-            raise ValueError("ui/studio-choice.json 超过 4 KB")
-        try:
-            data = json.loads(raw)
-        except (ValueError, RecursionError) as exc:
-            raise ValueError(f"ui/studio-choice.json 格式有误，{exc}") from exc
-        if not isinstance(data, dict):
-            raise ValueError("ui/studio-choice.json 需要一个对象")
-        question, options, selected = data.get("question"), data.get("options"), data.get("selected")
-        if not isinstance(question, str) or not question.strip() or len(question) > 45 or not question.isprintable():
-            raise ValueError("ui/studio-choice.json 的 question 需要 1 到 45 个可见字符")
-        if (
-            not isinstance(options, list)
-            or not 2 <= len(options) <= 3
-            or not all(isinstance(s, str) and 0 < len(s) <= 6 and s.isprintable() and s.strip() == s for s in options)
-            or len(set(options)) != len(options)
-            or not isinstance(selected, str)
-            or selected not in options
-        ):
-            raise ValueError("ui/studio-choice.json 需要 2 到 3 个不同的短选项，每项最多 6 字，selected 须在其中")
-        return cls(question, options, selected)
 
 
 @dataclass
@@ -285,6 +257,7 @@ class UITrial:
         self._passed = None
         self._checking_copy = False
         self._request_id = 0
+        self._invalid_first = None
         self.record: dict = {}
         if _resume:
             if not self.work.is_dir() or self.work.resolve() != self.work:
@@ -521,118 +494,10 @@ class UITrial:
             pass
         return None
 
-    @staticmethod
-    def _resource(relative: str) -> Path:
-        return ui_sources.studio_resource(relative)
-
-    def _create_draft(self, data: dict) -> None:
-        name, title = data.get("name"), data.get("title")
-        position, mode = data.get("position"), data.get("ui", "native")
-        if not isinstance(name, str) or not isinstance(title, str) or len(title) > 60:
-            raise ValueError("请提供插件目录名 name 和不超过 60 字的 title")
-        _check_name(name)
-        if self.plugin or any(p.is_dir() for p in self.work.iterdir()):
-            raise ValueError("工作区已有插件，请直接修改已有副本")
-        script = self._resource("ui-plugin-creator/scripts/scaffold_ui.py")
-        helpers = runpy.run_path(str(script))
-        if position not in helpers["POSITIONS"] or mode not in helpers.get("UI_MODES", ("native", "web")):
-            raise ValueError("请指定有效的 position 和 ui 类型 native、web 或 web-list")
-        if ui_sources.name_taken(name):
-            raise ValueError("插件名已占用，请另取名称")
-        helpers["scaffold"](self.work / name, title.strip(), position, mode)
-
-    def _accept_first(self) -> None:
-        """首版只需一次完整写入。尾标到达前不创建目录，也不执行半截代码。"""
-        path = self.work / "first.py"
-        if self.plugin or self._request_id or path.is_symlink() or not path.is_file():
-            return
-        if path.stat().st_size > 65536:
-            return
-        raw = path.read_bytes()
-        if raw == getattr(self, "_invalid_first", None) or not raw.rstrip().endswith(b"\n# play"):
-            return
-        first = raw.splitlines()[0]
-        if not first.startswith(b"# "):
-            return
-        try:
-            meta = json.loads(first[2:])
-            if not isinstance(meta, dict):
-                raise ValueError("首行需要 name、title 和 position")
-            self._create_draft({**meta, "ui": "native"})
-        except (ValueError, RuntimeError, OSError) as exc:
-            self._invalid_first = raw
-            _studio_write(self.folder, "reply.json", {"id": 0, "ok": False, "error": str(exc)[:300]})
-            return
-        name = meta["name"]
-        dest = self.work / name / "ui/page.py"
-        dest.write_bytes(raw)
-        self._request_id = 1
-        self.plugin = name
-        _studio_write(self.work, "request.json", {"id": 1})
-        _studio_write(self.folder, "ready.json", {"revision": "1", "hint": str(meta.get("hint", ""))[:70]})
-        _studio_write(
-            self.folder,
-            "reply.json",
-            {"id": 1, "ok": True, "revision": "1", "plugin": name, "page": str(dest)},
-        )
-
     def accept_request(self) -> None:
-        """处理当前试制任务的文件请求。模型只需读写文件，不必启动本地解释器。"""
-        path = self.work / "request.json"
-        if self.folder.resolve() != self.folder or self.work.resolve() != self.work or path.is_symlink():
-            return
-        try:
-            if not path.is_file() or path.stat().st_size > 8192:
-                return
-            data = json.loads(path.read_bytes())
-        except OSError, ValueError, RecursionError:
-            return  # 编辑器可能先截断再写入，等完整的下一次通知。
-        if data == {"id": 0}:
-            self._accept_first()
-            return
-        number = data.get("id") if isinstance(data, dict) else None
-        if type(number) is not int or not self._request_id < number <= 2**53 - 1:
-            return
-        self._request_id = number
-        action = data.get("action")
-        reply = {"id": number, "ok": True}
-        try:
-            if action == "create":
-                self._create_draft(data)
-                reply["plugin"] = data["name"]
-            elif action == "progress":
-                ready = self.folder / "ready.json"
-                base = ""
-                if ready.is_file() and not ready.is_symlink() and ready.stat().st_size <= 8192:
-                    base = json.loads(ready.read_bytes()).get("revision", "")
-                _studio_write(
-                    self.folder,
-                    "progress.json",
-                    {
-                        "base": base,
-                        "id": str(number),
-                        "message": str(data.get("message", ""))[:60],
-                        "decision": str(data.get("decision", ""))[:45],
-                    },
-                )
-            elif action == "stage":
-                revision = str(number)
-                _studio_write(
-                    self.folder,
-                    "ready.json",
-                    {
-                        "revision": revision,
-                        "entry": str(data.get("entry", ""))[:128],
-                        "hint": str(data.get("hint", ""))[:90],
-                        "changes": str(data.get("changes", ""))[:90],
-                    },
-                )
-                reply["revision"] = revision
-            else:
-                raise ValueError("action 仅支持 create、progress、stage。安装由用户在灵感位确认")
-        except (ValueError, RuntimeError, OSError, AttributeError) as exc:
-            reply.update(ok=False, error=str(exc)[:500])
-        _studio_write(self.folder, "reply.json", reply)
+        self.plugin, self._request_id, self._invalid_first = ui_sources.accept_request_v1(
+            self.folder.name, self.plugin, self._request_id, self._invalid_first
+        )
 
     def matches_installation(self) -> bool:
         """继续标注前核对安装来源，避免把新版插件的意见发给过期副本。"""
@@ -648,67 +513,39 @@ class UITrial:
         """安装版的原样副本不用重装。用户试选的选项也属于改动。"""
         if self.ready is None:
             return False
-        if self.baseline is None:
-            return True
-        files = self.ready.files
-        if _fingerprint(files) != {k: v for k, v in self.baseline.items() if k != Path("config.json")}:
-            return True
         choice = self.ready.choice
-        return bool(choice and choice.selected != StudioChoice.parse(files[_CHOICE]).selected)
+        return ui_sources.trial_changed_v1(self.ready.files, self.baseline, choice.selected if choice else None)
 
     def matches_work(self, entry: str = "") -> bool:
         """相同内容的重复保存或随后到达的交付通知不需要销毁实例。"""
         current = self.ready or self._pending
         if not current or (entry and current.entry != entry):
             return False
-        try:
-            if self.work.resolve() != self.work:
-                return False
-            roots = [p for p in self.work.iterdir() if p.is_dir() and not p.name.startswith(".")]
-            return roots == [self.work / self.plugin] and ui_sources.trial_files(self.folder.name, self.plugin) == current.files
-        except OSError, ValueError:
-            return False
+        return ui_sources.matches_work_v1(self.folder.name, self.plugin, current.files)
 
     def _snapshot(self, entry: str, reuse_previous: bool = False) -> Revision:
-        if self.work.is_symlink() or self.work.resolve() != self.work:
-            raise ValueError("试制目录不能是链接")
-        roots = [p for p in self.work.iterdir() if p.is_dir() and not p.name.startswith(".")]
-        if len(roots) != 1:
-            raise ValueError(f"请在 {self.work} 下准备一个插件目录，当前找到 {len(roots)} 个")
-        source = roots[0]
-        _check_name(source.name)
-        if self.plugin and self.plugin != source.name:
-            raise ValueError("试制目录与目标插件名不符")
         version = uuid4().hex
         previous = self.revisions[-1].parent.name if reuse_previous and self.revisions else ""
-        root, files, capabilities = ui_sources.snapshot(self.folder.name, source.name, version, previous)
+        data = ui_sources.snapshot_v1(self.folder.name, self.plugin, version, previous)
+        root = data["root"]
         if root.parent.name == version:
             self._scratch = root.parent
-        self.plugin = source.name
-        choice = StudioChoice.parse(files[_CHOICE]) if _CHOICE in files else None
-        return Revision(root, files, entry, capabilities, choice=choice)
+        self.plugin = root.name
+        choice = StudioChoice(**data["choice"]) if data["choice"] else None
+        return Revision(root, data["files"], entry, data["capabilities"], choice=choice)
 
     def preflight(self, parent, entry, done):
         """安装版先在短命进程构造和绘制快照。仅同一份通过的内容可在主进程加载。"""
         if not getattr(sys, "frozen", False):
             return None
-        if self.work.resolve() != self.work:
-            raise ValueError("试制目录已改变")
-        roots = [p for p in self.work.iterdir() if p.is_dir() and not p.name.startswith(".")]
-        if len(roots) != 1:
-            raise ValueError("请先完成一个插件目录")
-        source = roots[0]
-        _check_name(source.name)
-        if self.plugin and self.plugin != source.name:
-            raise ValueError("试制目录与目标插件名不符")
-        files = ui_sources.trial_files(self.folder.name, source.name)
-        identity = (source.name, entry, _fingerprint(files))
+        source = ui_sources.preview_source_v1(self.folder.name, self.plugin)
+        identity = (source["name"], entry, source["digest"])
         if identity == self._passed:
             return None
         temporary = tempfile.TemporaryDirectory(prefix="drifox-probe-", ignore_cleanup_errors=True)
         base = Path(temporary.name)
-        _materialize(files, base / "candidate" / source.name)
-        _studio_write(base, "entry.json", {"entry": entry, "plugin": source.name})
+        _materialize(source["files"], base / "candidate" / source["name"])
+        _studio_write(base, "entry.json", {"entry": entry, "plugin": source["name"]})
         proc = QProcess(parent)
         proc.setWorkingDirectory(str(base))
         proc.setStandardOutputFile(QProcess.nullDevice())
@@ -763,8 +600,7 @@ class UITrial:
             if self._passed != (revision.root.name, entry, _fingerprint(revision.files)):
                 raise ValueError("预览文件已改变，请重载最新版本。")
         path = revision.root / "ui/__init__.py"
-        if ui_sources.trial_files(self.folder.name, self.plugin, revision.root.parent.name) != revision.files:
-            raise ValueError("试用快照被改动，请重新加载工作区")
+        ui_sources.check_snapshot_v1(self.folder.name, self.plugin, revision.root.parent.name, revision.files)
         name = "ui_plugin_trial_" + uuid4().hex
         spec = importlib.util.spec_from_file_location(name, path)
         if spec is None:

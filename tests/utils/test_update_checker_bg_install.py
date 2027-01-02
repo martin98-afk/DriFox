@@ -10,7 +10,7 @@
 4. 安装完成信号正确发出并触发主线程 quit。
 
 测试构造：信号依赖 QObject 元对象，__new__ 绕过 __init__ 会让 emit/connect
-抛 RuntimeError，故用真实构造 + monkeypatch 假 Settings（不依赖全局单例）。
+抛 RuntimeError，故用真实构造。
 """
 
 import threading
@@ -22,15 +22,6 @@ from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QApplication
 
 import plugins.qt_frontend.update_checker as uc
-
-
-class _FakeCfg:
-    """UpdateChecker.__init__ 所需的最小 cfg 假对象（隔离全局 Settings 单例）。"""
-
-    patch_platform = type("P", (), {"value": "stable"})()
-    github_repo = "fake/repo"
-    github_token = type("T", (), {"value": ""})()
-    current_version = "0.0.0"
 
 
 @pytest.fixture(autouse=True)
@@ -47,8 +38,7 @@ def quit_requests(qapp, monkeypatch):
 
 
 def _real_checker(qapp, monkeypatch) -> uc.UpdateChecker:
-    """真实构造 UpdateChecker（绕过单例残留），Settings 换假对象。"""
-    monkeypatch.setattr(uc, "base_settings", lambda: _FakeCfg())
+    """真实构造 UpdateChecker（绕过单例残留）。"""
     monkeypatch.setattr(uc.UpdateChecker, "_instance", None)
     monkeypatch.setattr(uc.UpdateChecker, "_initialized", False)
     return uc.UpdateChecker()

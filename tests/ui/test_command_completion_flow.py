@@ -64,7 +64,8 @@ def test_command_parameter_confirmation_uses_latest_filter(ui_app, qtbot, monkey
 def test_grouped_skill_selection_keeps_slash_and_opens_parameters(ui_app, qtbot, monkeypatch):
     from types import SimpleNamespace
 
-    from plugins.qt_frontend import dependencies
+    from plugins.extension_host.services import skill_catalog
+    from plugins.session_backend import dependencies as session_dependencies
     from plugins.qt_frontend.widgets.cards.floating import command_card
 
     host = ui_app["chat_window"]
@@ -77,10 +78,10 @@ def test_grouped_skill_selection_keeps_slash_and_opens_parameters(ui_app, qtbot,
     ]
     resources = SimpleNamespace(
         get_local_skills=lambda **_: entries,
-        get_skill_by_name=lambda name: next((row for row in entries if row["name"] == name), None),
+        get_skill_by_name=lambda name, **_: next((row for row in entries if row["name"] == name), None),
     )
-    monkeypatch.setattr(command_card, "base_resources", resources)
-    monkeypatch.setattr(dependencies, "base_resources", resources)
+    monkeypatch.setattr(skill_catalog, "base_resources", resources)
+    monkeypatch.setattr(session_dependencies, "base_resources", resources)
     monkeypatch.setattr(command_card, "get_pinned_keys", set)
     try:
         if hasattr(host, "_command_card"):

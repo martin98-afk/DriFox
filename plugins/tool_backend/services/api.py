@@ -193,7 +193,7 @@ def register(services):
         "security_settings",
         "..toolkit.security_settings",
         "security_view",
-        "backup_limit_mb",
+        "cleanup_backups",
         "change_security",
         "change_rule",
         "update_approval",

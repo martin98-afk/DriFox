@@ -469,24 +469,13 @@ class ModelSelectionMixin(ConversationHost):
         if self._model_selector_visible():
             self._model_selector_card.close()
 
-        config_id = ""
-        if display_name:
-            config_id = getattr(self, "_display_to_config_id", {}).get(display_name, "")
-            if not config_id:
-                for cid, info in (getattr(self, "_valid_configs", {}) or {}).items():
-                    if display_name in (
-                        info.get("name"),
-                        info.get("provider_name"),
-                        info.get("display_name"),
-                        info.get("config_id"),
-                    ):
-                        config_id = cid
-                        break
-        if not config_id:
-            current_provider = getattr(self, "_current_provider_name", "")
-            if current_provider in (getattr(self, "_valid_configs", {}) or {}):
-                config_id = current_provider
-        provider_info = (getattr(self, "_valid_configs", {}) or {}).get(config_id) if config_id else None
+        configs = getattr(self, "_valid_configs", {}) or {}
+        config_id = model_selection.provider_edit_target(
+            {cid: tuple(info.get(k) for k in ("name", "provider_name", "display_name", "config_id"))
+             for cid, info in configs.items()},
+            getattr(self, "_display_to_config_id", {}), display_name, getattr(self, "_current_provider_name", ""),
+        )
+        provider_info = configs.get(config_id)
 
         from ..cards.global_card_controller import get_global_card_controller
 
@@ -1252,22 +1241,26 @@ class ModelSelectionMixin(ConversationHost):
         # 保存当前窗口的实例级选择状态（多窗口隔离的关键：优先保持自身选择）
         old_provider = self._current_provider_name
         old_model = self._current_model_name
-        # 旧快照的完整配置：旧 id 消失时用它按服务商身份找回新 id（见下方漂移治愈）
-        old_provider_info = dict(self._valid_configs.get(old_provider, {}) or {}) if old_provider else {}
-
-        self._valid_configs.clear()
-
-        from ...dependencies import model_selection
-
-        self._valid_configs.update(model_selection.provider_configs(self.cfg.llm_saved_providers.value or {}))
-
-        self._current_provider_name, self._current_model_name, reason = model_selection.restore_frontend_selection(
-            self._valid_configs, old_provider, old_model, old_provider_info,
+        old = self._valid_configs.get(old_provider) or {}
+        state = model_selection.reload_window_selection(
+            self.cfg.llm_saved_providers.value or {},
+            {key: old.get(key) for key in ("provider_name", "name")} if old_provider else {},
+            old_provider, old_model,
             selected=self.cfg.llm_selected_model.value,
             anchor=str(self.__dict__.get("_model_selection_anchor", ("", {}))[0] or ""),
             anchored=self.__dict__.get("_model_selection_anchored", False),
             force_global=force_global,
+            pending=self._pending_model_restore,
+            manual=_mw_attr(self, "_user_manually_selected_model", False),
+            aliases=_mw_attr(self, "_display_to_config_id", {}),
         )
+        self._valid_configs.clear()
+        self._valid_configs.update(state["configs"])
+        self._current_provider_name, self._current_model_name = state["config_id"], state["model_name"]
+        self._pending_model_restore = state["pending"]
+        self._user_manually_selected_model = state["manual"]
+        self._model_selection_anchored = state["anchored"]
+        reason = state["reason"]
         if reason == "identity-drift":
             logger.info(f"[_load_model_configs] config_id 漂移治愈: {old_provider!r} → {self._current_provider_name!r}")
 
@@ -1279,29 +1272,8 @@ class ModelSelectionMixin(ConversationHost):
                 f"{(old_provider, old_model)!r} -> {(self._current_provider_name, self._current_model_name)!r} "
                 f"force_global={force_global}"
             )
-        # 本窗口已解析出选择 → 锚定：后续广播重载不再跟随全局 SelectedModel
-        if self._current_provider_name:
-            self._model_selection_anchored = True
-
         self._update_model_selector_btn()
         self._refresh_context_usage_indicator()
-        # 启动恢复历史会话早于本方法：暂存的历史模型在配置就绪后补应用
-        # （否则 _valid_configs 为空时无法解析 → 静默不切换）。
-        if self._pending_model_restore:
-            _pending = self._pending_model_restore
-            self._pending_model_restore = None
-            # 配置就绪前用户已手动选过模型 → 以用户选择为准，丢弃待补
-            if not getattr(self, "_user_manually_selected_model", False):
-                self._follow_session_model(
-                    [
-                        {
-                            "role": "assistant",
-                            "model_name": _pending[0],
-                            "provider_name": _pending[1],
-                            "config_id": _pending[2],
-                        }
-                    ]
-                )
 
         # 首次加载和供应商变更都可能延后到浮层打开之后，在数据就绪时统一刷新。
         if self._model_selector_visible():

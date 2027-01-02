@@ -166,7 +166,7 @@ def register(services):
     publish_module("file_transaction", "..utils.file_transaction", "exclusive", "replace_bytes")
     publish_module("frontend_compat", "..utils.frontend_compat", "evaluate", "pyqt5_directory")
     publish_module(
-        "edit_review", "..utils.edit_review", "cleanup", "read_pair", "diff_sources", "review_changes",
+        "edit_review", "..utils.edit_review", "read_pair", "diff_sources", "review_changes",
         "file_state", "preview", "preview_state", "backup_info", "toggle_change", "release_pin",
     )
     publish_module(
@@ -256,7 +256,7 @@ def register(services):
     publish_module("scene_pixmap_cache", "..infra.scene_pixmap_cache", "scene_pixmap_cache")
     publish_module(
         "secret_preferences", "..utils.secret_preferences", "MODE_KEYRING", "MODE_NONE", "MODE_PASSWORD",
-        "available", "has_password", "claim_unlock_prompt", "unlock", "switch_mode", "change_password",
+        "available", "mode_state", "claim_unlock_prompt", "unlock", "switch_mode", "change_password",
         "forget_password", "reset_after_confirmation", "purge_removed_provider",
     )
     publish_module(
@@ -286,7 +286,9 @@ def register(services):
         "sync_auto_start_from_config",
     )
     publish_module("startup_probe", "..utils._startup_probe", "dump", "footprint_mb", "mark", "trace_enabled")
-    publish_module("state", "..utils.app_state", "get", "set")
+    publish_module(
+        "state", "..utils.app_state", "get", "set", "last_project", "remember_project", "project_renamed", "project_removed",
+    )
     publish_module("temporary_pages", "..utils.temporary_pages", "open_page", "register", "release", "cleanup_orphans")
     publish_module("terminal_launcher", "..utils.terminal_launcher", "launch_in_terminal", "confirm_install")
     publish_module(
@@ -305,7 +307,7 @@ def register(services):
     )
     publish_module(
         "desktop_updates", "..utils.desktop_updates", "preferences", "set_mode", "save_address", "test_address",
-        "check", "pick_asset", "compare_versions", "is_prerelease",
+        "UpdateChecks", "auto_check_enabled", "set_update_option",
     )
     publish_module(
         "update_proxy",

@@ -804,7 +804,7 @@ class ContextPipelinePage(SettingsWebPage):
         self._clear_preview_artifacts()
         super().closeEvent(a0)
 
-    def _llm_config(self) -> dict[str, Any]:
+    def _llm_config(self) -> dict[str, Any] | None:
         widget = self.settings_card
         while widget is not None:
             getter = getattr(widget, "_get_current_model_config", None)
@@ -815,7 +815,7 @@ class ContextPipelinePage(SettingsWebPage):
                 except Exception:
                     break
             widget = widget.parentWidget()
-        return {"模型名称": "gpt-4", "context_limit": 8192}
+        return None
 
     def _state(self):
         groups = self._threshold_groups()
@@ -832,70 +832,29 @@ class ContextPipelinePage(SettingsWebPage):
         installed_unregistered = self._unregistered_context_modules(registered_sources, display_labels)
         stages = []
         for key, label in (("ingest", "工具结果入库"), ("send", "发送前")):
-            current = self.registry.describe(key, self.draft)
-            active = {tier.id: tier for tier in current.chain}
-            active_ids = [tier.id for tier in current.chain]
-            all_items = list(current.tiers.values())
-            source_by_id = {tier.id: source for tier, source in all_items}
-            rows = []
-            ordered = list(current.chain)
-            ordered.extend(sorted(
-                (tier for tier, _source in all_items
-                 if tier.id not in active and key in tuple(getattr(tier, "stages", ()))),
-                key=lambda t: t.order,
-            ))
-            stage_labels = {"ingest": "工具结果入库", "send": "发送前", "ui": "界面估算"}
-            for tier in ordered:
-                tier_active = tier.id in active
-                tier_stages = tuple(getattr(tier, "stages", ()))
-                supported_stages = [stage for stage in stage_labels if stage in tier_stages]
-                stage_supported = key in tier_stages
-                supported_labels = "、".join(stage_labels[stage] for stage in supported_stages)
-                reason = current.inactive.get(tier.id, "")
-                can_add = False
-                if stage_supported and not tier_active:
-                    proposed = self._with_module(tier.id, current)
-                    proposed_plan = self.registry.describe(key, proposed)
-                    can_add = any(candidate.id == tier.id for candidate in proposed_plan.chain)
-                    reason = proposed_plan.inactive.get(tier.id, reason)
-                if reason.startswith("由 "):
-                    for other in current.chain:
-                        if tier.id in getattr(other, "replaces", ()):
-                            reason = f"由「{other.label}」替代"
-                reason = self._friendly_runtime_text(reason, display_labels)
-                if tier_active:
-                    status = "已在流水线"
-                elif not stage_supported:
-                    status = f"仅支持 {supported_labels} 阶段" if supported_labels else "未声明支持阶段"
-                elif can_add:
-                    status = "已停用，可加入当前阶段"
+            rows = context_editor.stage_rows(key, self.draft)
+            count = sum(row["active"] for row in rows)
+            for row in rows:
+                reason = self._friendly_runtime_text(row.pop("reason"), display_labels)
+                if row["active"]:
+                    row["status"] = "已在流水线"
+                elif row["can_add"]:
+                    row["status"] = "已停用，可加入当前阶段"
                 else:
-                    status = reason or "当前阶段未运行"
-                source = source_by_id.get(tier.id, "")
-                rows.append({
-                    "id": tier.id,
-                    "label": getattr(tier, "label", tier.id),
-                    "description": getattr(tier, "description", ""),
-                    "active": tier_active,
-                    "enabled": tier.id not in self.draft.excluded,
-                    "can_add": can_add,
-                    "can_up": tier_active and self._can_move(key, active_ids, active_ids.index(tier.id), -1),
-                    "can_down": tier_active and self._can_move(key, active_ids, active_ids.index(tier.id), 1),
-                    "selected": tier.id == self.selected_tier,
-                    "status": status,
-                    "source_label": self._source_label(source, display_labels),
-                    "registered": True,
-                })
+                    row["status"] = reason or "当前阶段未运行"
+                row["selected"] = row["id"] == self.selected_tier
+                row["source_label"] = self._source_label(row.pop("source"), display_labels)
+                row["registered"] = True
             rows.extend(installed_unregistered)
             stages.append({
                 "id": key,
                 "label": label,
                 "items": rows,
-                "note": f"{len(current.chain)} 个运行步骤 · 按依赖与顺序执行",
+                "note": f"{count} 个运行步骤 · 按依赖与顺序执行",
             })
         resolvers = []
         for key, (resolver, _source) in sorted(plan.resolvers.items()):
-            missing = [name for name in getattr(resolver, "required_tiers", ()) if name not in plan.tiers or name in self.draft.excluded]
+            missing = plan.missing_tiers[key]
             resolvers.append({
                 "id": key,
                 "label": getattr(resolver, "label", key),
@@ -957,7 +916,7 @@ class ContextPipelinePage(SettingsWebPage):
     def _project_sample(self, plan):
         sample = self.__dict__.get("_sample_context")
         projection = context_editor.project_sample(
-            self.stage, plan, self._llm_config() or {"模型名称": "gpt-4", "context_limit": 8192},
+            self.stage, plan, self._llm_config(),
             self.selected_tier, self.__dict__.get("_sample_choice", "auto"),
             self.__dict__.get("_comparison_sample", ""), sample() if sample else None,
             self._new_preview_artifact_root() if self.stage == "ingest" else None,
@@ -1019,19 +978,6 @@ class ContextPipelinePage(SettingsWebPage):
         self._message = "已更新草稿。阈值应用后参与试跑和后续请求。" if self._dirty() else ""
         self._update_js()
 
-    def _with_module(self, key, plan):
-        active = [t.id for t in plan.chain]
-        rest = [k for k in self.draft.order if k not in active and k != key]
-        if key not in plan.tiers:
-            return self.draft
-        tier = plan.tiers[key][0]
-        ordered = context_editor.ordered_tiers([*plan.chain, tier], active)
-        return replace(
-            self.draft,
-            excluded=tuple(k for k in self.draft.excluded if k != key),
-            order=tuple(rest + [t.id for t in ordered]),
-        )
-
     def _action(self, action):
         self._message = ""
         if action.startswith(("stage:", "page:", "toggle:", "reset", "move:")):
@@ -1069,30 +1015,29 @@ class ContextPipelinePage(SettingsWebPage):
             self.selected_group = action.split(":", 1)[1]
         elif action.startswith("toggle:"):
             key = action.split(":", 1)[1]
-            plan = self.registry.describe(self.stage, self.draft)
-            if any(t.id == key for t in plan.chain):
-                self.draft = replace(self.draft, excluded=tuple(sorted((*self.draft.excluded, key))))
+            self.draft, status = context_editor.toggle_tier(self.stage, self.draft, key)
+            if status == "removed":
                 self.selected_tier = ""
-            else:
-                proposed = self._with_module(key, plan)
-                if any(t.id == key for t in self.registry.describe(self.stage, proposed).chain):
-                    self.draft = proposed
-                    self.selected_tier = key
-                    self._sample_choice = "auto"
+            elif status == "added":
+                self.selected_tier = key
+                self._sample_choice = "auto"
         elif action.startswith("move:"):
-            value = action.split(":", 1)[1]
-            key, delta_raw = value.rsplit(":", 1)
-            self._move(key, int(delta_raw))
+            key, delta = action.split(":", 1)[1].rsplit(":", 1)
+            self.draft, status = context_editor.move_tier(self.stage, self.draft, key, int(delta))
+            if status != "invalid":
+                self.selected_tier = key
+            if status == "blocked":
+                self._message = "模块有先后依赖，保留原顺序。"
         elif action.startswith("reorder:"):
             requested = [item for item in action.split(":", 1)[1].split("|") if item]
-            active = [tier.id for tier in self.registry.describe(self.stage, self.draft).chain]
-            if len(requested) == len(active) and set(requested) == set(active):
-                previous = self.draft
-                self._reorder(requested)
-                if self.draft != previous:
-                    # 鼠标松开时先让浏览器完成位置动画，再重算样例并同步全部状态。
-                    self._reorder_refresh_timer.start(220)
-                    return
+            previous = self.draft
+            self.draft, status = context_editor.reorder_tiers(self.stage, self.draft, requested)
+            if status == "blocked":
+                self._message = "模块有先后依赖，保留原顺序。"
+            if self.draft != previous:
+                # 鼠标松开时先让浏览器完成位置动画，再重算样例并同步全部状态。
+                self._reorder_refresh_timer.start(220)
+                return
         elif action == "reset":
             self.draft = self.registry.get_layout()
             self._draft_values = dict(self._saved_values)
@@ -1102,49 +1047,10 @@ class ContextPipelinePage(SettingsWebPage):
             self._apply()
         self._update_js()
 
-    def _can_move(self, stage, ids, index, delta):
-        target = index + delta
-        if not 0 <= target < len(ids):
-            return False
-        swapped = list(ids)
-        swapped[index], swapped[target] = swapped[target], swapped[index]
-        rest = [value for value in self.draft.order if value not in swapped]
-        proposed = replace(self.draft, order=tuple(rest + swapped))
-        chain = self.registry.describe(stage, proposed).chain
-        return [tier.id for tier in chain] == swapped
-
-    def _move(self, key, delta):
-        ids = [tier.id for tier in self.registry.describe(self.stage, self.draft).chain]
-        if key not in ids:
-            return
-        index = ids.index(key)
-        target = index + delta
-        if not 0 <= target < len(ids):
-            return
-        ids[index], ids[target] = ids[target], ids[index]
-        self._reorder(ids)
-        self.selected_tier = key
-
-    def _reorder(self, ids):
-        rest = [value for value in self.draft.order if value not in ids]
-        proposed = replace(self.draft, order=tuple(rest + ids))
-        chain = self.registry.describe(self.stage, proposed).chain
-        if [tier.id for tier in chain] != ids:
-            self._message = "模块有先后依赖，保留原顺序。"
-            return
-        self.draft = proposed
-
     def _apply(self):
         from ....dependencies import ui_settings
 
-        by_plugin: dict[str, dict[str, str]] = {}
-        for key, value in self._draft_values.items():
-            if value == self._saved_values.get(key):
-                continue
-            plugin, _, field_key = key.partition("::")
-            if not plugin or not field_key:
-                continue
-            by_plugin.setdefault(plugin, {})[field_key] = str(value)
+        by_plugin = context_editor.threshold_changes(self._draft_values, self._saved_values)
         for plugin, payload in by_plugin.items():
             if not ui_settings.save_pipeline_fields(plugin, payload):
                 self._message = f"保存「{self._plugin_label(plugin)}」配置失败，请检查日志。"

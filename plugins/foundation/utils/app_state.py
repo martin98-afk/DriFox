@@ -139,3 +139,31 @@ def _set(key, value, save):
         _pending.clear()
         # None 是文件确实不存在的版本，不能拿它代表刚刚写完后尚未确认的版本。
         _version = _UNREAD
+
+
+_DEFAULT_PROJECT = "默认项目"
+
+
+def last_project() -> str:
+    """恢复桌面上次选择，不改变任何窗口的会话绑定。"""
+    name = get("current_project")
+    return name if isinstance(name, str) and name else _DEFAULT_PROJECT
+
+
+def remember_project(name: str) -> None:
+    set("current_project", name)
+
+
+def project_renamed(old: str, new: str) -> None:
+    """只跟随被改名的选择，避免覆盖另一窗口最近选择的项目。"""
+    with _writes:
+        if old != new and get("current_project", "") == old:
+            _set("current_project", new, True)
+
+
+def project_removed(removed: str, active: str) -> str | None:
+    """归档或删除成功后，只有受影响的窗口需要切回默认项目。"""
+    if removed != active:
+        return None
+    remember_project(_DEFAULT_PROJECT)
+    return _DEFAULT_PROJECT

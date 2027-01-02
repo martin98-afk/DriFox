@@ -6,16 +6,40 @@ from pathlib import Path
 from . import _manager
 
 
+def preview_source_v1(project, expected):
+    from . import studio
+
+    return studio.preview_source_v1(project, expected)
+
+
+def matches_work_v1(project, name, files):
+    from . import studio
+
+    return studio.matches_work_v1(project, name, files)
+
+
+def check_snapshot_v1(project, name, version, files):
+    from . import studio
+
+    studio.check_snapshot_v1(project, name, version, files)
+
+
+def trial_changed_v1(files, baseline, selected):
+    from . import studio
+
+    return studio.trial_changed_v1(files, baseline, selected)
+
+
+def snapshot_v1(project, name, version, previous=""):
+    from . import studio
+
+    return studio.snapshot_v1(project, name, version, previous)
+
+
 def review_trial(**request):
     from .studio import review_trial as review
 
     return review(**request)
-
-
-def trial_files(project, name, version=""):
-    from . import studio
-
-    return studio.trial_files(project, name, version)
 
 
 def copy_installed(project, name):
@@ -30,16 +54,10 @@ def check_installed(name, baseline):
     studio.check_installed(name, baseline)
 
 
-def name_taken(name):
-    from . import studio
+def accept_request_v1(project, plugin, request_id, invalid_first):
+    from . import studio_requests
 
-    return studio.name_taken(name)
-
-
-def snapshot(project, name, version, previous=""):
-    from . import studio
-
-    return studio.snapshot(project, name, version, previous)
+    return studio_requests.accept_request_v1(project, plugin, request_id, invalid_first)
 
 
 _COMPONENT = "startup_animation"

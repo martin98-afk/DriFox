@@ -8,18 +8,7 @@ from pathlib import Path
 from loguru import logger
 
 from . import file_operation_recorder as versions
-from .app_paths import get_app_data_dir
 from .file_versions import backup_info
-
-
-def cleanup(limit):
-    if limit <= 0:
-        return {"edits": 0, "snapshots": 0}
-    removed = versions.cleanup_backups_partitioned(get_app_data_dir() / "backups", limit)
-    return {
-        "edits": len(removed.get("file_backups_removed") or []),
-        "snapshots": len(removed.get("snapshots_removed") or []),
-    }
 
 
 def release_pin(backup):

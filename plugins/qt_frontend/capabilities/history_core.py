@@ -50,24 +50,9 @@ def _notify(host: Any) -> None:
 
 def settle_pinned_draft(host: Any, session: Any) -> bool:
     """首问由权威执行端保存；只在已收到含正文的历史记录后清除本地草稿标记。"""
-    if (
-        getattr(session, "pin_on_first_save", False) is not True
-        or getattr(session, "is_temp", False)
-        or not session.messages
-    ):
-        return False
-    header_reader = getattr(getattr(host, "history_manager", None), "get_session_header", None)
-    if not callable(header_reader):
-        return False
-    try:
-        header = header_reader(session.session_id, allow_full_read=False)
-    except (OSError, RuntimeError, LookupError):
-        # 写入失败或 worker 暂未就绪时保留意图，不能按收到 UI 事件猜测成功。
-        return False
-    if not header or not header.get("message_count", 0):
-        return False
-    session.pin_on_first_save = False
-    return True
+    from ..dependencies import history_edits
+
+    return history_edits("settle_pinned_draft", getattr(host, "history_manager", None), session)
 
 
 def _pinned_draft_id(host: Any) -> str:

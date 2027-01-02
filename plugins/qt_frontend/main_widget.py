@@ -189,7 +189,6 @@ from .widgets.conversation.session_support import (
 from .widgets.conversation.team_mixin import TeamConversationMixin
 from .widgets.conversation.team_state import (
     _mw_team_current_session_id as _mw_team_current_session_id,
-    _mw_team_runtime as _mw_team_runtime,
     _mw_team_member_id,
     _mw_team_is_bound_member as _mw_team_is_bound_member,
     _mw_team_known_ids as _mw_team_known_ids,
@@ -606,7 +605,7 @@ class OpenAIChatToolWindow(
             self._model_selection_anchor = ("", {})
         self._model_selection_anchored = False
         # 初始化当前项目（在 backend.initialize 之前）
-        self._current_project = base_state.get("current_project") or "默认项目"  # 当前项目
+        self._current_project = base_state.last_project()  # 当前项目
         # 上次广播的项目上下文 (project, workdir)：EV_PROJECT_CHANGED 去重用
         self._last_project_ctx: Optional[tuple] = None
         # 多窗口隔离：实例级工作目录缓存（{project: workdir_path}）
@@ -1161,8 +1160,9 @@ class OpenAIChatToolWindow(
     def _init_auto_update_check(self):
         """启动时静默检查更新（使用延迟确保窗口完全就绪）"""
 
-        # 检查是否启用自动更新
-        if not self.cfg.auto_check_update.value:
+        from .dependencies import desktop_updates
+
+        if not desktop_updates.auto_check_enabled():
             return
 
         # 延迟 500ms 确保 ToolPopupDialog 完全显示后再检查更新
@@ -2321,7 +2321,7 @@ class OpenAIChatToolWindow(
         session.metadata["project"] = resolved_project
         _edit_session(self, session, "branch", messages=session.messages, title=name, project=resolved_project)
         self._current_project = resolved_project
-        base_state.set("current_project", resolved_project)
+        base_state.remember_project(resolved_project)
         self.backend.current_project = resolved_project
         if self.backend.tool_resources:
             try:
@@ -4083,16 +4083,7 @@ class OpenAIChatToolWindow(
             # _team_load_degraded=True 让 _on_send_clicked 继续 send_message。
             _cmd_name = exc.command_name or command_name
             _remainder = exc.remainder or args
-            _selected = command_parser.fallback_prompt(_cmd_name, _remainder)
-            _session = self.session_manager.get_current_session()
-            if _session:
-                _session.metadata.pop("_pending_skill", None)
-                _session.metadata.pop("_pending_command", None)
-                _session.metadata["_pending_command"] = {
-                    "prompt_text": _selected,
-                    "command_name": _cmd_name,
-                    "remainder": _remainder,
-                }
+            command_parser.stage_command(self.session_manager.get_current_session(), _cmd_name, _remainder)
             self._team_load_degraded = True
             return False
 

@@ -427,3 +427,34 @@ def test_ctrl_enter_and_default_keys(env, qtbot):
     qtbot.keyClick(edit, Qt.Key_Return, Qt.ControlModifier)
     qtbot.keyClick(edit, Qt.Key_Return, Qt.ControlModifier | Qt.ShiftModifier)
     assert sent == ["send", "inverse"] * 2
+
+
+def test_host_enforces_grant_and_emits_only_current_control_tokens(env, monkeypatch):
+    from plugins.qt_frontend.dependencies import ui_settings
+
+    cfg, bus = env
+    notify = Mock()
+    params = dict(plugin="demo-p4", key="fps", expected=12, value=20, choices=Mock(), observe=notify)
+    monkeypatch.setattr(cfg.ai_capability_management, "value", False)
+    with pytest.raises(PermissionError):
+        ui_settings.configure_assistant_v1(**params)
+    monkeypatch.setattr(cfg.ai_capability_management, "value", True)
+    monkeypatch.setattr(cfg, "_closing", True, raising=False)
+    with pytest.raises(RuntimeError):
+        ui_settings.configure_assistant_v1(**params)
+    monkeypatch.setattr(cfg, "_closing", False)
+    notify.assert_not_called()
+    bus.publish.assert_not_called()
+    form = ui_settings.form_description_v1("demo-p4")
+    revision = next(row["revision"] for row in form["fields"] if row["key"] == "fps")
+    ui_settings.configure_assistant_v1(**params)
+    notify.assert_called_once_with("demo-p4", form["generation"], "fps", revision, 20)
+    params["choices"].assert_not_called()
+
+
+def test_model_choices_omit_private_and_disabled_values(model_config):
+    from plugins.qt_frontend.dependencies import model_selection
+
+    cfg, _, _ = model_config
+    cfg.llm_saved_providers.value["demo"]["模型列表"].extend(["sk-private", "https://private.example", "token:hidden"])
+    assert model_selection.assistant_model_choices_v1() == ["MiniMax:DeepSeek-Flash", "MiniMax #2:Other"]

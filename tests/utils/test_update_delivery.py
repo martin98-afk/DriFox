@@ -18,7 +18,6 @@ def checker(qtbot, monkeypatch):
         current_version="1.0",
         allow_beta_update=SimpleNamespace(value=False),
     )
-    monkeypatch.setattr(ui, "base_settings", lambda: cfg)
     monkeypatch.setattr(desktop_updates, "Settings", SimpleNamespace(get_instance=lambda: cfg))
     monkeypatch.setattr(ui.UpdateChecker, "_instance", None)
     parent = ui.QWidget()
@@ -42,14 +41,15 @@ def checker(qtbot, monkeypatch):
     ],
 )
 def test_release_order(a, b, expected):
-    assert ui.UpdateChecker._compare_versions(None, a, b) == expected
+    assert desktop_updates.compare_versions(a, b) == expected
 
 
-def test_new_check_clears_obsolete_update(checker):
+def test_new_check_clears_obsolete_update(checker, monkeypatch):
     seen = []
     checker.update_available_changed.connect(seen.append)
-    checker._on_check_finished({"tag_name": "v2.0"})
-    checker._on_check_finished({"tag_name": "v1.0"}, silent=True)
+    offer(checker, monkeypatch, [])
+    monkeypatch.setattr(utils.AsyncUpdateChecker, "start", lambda self: self.check_finished.emit({"tag_name": "v1.0"}))
+    checker.check_update(silent=True)
     assert checker.get_available_update() is None
     assert seen[-1] is None
 
@@ -63,6 +63,19 @@ def test_late_check_does_not_replace_newer_available_release(checker, monkeypatc
     checks[-1].check_finished.emit({"tag_name": "v3.0"})
     earlier.check_finished.emit({"tag_name": "v2.0"})
     assert checker.get_available_update()["version"] == "3.0"
+
+
+def test_late_upgrade_and_mutable_listeners(checker, monkeypatch):
+    checks = []
+    monkeypatch.setattr(utils.AsyncUpdateChecker, "start", lambda self: checks.append(self))
+    checker.finished.connect(lambda release: release.clear())
+    checker.update_available_changed.connect(lambda state: state["release"].clear())
+    checker.check_update(silent=True)
+    checker.check_update()
+    checks[1].check_finished.emit({"tag_name": "v2.0"})
+    checks[0].check_finished.emit({"tag_name": "v3.0"})
+    assert checker.get_available_update() == {"version": "3.0", "release": {"tag_name": "v3.0"}}
+    assert not hasattr(checker, "cfg")
 
 
 def offer(checker, monkeypatch, assets):
@@ -358,7 +371,7 @@ def test_invalid_installer_name_never_reaches_transport(checker, monkeypatch, na
 
 def test_download_target_pinned_and_proxy_gets_no_credentials(checker, monkeypatch):
     monkeypatch.setattr(ui.platform, "system", lambda: "Windows")
-    checker.cfg.github_token.value = "synthetic"
+    desktop_updates.Settings.get_instance().github_token.value = "synthetic"
     transport = Mock()
     monkeypatch.setattr(utils, "DownloadThread", transport)
     monkeypatch.setattr(update_proxy, "rewrite_url", lambda url: "https://example.invalid/" + url)

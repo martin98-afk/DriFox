@@ -689,7 +689,7 @@ class ProjectMixin(ConversationHost):
         self._refresh_project_branch_style()
         self._update_branch()
         # 保存上次状态（默认项目存 app_state.json，不入系统配置）
-        base_state.set("current_project", project)
+        base_state.remember_project(project)
         # 更新 tool_resources 的当前项目
         if self.backend and self.backend.tool_resources:
             self.backend.tool_resources.set_current_project(project)
@@ -791,7 +791,7 @@ class ProjectMixin(ConversationHost):
         if self.backend and self.backend.tool_resources:
             self.backend.tool_resources.set_current_project(project)
         # 保存上次状态
-        base_state.set("current_project", project)
+        base_state.remember_project(project)
         # 🐛 修复：切换项目时无条件同步工作目录，
         # 否则 tool_resources.get_workdir() 残留旧项目 → PreUserMessage hook 的
         # 项目上下文显示旧项目根目录。
@@ -827,8 +827,7 @@ class ProjectMixin(ConversationHost):
         """同步活跃窗口中的项目上下文，避免后续保存沿用旧项目名。"""
         from ... import window_registry
 
-        if old_name != new_name and base_state.get("current_project", "") == old_name:
-            base_state.set("current_project", new_name)
+        base_state.project_renamed(old_name, new_name)
         for win in window_registry.alive_window_instances():
             if getattr(win, "_is_destroyed", False):
                 continue
@@ -909,14 +908,13 @@ class ProjectMixin(ConversationHost):
                 return
 
             # 如果归档的是当前项目，切换到默认项目
-            if project_name == self._current_project:
-                default_project = "默认项目"
+            default_project = base_state.project_removed(project_name, self._current_project)
+            if default_project is not None:
                 self._current_project = default_project
                 self.backend.current_project = default_project
                 self._project_label.setText(default_project)
                 self._refresh_project_branch_style()
                 self._update_branch()
-                base_state.set("current_project", default_project)
                 # 同步当前项目到 tool_resources
                 if self.backend and self.backend.tool_resources:
                     self.backend.tool_resources.set_current_project(default_project)
@@ -1015,14 +1013,13 @@ class ProjectMixin(ConversationHost):
             pass
 
         # 如果删除的是当前项目，切换到默认项目（同归档流程）
-        if project_name == self._current_project:
-            default_project = "默认项目"
+        default_project = base_state.project_removed(project_name, self._current_project)
+        if default_project is not None:
             self._current_project = default_project
             self.backend.current_project = default_project
             self._project_label.setText(default_project)
             self._refresh_project_branch_style()
             self._update_branch()
-            base_state.set("current_project", default_project)
             if self.backend and self.backend.tool_resources:
                 self.backend.tool_resources.set_current_project(default_project)
             if self._current_session_id in project_ids:

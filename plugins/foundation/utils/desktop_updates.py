@@ -1,5 +1,6 @@
 """更新检查与下载。只允许对本轮检查选定的安装包执行下载或取消。"""
 
+from copy import deepcopy
 import os
 import platform
 import tempfile
@@ -21,6 +22,21 @@ def preferences():
         "update_proxy_prefix": str(cfg.update_proxy_prefix.value or ""),
         "update_proxy_url": str(cfg.update_proxy_url.value or ""),
     }
+
+
+def auto_check_enabled():
+    return bool(Settings.get_instance().auto_check_update.value)
+
+
+def set_update_option(key: str, enabled: bool) -> bool:
+    """只接收更新页的两个布尔选项，不对外提供通用配置写入。"""
+    if key not in ("auto_check_update", "allow_beta_update") or type(enabled) is not bool:
+        raise ValueError("无效的更新设置")
+    cfg = Settings.get_instance()
+    item = getattr(cfg, key)
+    if bool(item.value) != enabled:
+        cfg.set(item, enabled, save=True)
+    return enabled
 
 
 def set_mode(mode):
@@ -100,36 +116,61 @@ def _prepare(asset, progress, finished, failed, cancelled):
     return path, job.start, lambda: job.requestInterruption()
 
 
-def check(done, failed):
-    cfg = Settings.get_instance()
-    worker = utils.AsyncUpdateChecker()
-    worker.platform = cfg.patch_platform.value
-    worker.repo = cfg.github_repo
-    worker.token = cfg.github_token.value
-    worker.allow_beta = cfg.allow_beta_update.value or is_prerelease(cfg.current_version)
-    variant = getattr(cfg, "build_variant", "pyqt5")
+class UpdateChecks:
+    """每个桌面检查器独立排序。检查完成信号经 dispatch 在界面线程串行交付。"""
 
-    def received(release):
-        assets = (release or {}).get("assets") or []
-        selected = pick_asset(
-            [item for item in assets if isinstance(item, dict) and item.get("browser_download_url")],
-            platform.system().lower(),
-            variant,
-        )
-        # 完成信号也会通知其他界面，固定下载目标，防止可变 release 被接收方改写。
-        target = dict(selected) if selected else None
+    def __init__(self):
+        self._request = 0
+        self._accepted = 0
+        self._offered = ""
 
-        def prepare(progress, finished, error, cancelled):
-            return _prepare(target, progress, finished, error, cancelled)
+    def check(self, finished, available, current, failed):
+        """每轮通知原始结果。有效结果另通知可下载版本或已是最新，迟到结果只允许升级。"""
+        self._request += 1
+        request = self._request
+        cfg = Settings.get_instance()
+        installed = cfg.current_version
+        worker = utils.AsyncUpdateChecker()
+        worker.platform = cfg.patch_platform.value
+        worker.repo = cfg.github_repo
+        worker.token = cfg.github_token.value
+        worker.allow_beta = cfg.allow_beta_update.value or is_prerelease(installed)
+        variant = getattr(cfg, "build_variant", "pyqt5")
 
-        done(release, prepare)
+        def received(release):
+            # 外部监听者可能改写对象，甚至同步发起下一次检查。广播后再判定请求顺序。
+            finished(deepcopy(release))
+            tag = release.get("tag_name") if isinstance(release, dict) else None
+            version = tag.lstrip("vV") if isinstance(tag, str) else ""
+            if not version:
+                return
+            if request < self._accepted and compare_versions(version, self._offered or installed) <= 0:
+                return
+            self._accepted = max(request, self._accepted)
+            if compare_versions(version, installed) <= 0:
+                self._offered = ""
+                current(installed)
+                return
+            self._offered = version
+            assets = release.get("assets") or []
+            selected = pick_asset(
+                [item for item in assets if isinstance(item, dict) and item.get("browser_download_url")],
+                platform.system().lower(),
+                variant,
+            )
+            target = dict(selected) if selected else None
 
-    worker.check_finished.connect(received)
-    worker.error.connect(failed)
-    worker.start()
+            def prepare(progress, done, error, cancelled):
+                return _prepare(target, progress, done, error, cancelled)
+
+            available({"version": version, "release": deepcopy(release)}, prepare)
+
+        worker.check_finished.connect(received)
+        worker.error.connect(failed)
+        worker.start()
 
 
-def pick_asset(assets, system, variant):
+def pick_asset(assets, system, variant="pyqt5"):
     """按当前平台与构建变体挑选安装包。
 
     变体无命中时退回本平台第一个包：历史 Release 只有无后缀的 PyQt5 包，

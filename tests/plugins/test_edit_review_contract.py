@@ -27,15 +27,3 @@ def test_cancel_or_snapshot_replacement_prevents_staging(tmp_path):
         edit_review.toggle_change(target, tmp_path, pair, set(), 0, True, confirm, stage)
     stage.assert_not_called()
     assert target.read_bytes() == b"new"
-
-
-def test_cleanup_bound_to_application_data(monkeypatch, tmp_path):
-    from plugins.foundation.utils import edit_review
-
-    cleanup = Mock(return_value={"file_backups_removed": ["sensitive"], "snapshots_removed": []})
-    monkeypatch.setattr(edit_review, "get_app_data_dir", lambda: tmp_path)
-    monkeypatch.setattr(edit_review.versions, "cleanup_backups_partitioned", cleanup)
-    assert edit_review.cleanup(0) == {"edits": 0, "snapshots": 0}
-    cleanup.assert_not_called()
-    assert edit_review.cleanup(100) == {"edits": 1, "snapshots": 0}
-    cleanup.assert_called_once_with(tmp_path / "backups", 100)

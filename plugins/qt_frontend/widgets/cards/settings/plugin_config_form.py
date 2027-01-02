@@ -146,23 +146,23 @@ def evaluate_config_status(plugin_name: str, schema=None) -> Tuple[str, list]:
 _forms = WeakSet()
 
 
-def refresh_config_field(plugin, field, value):
+def refresh_config_field(plugin, generation, key, revision, value):
     """同步已打开表单的单个控件，不重填其他编辑中的字段。"""
     for form in tuple(_forms):
         if sip.isdeleted(form) or form._plugin_name != plugin:
             continue
-        current = next((row for row in form._form_fields if row.key == field.key), None)
-        if not current or not ui_settings.matches_local_field(plugin, form._generation, current.revision, field):
+        current = next((row for row in form._form_fields if row.key == key), None)
+        if not current or form._generation != generation or current.revision != revision:
             continue
-        control = form._rows.get(field.key)
-        if control is None or (field.type == "text" and control.isModified()):
+        control = form._rows.get(key)
+        if control is None or (current.type == "text" and control.isModified()):
             continue
         form._echoing = True
         try:
-            form._apply_value(control, field, value)
+            form._apply_value(control, current, value)
         finally:
             form._echoing = False
-        form.valueChanged.emit(field.key)
+        form.valueChanged.emit(key)
 
 
 class PluginConfigForm(QWidget):

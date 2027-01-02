@@ -1,3 +1,4 @@
+from copy import deepcopy
 import glob
 import os
 import platform
@@ -14,7 +15,6 @@ from PyQt5.QtWidgets import QApplication, QWidget
 from .qt.info_bar import InfoBar, InfoBarPosition
 
 from .dependencies import desktop_updates
-from .dependencies import base_settings
 
 
 class UpdateChecker(QWidget):
@@ -50,9 +50,7 @@ class UpdateChecker(QWidget):
             return
         self._initialized = True
         self._parent_ref = weakref.ref(parent) if parent else None
-        self.cfg = base_settings()
-
-        self.current_version = self.cfg.current_version
+        self._checks = desktop_updates.UpdateChecks()
         self._prepare_download = None
         self.download_thread = None
         self.installer_path = None
@@ -107,44 +105,18 @@ class UpdateChecker(QWidget):
         if parent is None:
             return
 
-        # 启动检查可能在手动检查之后才返回，提示策略跟随各自的请求。
-        request = self._check_revision = getattr(self, "_check_revision", 0) + 1
         def failed(message):
             if silent:
                 logger.warning("[更新] 自动检查失败：{}", message)
             else:
                 self.create_errorbar("检查更新失败", message)
 
-        desktop_updates.check(
-            lambda release, prepare: self._on_check_finished(release, silent, request, prepare), failed,
-        )
+        def available(state, prepare):
+            self._prepare_download = prepare
+            self._available_state = state
+            self.update_available_changed.emit(self.get_available_update())
 
-    def _on_check_finished(self, latest_release, silent=False, request=None, prepare=None):
-        """异步请求完成回调"""
-        # 通知外部监听者
-        self.finished.emit(latest_release)
-        if latest_release:
-            latest_version = (latest_release.get("tag_name") or "").lstrip("vV")
-            if not latest_version:
-                return
-            newer = self._compare_versions(latest_version, self.current_version) > 0
-            if request is not None:
-                last = getattr(self, "_last_successful_check", 0)
-                if request < last:
-                    # 迟到的检查仍可发现更高版本，但不能清除或降级已经展示的版本。
-                    current = (self._available_state or {}).get("version", self.current_version)
-                    if self._compare_versions(latest_version, current) <= 0:
-                        return
-                self._last_successful_check = max(request, last)
-            if newer:
-                # 发现新版本：不弹底部 InfoBar，广播给左下角下载按钮（点击才下载安装）
-                self._prepare_download = prepare
-                self._available_state = {
-                    "version": latest_version,
-                    "release": latest_release,
-                }
-                self.update_available_changed.emit(self.get_available_update())
-                return
+        def current(version):
             if self._available_state is not None:
                 self._available_state = None
                 self._prepare_download = None
@@ -154,16 +126,18 @@ class UpdateChecker(QWidget):
                 parent = self.parent_widget() or self
                 InfoBar.success(
                     title="已是最新版本",
-                    content=f"当前版本 {self.current_version} 已是最新",
+                    content=f"当前版本 {version} 已是最新",
                     position=InfoBarPosition.BOTTOM,
                     duration=3000,
                     parent=parent,
                 ).show()
 
+        self._checks.check(self.finished.emit, available, current, failed)
+
     # ── 下载入口（左下角系统设置左侧的下载按钮触发）────────────────
     def get_available_update(self):
         """当前检查到的新版本（None 表示没有）"""
-        return dict(self._available_state) if self._available_state else None
+        return deepcopy(self._available_state)
 
     def get_download_state(self) -> dict:
         if self.download_thread is not None:
@@ -214,11 +188,6 @@ class UpdateChecker(QWidget):
         except Exception as exc:
             self._handle_download_error(str(exc))
             return False
-
-    _PYSIDE6_MARK = "pyside6"
-
-    def _pick_asset(self, assets, system):
-        return desktop_updates.pick_asset(assets, system, getattr(self.cfg, "build_variant", "pyqt5"))
 
     def _on_download_progress(self, value: int, revision=None):
         """旧下载迟到的回执不能更新重试后的进度，取消后不再推进进度。"""
@@ -470,10 +439,3 @@ class UpdateChecker(QWidget):
             duration=2000,
             parent=self.parent_widget() or self,
         )
-
-    def _compare_versions(self, v1, v2):
-        return desktop_updates.compare_versions(v1, v2)
-
-
-def _is_prerelease(version: str) -> bool:
-    return desktop_updates.is_prerelease(version)

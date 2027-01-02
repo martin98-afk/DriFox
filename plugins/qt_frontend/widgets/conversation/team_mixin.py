@@ -29,7 +29,6 @@ from .team_state import (
     _mw_team_known_ids,
     _mw_team_member_id,
     _mw_team_member_ids,
-    _mw_team_runtime,
 )
 from .window_host import ConversationHost
 
@@ -694,46 +693,27 @@ class TeamConversationMixin(ConversationHost):
         Returns:
             成功创建的会话数
         """
-        created = []
-        runtime = (
-            _mw_team_runtime(self._get_team_manager(), self.backend, run_id, origin_session) if origin_session else None
+        receipt = history_edits(
+            "team_spawn", self.backend if origin_session else None,
+            self._create_team_member_session, agent_names, run_id=run_id, team_label=team_label,
+            team_name=team_name, leader_agent=leader_agent, origin_session=origin_session,
         )
-        leader_assigned = False
-        leader_role = str(leader_agent or "leader").strip()
-        for entry in agent_names or []:
-            is_dict = isinstance(entry, dict)
-            name = str(entry.get("agent_name", "") if is_dict else entry).strip()
-            if not name:
-                continue
-            profile = str(entry.get("model_profile", "") if is_dict else "").strip().lower()
-            is_leader = (not leader_assigned) and (name == leader_role)
-            if is_leader:
-                leader_assigned = True
-            session = self._create_team_member_session(
-                name,
-                run_id=run_id,
-                team_label=team_label,
-                team_name=team_name,
-                model_profile=profile,
-                agent_runtime=runtime,
-                is_leader=is_leader,
-            )
-            if session is not None:
-                created.append(session)
+        self._show_team_members(receipt, keep_current_active)
+        return receipt["count"]
+
+    def _show_team_members(self, receipt, keep_current_active=False):
         # 活跃成员集合（防 _cleanup_stale_members 误清）
         try:
             self._sync_active_windows_to_team_manager()
         except Exception:  # noqa: BLE001
             pass
-        # 切到首个成员会话（leader 在首位时即 leader）
-        if created and not keep_current_active:
+        if receipt["first"] and not keep_current_active:
             try:
-                _tmw = TabManagerWindow.get_instance()
-                if _tmw is not None:
-                    _tmw._bind_session(str(getattr(created[0], "session_id", "") or ""))
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"[_spawn_team_members] 切换到首个成员会话失败: {e}")
-        return len(created)
+                host = TabManagerWindow.get_instance()
+                if host is not None:
+                    host._bind_session(receipt["first"])
+            except Exception as exc:
+                logger.warning(f"[team] 切换到首个成员会话失败: {exc}")
 
     def _handle_team_add_member(self):
         """团队框"快速新建成员"交互：列出可选角色（可重复），选择后创建成员会话。
@@ -746,37 +726,11 @@ class TeamConversationMixin(ConversationHost):
         兜底：
         - 无模板且无成员 → InfoBar 提示先 /team --load=<模板> 或先加入成员
         """
-        tm_mgr = self._get_team_manager()
-        # 🛡️ M1'：get_template 必须按当前 run_id 过滤——多团队并存下顶层
-        # template 单槽被最新一次 /team --load 覆盖，导致快速新建成员弹窗
-        # 展示错误模板的角色（"快速新建混入其他团队角色"bug 根因）。
-        # 与 get_members(run_id=...) 的 M1' 过滤对齐——同源上下文同源过滤。
-        _target_run_id = self._team_run_id or ""
-        if not _target_run_id:
-            _sid = _mw_team_current_session_id(self)
-            if _sid:
-                try:
-                    _target_run_id = tm_mgr.get_member_run_id(_sid) or ""
-                except Exception:
-                    _target_run_id = ""
-        if not _target_run_id:
-            _target_run_id = tm_mgr.get_team_run_id()
-        template = tm_mgr.get_template_for_run_id(_target_run_id)
-        # 可选角色：模板 agents ∪ 当前成员角色（去重展示；选择时可重复创建）
-        all_agents: List[str] = []
-        if template and template.get("agents"):
-            all_agents = [a.get("agent_name") for a in template["agents"] if a.get("agent_name")]
-        # 🛡️ M1'：get_members 必须按当前 run_id 过滤——多团队并存下 tm_mgr 全量
-        # get_members() 含所有 run 的成员，会把别的团队成员混入快速新建弹窗
-        # （"弹窗全部团队显示最新新建的团队的成员"bug 根因）。ref_win 的
-        # _team_run_id 即为目标 run_id（团队框 UI 上下文）；空串时回退到
-        # team.json 顶层（兼容历史单团队语义）。
-        member_agents = [
-            m.get("agent_name") for m in tm_mgr.get_members(run_id=_target_run_id or None) if m.get("agent_name")
-        ]
-        for name in member_agents:
-            if name not in all_agents:
-                all_agents.append(name)
+        options = history_edits(
+            "team_member_options", _mw_team_current_session_id(self), self._team_run_id,
+        )
+        _target_run_id = options["run_id"]
+        all_agents = options["roles"]
         if not all_agents:
             _bottom_notice(
                 self,
@@ -838,103 +792,24 @@ class TeamConversationMixin(ConversationHost):
         3. 为每个旧成员角色建一个全新成员会话（空会话，归属新 run_id）；
         4. 切到新 leader 会话。
         """
-        tm_mgr = self._get_team_manager()
-        current_sid = _mw_team_current_session_id(self)
-        previous_run = ""
-        try:
-            if current_sid and tm_mgr.is_team_member(current_sid):
-                previous_run = tm_mgr.get_member_run_id(current_sid) or ""
-        except Exception:
-            previous_run = ""
-        if not previous_run:
-            previous_run = getattr(self, "_team_run_id", "") or ""
-        if not previous_run:
+        receipt = history_edits(
+            "team_new_task", self.history_manager, self._create_team_member_session,
+            _mw_team_current_session_id(self), getattr(self, "_team_run_id", ""),
+        )
+        if receipt["status"] == "unbound":
             return
-        members = tm_mgr.get_members(run_id=previous_run)
-        if not members:
+        if receipt["status"] == "empty":
             _bottom_notice(self, InfoBar.warning, "无法新建任务", "当前团队没有成员会话，无法新建任务", duration=4000)
             return
-
-        old_ids = [m["window_id"] for m in members if m.get("window_id")]
-        old_roles = []
-        for m in members:
-            mid = m.get("window_id")
-            if not mid:
-                continue
-            model_sel = None
-            runtime = ""
-            try:
-                rec = self.history_manager.get_session_header(mid) if self.history_manager else None
-                md = (rec or {}).get("metadata") if isinstance(rec, dict) else None
-                from ...dependencies import agent_runtimes
-
-                runtime = agent_runtimes.session_choice(md)
-                if isinstance(md, dict) and isinstance(md.get("model"), dict):
-                    model_sel = md["model"]
-            except Exception:  # noqa: BLE001
-                model_sel = None
-            old_roles.append(
-                (str(m.get("agent_name") or "").strip(), str(m.get("model_profile") or "").strip(), model_sel, runtime)
-            )
-        team_label = ""
-        try:
-            team_label = (tm_mgr.get_template_for_run_id(previous_run) or {}).get("name") or ""
-        except Exception:
-            team_label = ""
-        new_run_id = tm_mgr.advance_run(previous_run, old_ids)
-        if not new_run_id:
+        if receipt["status"] == "changed":
             _bottom_notice(self, InfoBar.warning, "无法新建任务", "团队成员状态已变化，请重试", duration=4000)
             return
-        # 旧成员会话离队（旧会话记录/历史保留，仅解绑成员身份）
-        for mid in old_ids:
-            try:
-                tm_mgr.leave_team(mid)
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"[_handle_team_new_task] 旧成员会话离队失败 {str(mid)[:8]}: {e}")
-        created = []
-        leader_assigned = False
-        for role, profile, model_sel, runtime in old_roles:
-            if not role:
-                continue
-            is_leader = (not leader_assigned) and role == "leader"
-            if is_leader:
-                leader_assigned = True
-            session = self._create_team_member_session(
-                role,
-                run_id=new_run_id,
-                team_label=team_label,
-                model_profile=profile,
-                model_selection=model_sel,
-                agent_runtime=runtime,
-                is_leader=is_leader,
-            )
-            if session is not None:
-                created.append(session)
-        if created and not leader_assigned:
-            # 旧团队无 leader 角色成员（如全员 build/plan）：新团队不设 leader 会
-            # 导致外部消息改投/leader 移交等全部退化，兜底首个新成员担任 leader。
-            try:
-                first_sid = str(getattr(created[0], "session_id", "") or "")
-                if first_sid:
-                    tm_mgr.set_leader_window_id(first_sid)
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"[_handle_team_new_task] 兜底设置 leader 失败: {e}")
-        try:
-            self._sync_active_windows_to_team_manager()
-        except Exception:  # noqa: BLE001
-            pass
-        if created:
-            try:
-                tmw = TabManagerWindow.get_instance()
-                if tmw is not None:
-                    tmw._bind_session(str(getattr(created[0], "session_id", "") or ""))
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"[_handle_team_new_task] 切换到新成员会话失败: {e}")
+        self._show_team_members(receipt)
         _bottom_notice(
             self,
             InfoBar.success,
             "已新建任务",
-            f"已为 {len(created)} 个成员会话开启新一轮任务\n新 run: {new_run_id[:8]}…",
+            f"已为 {receipt['count']} 个成员会话开启新一轮任务\n新 run: {receipt['run_id'][:8]}…",
             duration=4000,
         )
 

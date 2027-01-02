@@ -712,6 +712,74 @@ def fallback_prompt(name, remainder):
     return entry.prompt_text if entry else ""
 
 
+def clear_turn_prompt(session):
+    meta = getattr(session, "metadata", None)
+    if isinstance(meta, dict):
+        meta.pop("_pending_command", None)
+        meta.pop("_pending_skill", None)
+
+
+def stage_command(session, name, remainder, *, prompt=None):
+    """普通命令和函数降级复用同一轮提示词契约。"""
+    from ...services.session_actions import _turn
+
+    if session:
+        text = fallback_prompt(name, remainder) if prompt is None else prompt
+        _turn(session, command={"prompt_text": text, "command_name": name, "remainder": remainder or ""})
+
+
+def stage_skill(session, text, project_dir):
+    """仅在命令未命中时调用。完整技能名优先，开关操作交回原来的交互入口。"""
+    from loguru import logger
+
+    from ...dependencies import base_resources
+    from ...services.session_actions import _turn
+
+    parts = text[1:].split(maxsplit=1) if text.startswith("/") else []
+    if not parts:
+        return None
+    name = parts[0]
+    if not base_resources.get_skill_by_name(name, project_dir=project_dir):
+        raw, _ = CommandManager.parse_suffixed_name(name)
+        if not raw or raw == name or not base_resources.get_skill_by_name(raw, project_dir=project_dir):
+            return None
+        name = raw
+    remainder = parts[1] if len(parts) > 1 else ""
+    if remainder in ("--enable", "--disable"):
+        return {"name": name, "enable": remainder == "--enable"}
+    success, content, workspace = base_resources.load_skill(name, project_dir=project_dir)
+    if not success:
+        logger.warning(f"[Skill] load_skill failed for '{name}': content={len(content)}")
+    elif session:
+        _turn(session, skill={"name": name, "content": content, "workspace": workspace, "remainder": remainder})
+    return None
+
+
+def take_turn_prompt(session, text):
+    """排队前摘下本条命令或技能，避免后续输入覆盖。"""
+    from copy import deepcopy
+
+    meta = getattr(session, "metadata", None)
+    if not isinstance(meta, dict) or not text.startswith("/"):
+        return {}
+    return {
+        key: deepcopy(meta.pop(field))
+        for key, field in (("command", "_pending_command"), ("skill", "_pending_skill"))
+        if field in meta
+    }
+
+
+def restore_turn_prompt(session, prompt):
+    """拒绝或取消时只恢复原来的命令或技能，不覆盖新输入。"""
+    from ...services.session_actions import _turn
+
+    meta = getattr(session, "metadata", None)
+    if not isinstance(meta, dict) or "_pending_command" in meta or "_pending_skill" in meta:
+        return
+    if isinstance(prompt, dict) and set(prompt) in ({"command"}, {"skill"}):
+        _turn(session, **prompt)
+
+
 def parse_input(text, preferred_display_type=None, *, select_section=False):
     """Produce a dispatch plan only. The caller retains all confirmation and permission checks."""
     manager = CommandManager.get_instance()

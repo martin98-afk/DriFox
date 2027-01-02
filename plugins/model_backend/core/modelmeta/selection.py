@@ -90,6 +90,64 @@ def restore_frontend_selection(
     return cid, configs.get(cid, {}).get("模型名称", "") if cid else "", "default"
 
 
+def reload_window_selection(
+    saved, previous_identity, old_provider, old_model, *, selected, anchor, anchored, force_global,
+    pending, manual, aliases,
+):
+    """一次解析窗口重载与延迟历史恢复。只使用本窗口的标识，不写全局选择。"""
+    configs = provider_configs(saved)
+    cid, model, reason = restore_frontend_selection(
+        configs, old_provider, old_model, previous_identity,
+        selected=selected, anchor=anchor, anchored=anchored, force_global=force_global,
+    )
+    anchored = anchored or bool(cid)
+    if pending and not manual and configs:
+        name, provider, config_id = pending
+        evidence = {"role": "assistant", "model_name": name, "provider_name": provider, "config_id": config_id}
+        result = message_target_v1(configs, aliases, [evidence])
+        if result["state"] == "resolved" and (cid, model) != (result["config_id"], result["model_name"]):
+            cid, model, reason = result["config_id"], result["model_name"], "history"
+            manual = True
+    return {
+        "configs": configs, "config_id": cid, "model_name": model, "reason": reason, "anchored": anchored,
+        "pending": pending if not configs and not manual else None, "manual": manual,
+    }
+
+
+def provider_edit_target(identities, aliases, display, current):
+    """优先使用选择卡的精确映射。失效映射不能指向另一个账号。"""
+    if display:
+        mapped = aliases.get(display)
+        if mapped:
+            return mapped if mapped in identities else ""
+        for cid, names in identities.items():
+            if display in names:
+                return cid
+    return current if current in identities else ""
+
+
+def assistant_model_choices_v1():
+    """复用桌面选择器的重名消歧与禁用过滤，只向工具返回公开名称。"""
+    import re
+
+    private = re.compile(
+        r"://|[?&=]|#(?![0-9]+:)|(?:^|[:\s])(?:sk-|bearer\s)|api[_-]?key|password|token\s*:", re.I
+    )
+    choices = []
+    configs = provider_configs(base_settings().llm_saved_providers.value or {})
+    for cid, config in configs.items():
+        name = config.get("display_name", "")
+        if not name or ":" in name or config.get("capability_type", "chat") != "chat":
+            continue
+        if provider_id(configs, name) != cid:
+            continue
+        for model in provider_models(config, cid):
+            value = f"{name}:{model}"
+            if model and value.isprintable() and len(value) <= 160 and value == value.strip() and not private.search(value):
+                choices.append(value)
+    return choices
+
+
 def frontend_model_options(configs: dict) -> list[dict]:
     """Command-picker projection, including capability notes and unique display names."""
     options = []

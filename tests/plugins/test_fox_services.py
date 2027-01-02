@@ -16,7 +16,6 @@ from fox_runtime.observations import SECTIONS, RuntimeViews
 from tests.plugins.fox_session_probe import make_turn, run_session
 from plugins.runtime_bridge.execution.delegation import SubAgentExecutor
 from plugins.runtime_service.registries import agent_runtime_registry as runtimes
-from plugins.qt_frontend.main_widget import _mw_team_runtime
 
 PREFIX = "service.fox-runtime:"
 NAME = "fox-runtime"
@@ -314,10 +313,10 @@ def test_explicit_parent_choice_for_members_and_children(runtime, services, monk
     session = NS(metadata={"agent_runtime": runtime}, is_temp=False)
     team = NS(get_leader_window_id=lambda run_id: "", origin_session=lambda run_id: "parent")
     backend = NS(get_current_session=lambda sid: session if sid == "parent" else None)
-    assert _mw_team_runtime(team, backend, "run") == NAME
+    assert runtimes.team_choice(team, backend, "run") == NAME
     team.get_leader_window_id = lambda run_id: "leader"
-    assert _mw_team_runtime(team, backend, "run", "parent") == NAME
-    assert _mw_team_runtime(team, backend, "run") == ""
+    assert runtimes.team_choice(team, backend, "run", "parent") == NAME
+    assert runtimes.team_choice(team, backend, "run") == ""
     child = SubAgentExecutor("t", "role", "task", {}, None, tool_resources=NS(_backend=backend))
     child._task_session_id = "parent"
     child._runtime_grant = child._delegate([])
@@ -358,13 +357,23 @@ def test_consumer_hints_disappear_when_service_is_revoked(services, monkeypatch,
     run_session(driver, make_turn("s", task="task"), grant)
     if optional_trace_ui:
         assert "Fox" in _fox_status("s")
-    assert "Fox" in team._member_detail(team._permission_reader(), "s")
+    # Team members now consume the scoped presentation DTO rather than the
+    # retired private UI permission reader. Runtime-specific details must not
+    # be copied into that DTO, even when the optional service is available.
+    raw_team = {"run_id": "r", "runs": {"r": {"members": [
+        {"window_id": "s", "agent_name": "leader", "capability": {"private": "Fox"}},
+    ], "leader": "s", "states": {"s": "idle"}}}}
+    visible_team = team._presentation.project(raw_team, "s")
+    assert visible_team["runs"]["r"]["members"][0]["window_id"] == "s"
+    assert "Fox" not in json.dumps(visible_team)
+    assert not team._presentation.project(raw_team, "other")["runs"]
     assert "delegation_end" in subagent._runtime_hint("s", "task")
     assert not subagent._runtime_hint("other", "task")
     unload()
     if optional_trace_ui:
         assert not _fox_status("s")
-    assert not team._member_detail(team._permission_reader(), "s")
+    assert PREFIX + "hooks" not in pool
+    assert team._presentation.project(raw_team, "s") == visible_team
     assert not subagent._runtime_hint("s", "task")
 
 

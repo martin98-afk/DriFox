@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -111,7 +110,11 @@ class MessageActionsMixin(ConversationHost):
         if not session:
             return False
 
-        # === 1. 删除 UI 卡片：从 card 到末尾 ===
+        if not history_edits("truncate", session, round_index):
+            return False
+        self._session_dirty = True
+
+        # 删除 UI 卡片：从 card 到末尾
         if card is not None:
             # 找到 card 在 chat_layout 中的索引
             card_layout_idx = -1
@@ -146,24 +149,7 @@ class MessageActionsMixin(ConversationHost):
                     if len(alive) != len(batch):
                         self._batch_cards[batch_idx] = alive if alive else None
 
-        # === 2. 基于 session.messages 计算截断位置 ===
-        canonical_messages = engine_messages.consolidate_messages(session.messages)
-        round_ranges = engine_messages.get_user_round_ranges(canonical_messages)
-
-        if round_index < 0 or round_index >= len(round_ranges):
-            return False
-
-        cutoff_index = round_ranges[round_index][0]
-
-        # === 3. 截断 session.messages ===
-        # 🛡️ 使用 canonical_messages 而非 session.messages，确保 cutoff_index（来自
-        # canonical 的 round_ranges）与截断目标一致。consolidate_messages 可能过滤掉
-        # 非标准消息，直接对 session.messages 切片会导致取错位置。
-        session.set_messages(canonical_messages[:cutoff_index], preserve_compaction=False)
-        self._session_dirty = True  # 🛡️ 截断修改了消息列表，脏标记兜底
-        # [T23 改动3] 截断 = 尾部卡片离场，节点定位结构变化
-
-        # === 4. 同步 _message_batch 和 _batch_cards 到 session 的新状态 ===
+        # 同步批次与截断后的会话。
         self._message_batch = engine_messages.group_messages_for_display(
             session.messages, compaction_cache=getattr(session, "compaction_cache", None)
         )
@@ -334,16 +320,10 @@ class MessageActionsMixin(ConversationHost):
         if session is None or round_index is None:
             return None
         try:
-            canonical = engine_messages.consolidate_messages(session.messages)
-            round_ranges = engine_messages.get_user_round_ranges(canonical)
-            if not (0 <= round_index < len(round_ranges)):
+            selection = history_edits("removed_messages", session, round_index, through_tail=kind == KIND_UNDO_TO_ROUND)
+            if not selection:
                 return None
-            start_idx, end_idx = round_ranges[round_index]
-            if kind == KIND_UNDO_TO_ROUND:
-                end_idx = len(canonical)
-            removed = list(canonical[start_idx:end_idx])
-            if not removed:
-                return None
+            start_idx, removed = selection
             return UndoEntry(
                 session_id=session.session_id,
                 messages=removed,
@@ -796,6 +776,12 @@ class MessageActionsMixin(ConversationHost):
             idx for w in widgets_to_remove if isinstance((idx := getattr(w, "_message_index", None)), int)
         ]
 
+        # 在摘除界面元素前复核轮次，拒绝过期选择时保留原界面。
+        success, old_count, new_count = truncate_and_remove_round(session, round_index, round_ranges)
+        if not success:
+            logger.warning("[DELETE] 目标轮次已变化，取消删除")
+            return
+
         from ..ui_helpers import delete_widgets_from_layout
 
         delete_widgets_from_layout(widgets_to_remove, self.chat_layout)
@@ -805,13 +791,6 @@ class MessageActionsMixin(ConversationHost):
         logger.info(
             f"[DEBUG-diagnose-welcome] _delete_user_round AFTER UI delete: chat_layout.count = {self.chat_layout.count()}"
         )
-
-        # === 2. 更新 session 数据 ===
-        success, old_count, new_count = truncate_and_remove_round(session, round_index, round_ranges)
-        if not success:
-            # [DEBUG-diagnose-welcome] 记录 truncate 失败
-            logger.info("[DEBUG-diagnose-welcome] _delete_user_round: truncate_and_remove_round FAILED")
-            return
 
         log_deletion_stats(round_index, len(widgets_to_remove), old_count, new_count)
 
@@ -1258,44 +1237,21 @@ class MessageActionsMixin(ConversationHost):
         if not session:
             return None
 
-        raw = list(getattr(session, "messages", None) or [])
-        canonical = engine_messages.consolidate_messages(session.messages)
-        if not canonical:
-            return None
-        # 原始下标 → canonical 下标。
-        # ⚠️ 必须单趟 O(n)：曾写成「对每个 probe 重扫 raw[:probe+1] 并逐条
-        # normalize_message」，那是 O(n²) 次 normalize —— 3000 条会话点一下
-        # 分支就是数百万次调用，UI 直接卡死。
-        # 非法条目（非法 role / 空 assistant / 缺 tool_call_id 的 tool）在
-        # canonical 里不存在，映射落到**前一条有效消息**（也就是「切到最后一条
-        # 真实存在的消息」），这是安全回退而非错位。
-        idx = max(0, min(int(message_index), len(raw) - 1)) if raw else 0
-        canon_index = 0
-        seen = -1
-        for i, m in enumerate(raw):
-            if engine_messages.normalize_message(m) is not None:
-                seen += 1
-            if i == idx:
-                canon_index = max(0, seen)
-                break
-        branch_messages = [copy.deepcopy(m) for m in engine_messages.truncate_messages_at(canonical, canon_index)]
-        if not branch_messages:
-            logger.warning(f"[msg-branch] 截断后消息为空，取消分支: index={message_index}")
-            return None
-
         src = source_window or self
-        base_name = (session.name or "对话").replace(" [分支]", "")
+        if src is not self and src.session_manager.get_current_session() is not session:
+            return None
+        selection = history_edits("branch_selection", session, message_index=message_index)
+        if not selection:
+            return None
+        branch_messages = selection["messages"]
         tm = TabManagerWindow.get_instance() or TabManagerWindow.create_instance()
-        try:
-            new_window = tm.spawn_tab(
-                src,
-                branch=True,
-                branch_messages=branch_messages,
-                branch_name=f"{base_name} [分支]",
-                project=getattr(src, "_current_project", None),
-            )
-        except TypeError:
-            new_window = tm.spawn_tab(src, branch=True)
+        new_window = tm.spawn_tab(
+            src,
+            branch=True,
+            branch_messages=branch_messages,
+            branch_name=selection["name"],
+            project=getattr(src, "_current_project", None),
+        )
         if new_window is None:
             logger.warning("[msg-branch] spawn_tab 返回 None，分支未创建")
             return None
@@ -1319,54 +1275,28 @@ class MessageActionsMixin(ConversationHost):
         if not session:
             return
 
-        canonical_messages = engine_messages.consolidate_messages(session.messages)
-        round_ranges = engine_messages.get_user_round_ranges(canonical_messages)
-
-        resolved_round = round_index
-        if resolved_round < 0 or resolved_round >= len(round_ranges):
-            # 从消息批次位置反推所属回合。
-            resolved_round = -1
-        if resolved_round < 0 and message_index >= 0:
-            computed = 0
-            for idx in range(message_index):
-                if (
-                    idx < len(self._message_batch)
-                    and self._message_batch[idx]
-                    and self._message_batch[idx][0].get("role") == "user"
-                ):
-                    computed += 1
-            if computed < len(round_ranges):
-                resolved_round = computed
-
-        if resolved_round < 0 or resolved_round >= len(round_ranges):
+        fallback = None
+        if 0 <= message_index < len(self._message_batch) and self._message_batch[message_index]:
+            fallback = self._get_user_round_index_for_batch_index(message_index)
+        selection = history_edits("branch_selection", session, round_index=round_index, fallback_round=fallback)
+        if not selection:
             logger.warning(f"[card-branch] cannot determine valid round_index: {round_index}/{message_index}")
             return
 
-        # 含该 round 的全部消息（含本条助手回复）→ 新会话的初始上下文
-        cutoff = round_ranges[resolved_round][1]
-        branch_messages = canonical_messages[:cutoff]
-        if not branch_messages:
-            return
-
-        base_name = (session.name or "对话").replace(" [分支]", "")
-        branch_name = f"{base_name} [分支]"
+        branch_messages = selection["messages"]
+        branch_name = selection["name"]
+        resolved_round = selection["round_index"]
         if self._prepare_large_branch(branch_messages, branch_name):
             return
-        project = self._current_project
 
         tm = TabManagerWindow.get_instance() or TabManagerWindow.create_instance()
-        try:
-            new_window = tm.spawn_tab(
-                self,
-                branch=True,
-                branch_messages=branch_messages,
-                branch_name=branch_name,
-                project=project,
-            )
-        except TypeError:
-            # 兼容：spawn_tab 未接受 branch_messages 时回退为整会话分支
-            new_window = tm.spawn_tab(self, branch=True, project=project)
-
+        new_window = tm.spawn_tab(
+            self,
+            branch=True,
+            branch_messages=branch_messages,
+            branch_name=branch_name,
+            project=self._current_project,
+        )
         if new_window is None:
             logger.warning("[card-branch] spawn_tab 返回 None，分支未创建")
             return

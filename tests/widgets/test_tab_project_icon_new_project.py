@@ -28,7 +28,9 @@ def _change_project(monkeypatch, *, archive=False, tabs=True):
     events = MagicMock()
     host._sync_working_directory = events.sync
     host._create_new_session = events.create
-    monkeypatch.setattr(project, "base_state", MagicMock())
+    state = MagicMock()
+    state.project_removed.return_value = "默认项目"
+    monkeypatch.setattr(project, "base_state", state)
     monkeypatch.setattr(project.TabManagerWindow, "get_instance", lambda: manager)
     monkeypatch.setattr(tab_manager_window, "_update_tab_icon", events.icon)
     if archive:
@@ -38,6 +40,7 @@ def _change_project(monkeypatch, *, archive=False, tabs=True):
         submit.assert_called_once()
         events.icon.assert_not_called()
         submit.call_args.kwargs["on_done"]([], True)
+        state.project_removed.assert_called_once_with("旧项目", "旧项目")
         assert host._current_project == "默认项目"
     else:
         OpenAIChatToolWindow._on_new_project_created(host, "新项目")

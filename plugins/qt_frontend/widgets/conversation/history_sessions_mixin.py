@@ -573,9 +573,7 @@ class HistorySessionMixin(ConversationHost):
         self._push_workbench_project(project, workdir)
         self._publish_project_changed(project, workdir)
         if project != previous:
-            from ...dependencies import base_state
-
-            base_state.set("current_project", project)
+            base_state.remember_project(project)
             if self._history_popup_card is not None:
                 self._history_popup_card.set_current_project(project)
             _refresh_project_icon(self, project)
@@ -893,11 +891,7 @@ class HistorySessionMixin(ConversationHost):
 
     def _discard_empty_session_history(self, session):
         """移除空会话的历史记录，保留当前草稿及撤销栈。"""
-        session._has_user_message_cached = False
-        removed = not self.history_manager or self.history_manager.delete_history_by_id(
-            session.session_id, missing_ok=True
-        )
-        session._empty_history_cleanup_pending = not removed
+        removed = history_edits("discard_empty", self.history_manager, session)
         self._session_dirty = not removed
         if not removed:
             logger.warning(f"[History] 空会话清理失败，保存时重试: {session.session_id}")
@@ -1108,7 +1102,7 @@ class HistorySessionMixin(ConversationHost):
         if not session or session.session_id != session_id or self._is_streaming:
             return
         if permanent:
-            removed = self.history_manager.delete_history_by_id(session_id)
+            removed = history_edits("delete_current", self._window_id, session_id)
             if removed:
                 if self.backend.file_recorder:
                     self.backend.file_recorder.clear_session(session_id)
@@ -1701,7 +1695,7 @@ class HistorySessionMixin(ConversationHost):
         # 如果会话有自己的项目，显示在标题上；默认项目跟随更新（下次启动落在该会话项目）
         session_project = session_record.get("project", "默认项目") or "默认项目"
         self._current_project = session_project
-        base_state.set("current_project", session_project)
+        base_state.remember_project(session_project)
         self.backend.current_project = session_project
         self._project_label.setText(session_project)
         self._refresh_project_branch_style()
@@ -2243,7 +2237,7 @@ class HistorySessionMixin(ConversationHost):
             # 同步项目；默认项目跟随更新（下次启动落在该会话项目）
             session_project = (activation.get("project") if context_bound else session_record.get("project")) or "默认项目"
             self._current_project = session_project
-            base_state.set("current_project", session_project)
+            base_state.remember_project(session_project)
             if not context_bound:
                 self.backend.current_project = session_project
             self._project_label.setText(session_project)

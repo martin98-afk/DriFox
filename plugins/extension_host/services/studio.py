@@ -113,21 +113,82 @@ def _validate(source, files):
     return capabilities
 
 
-def trial_files(project, name, version=""):
-    _check_name(name)
-    folder = _folder(project)
-    root = _version(folder, name, version) if version else folder / "work" / name
-    files = _tree(root)
+def _choice(files):
+    if _CHOICE not in files:
+        return None
+    raw = files[_CHOICE]
+    if len(raw) > 4096:
+        raise ValueError("ui/studio-choice.json 超过 4 KB")
+    try:
+        data = json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"ui/studio-choice.json 格式有误，{exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("ui/studio-choice.json 需要一个对象")
+    question, options, selected = data.get("question"), data.get("options"), data.get("selected")
+    if not isinstance(question, str) or not question.strip() or len(question) > 45 or not question.isprintable():
+        raise ValueError("ui/studio-choice.json 的 question 需要 1 到 45 个可见字符")
+    if (
+        not isinstance(options, list)
+        or not 2 <= len(options) <= 3
+        or not all(isinstance(s, str) and 0 < len(s) <= 6 and s.isprintable() and s.strip() == s for s in options)
+        or len(set(options)) != len(options)
+        or not isinstance(selected, str)
+        or selected not in options
+    ):
+        raise ValueError("ui/studio-choice.json 需要 2 到 3 个不同的短选项，每项最多 6 字，selected 须在其中")
+    return dict(question=question, options=options, selected=selected)
+
+
+def _work_source(folder, expected):
+    work = folder / "work"
+    roots = [path for path in work.iterdir() if path.is_dir() and not path.name.startswith(".")]
+    if len(roots) != 1:
+        raise ValueError(f"请在 {work} 下准备一个插件目录，当前找到 {len(roots)} 个")
+    source = roots[0]
+    _check_name(source.name)
+    if expected and source.name != expected:
+        raise ValueError("试制目录与目标插件名不符")
+    files = _tree(source)
     if Path("config.json") in files:
         raise ValueError("config.json 是运行时配置，请使用清单的 config_schema")
-    return files
+    return source, files
 
 
-def snapshot(project, name, version, previous=""):
+def preview_source_v1(project, expected):
+    source, files = _work_source(_folder(project), expected)
+    return {"name": source.name, "files": files, "digest": _fingerprint(files)}
+
+
+def matches_work_v1(project, name, files):
+    try:
+        _check_name(name)
+        return _work_source(_folder(project), name)[1] == files
+    except OSError, ValueError:
+        return False
+
+
+def check_snapshot_v1(project, name, version, files):
     _check_name(name)
+    current = _tree(_version(_folder(project), name, version))
+    if Path("config.json") in current or current != files:
+        raise ValueError("试用快照被改动，请重新加载工作区")
+
+
+def trial_changed_v1(files, baseline, selected):
+    if baseline is None or _fingerprint(files) != {k: v for k, v in baseline.items() if k != Path("config.json")}:
+        return True
+    if selected is None:
+        return False
+    choice = _choice(files)
+    return choice is None or selected != choice["selected"]
+
+
+def snapshot_v1(project, name, version, previous=""):
     folder = _folder(project)
-    source = folder / "work" / name
-    files = _tree(source)
+    source, files = _work_source(folder, name)
+    name = source.name
+    choice = _choice(files)
     capabilities = _validate(source, files)
     root = _version(folder, name, version)
     if previous:
@@ -141,7 +202,7 @@ def snapshot(project, name, version, previous=""):
     if problems:
         raise ValueError("\n".join(problems[:8]))
     ui_sources.validate_trial(root)
-    return root, files, capabilities
+    return dict(root=root, files=files, capabilities=capabilities, choice=choice)
 
 
 def _version(folder, name, version):

@@ -64,7 +64,7 @@ def test_catalogue_projects_status_and_public_manifest_without_manager(settings)
 
 def test_local_form_and_public_value_paths_are_separated(settings):
     name, schema, registry, _, store = settings
-    view = dependencies.ui_settings
+    view = settings_ui
     assert view.form_values(name)["token"] == "synthetic password only"
     assert "hidden" not in view.form_values(name)
     for key in ("token", "hidden", "source", "link", "unknown"):
@@ -128,9 +128,9 @@ def test_schema_replaced_between_validation_and_locked_save(settings, monkeypatc
 
     monkeypatch.setattr(PluginConfigStore, "set_values", replace_before_lock)
     with pytest.raises(ValueError):
-        dependencies.ui_settings.save_public_fields(name, {"visible": "stale"})
+        settings_ui.save_public_fields(name, {"visible": "stale"})
     registry.register(schema)
-    assert dependencies.ui_settings.save_form_field(
+    assert settings_ui.save_form_field(
         name, "visible", "stale", expected_field=schema.get_field("visible"),
     ) == (False, None)
     assert not store.get(name, "visible")
@@ -153,3 +153,12 @@ def test_local_control_rejects_replaced_fields_and_keeps_secrets_out_of_metadata
     assert not view.local_form_values_v1(name, generation, list(fields.values()))
     assert not view.save_local_control_v1(name, generation, "visible", fields["visible"], "stale")["saved"]
     assert store.get(name, "visible") == "abc"
+
+
+def test_desktop_contract_retires_unscoped_config_operations():
+    for method in (
+        "schema_for", "schemas", "form_values", "save_form_field", "public_value", "save_public_fields",
+        "assistant_keys", "assistant_row", "save_assistant", "matches_local_field",
+    ):
+        with pytest.raises((AttributeError, KeyError, PermissionError)):
+            getattr(dependencies.ui_settings, method)()

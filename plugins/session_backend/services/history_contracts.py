@@ -122,6 +122,23 @@ def open_history_v1(history, sid, hint, *, guard_archive=False):
     }
 
 
+def delete_current(scope_id, sid):
+    """人工确认后按原窗口重新定位会话。只使用对应连接持有的历史管理器。"""
+    from .clients import by_scope
+    from .session_access import is_current
+
+    if not _valid_id(scope_id) or not _valid_id(sid):
+        return False
+    client = by_scope(scope_id)
+    if not client or not is_current(client.backend, sid):
+        return False
+    backend = client.backend
+    session = backend.session_manager.get_current_session()
+    if not session or session.session_id != sid or session.is_temp or backend.session_removal_busy(sid):
+        return False
+    return bool(backend.history_manager and backend.history_manager.delete_history_by_id(sid))
+
+
 def archive_one_v1(history, sid, busy, on_done):
     """单会话归档仅确认请求的 ID。存储端在派发时复核存在性和移除保护。"""
     result = {"version": 1, "session_id": sid, "status": "rejected"}

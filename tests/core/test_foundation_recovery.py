@@ -184,3 +184,23 @@ def test_ui_listener_without_weakref_can_unsubscribe():
     bus.unsubscribe_plugin("demo")
     bus.publish("evt", n=3)
     assert seen == [1] and not bus.subscriptions()
+
+
+def test_desktop_project_selection_follows_rename_and_removal(data):
+    assert state.last_project() == "默认项目" and not data.exists()
+    state.remember_project("工作区")
+    state.project_renamed("其他", "新名称")
+    assert state.project_removed("其他", "工作区") is None
+    assert state.last_project() == "工作区"
+    state.project_renamed("工作区", "新名称")
+    assert json.loads(data.read_bytes())["current_project"] == "新名称"
+    assert state.project_removed("新名称", "新名称") == "默认项目"
+    assert state.last_project() == "默认项目"
+
+
+def test_project_selection_uses_existing_desktop_writer(data, monkeypatch):
+    submitted = []
+    monkeypatch.setattr(state, "_submit", submitted.append)
+    data.write_bytes(b'{"current_project":"demo"}')
+    state.project_renamed("demo", "next")
+    assert submitted == [{"current_project": "next"}]

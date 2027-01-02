@@ -459,22 +459,12 @@ def main(*, runtime, instance="Drifox"):
         except Exception:
             logger.exception("[DeferredStartup] 恢复锁屏远程失败")
 
-        # 备份容量清理（EU-G6）：分治配额，两类备份互不挤占
-        # - FileRecorder 备份（高频产物）：独立配额 = backup_limit_mb，排除 deleted/
-        # - 删除保护快照（误删后唯一恢复手段）：独立配额 = 总配额 1/4，下限 100MB
-        #   ⚠ 派生规则（1/4 + 下限 100MB）刻意如此：共享一个 FIFO 配额会让日常
-        #   编辑把快照挤干净 —— 安全功能静默失效，不可接受。
-        # - backup_limit_mb <= 0 = 不限（函数内部自处理，无需在此判 0）
-        # ⚠️ 必须走后台线程：实测扫盘 + 删除耗时随文件数线性增长
-        #   （144 文件 ≈ 87ms；2000 文件 ≈ 800ms；10000 文件 ≈ 11.7s），
-        #   主线程同步执行会冻结 UI 十秒级。清理本身无 UI 交互，后台安全。
+        # 后端按执行时配额清理两类备份。大量文件的扫描、删除必须放在后台。
         def _cleanup_backups() -> None:
             try:
                 from .dependencies import security_settings
-                from .dependencies import edit_review
 
-                limit = security_settings.backup_limit_mb()
-                edit_review.cleanup(limit)
+                security_settings.cleanup_backups()
             except Exception:
                 logger.exception("[DeferredStartup] 备份容量清理失败")
 

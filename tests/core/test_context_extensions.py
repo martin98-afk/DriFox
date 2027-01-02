@@ -364,7 +364,16 @@ def test_log_excerpt_can_move_after_join_and_persist_order(registry, monkeypatch
 
     page._action("toggle:tool_excerpt")
     assert order() == ("tool_excerpt", *others)
-    assert page._can_move("ingest", order(), 0, 1)
+    from plugins.qt_frontend.dependencies import context_editor
+
+    rows = context_editor.stage_rows("ingest", page.draft)
+    assert rows[0]["can_down"] and rows[1]["can_up"] and not rows[0]["can_up"]
+    before = page.draft
+    for invalid in [order()[:-1], (*order()[1:], order()[1]), (*order(), "task_state")]:
+        page._action("reorder:" + "|".join(invalid))
+        assert page.draft == before
+    page._action("toggle:task_state")
+    assert page.draft == before
     page._action("move:tool_excerpt:1")
     assert order() == (others[0], "tool_excerpt", *others[1:])
     for pos in (len(others), 2, 0):
@@ -441,3 +450,15 @@ def test_custom_plugin_phase_only_sets_initial_position():
     tiers = [SimpleNamespace(id=key, order=10, pipeline_phase=phase) for key, phase in (("a", 1), ("b", -1), ("c", 0))]
     assert [tier.id for tier in ordered_tiers(tiers, ())] == ["b", "c", "a"]
     assert [tier.id for tier in ordered_tiers(tiers, ("a", "c", "b"))] == ["a", "c", "b"]
+
+
+def test_editor_uses_resolver_dependencies_and_only_groups_changed_thresholds(registry, monkeypatch):
+    from plugins.qt_frontend.dependencies import context_editor
+
+    add_compression(registry, monkeypatch)
+    layout = PipelineLayout(excluded=("codex_compact",))
+    plan = context_editor.describe("send", layout)
+    assert any("codex_compact" in missing for missing in plan.missing_tiers.values())
+    assert context_editor.threshold_changes(
+        {"a::first": 1, "b::second": 2, "a::third": 3, "bad": 4}, {"a::first": 1}
+    ) == {"b": {"second": "2"}, "a": {"third": "3"}}

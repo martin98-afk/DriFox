@@ -575,11 +575,7 @@ class ReplyMixin(ConversationHost):
 
         # 新的用户输入重新解析提示词。失败/取消的前一条不能污染本轮。
         if not preserve_input and not hook_event and not ephemeral:
-            pending_session = self.session_manager.get_current_session()
-            pending_meta = getattr(pending_session, "metadata", None)
-            if isinstance(pending_meta, dict):
-                pending_meta.pop("_pending_command", None)
-                pending_meta.pop("_pending_skill", None)
+            command_parser.clear_turn_prompt(self.session_manager.get_current_session())
 
         # ---- 内置命令拦截（优先检查，不打断对话）----
         # 从卡片选中项获取偏好类型（选提示词就按提示词执行，选智能体就按智能体执行）
@@ -631,70 +627,19 @@ class ReplyMixin(ConversationHost):
                     # 智能体命令(非子智能体)：自动注入其设定的工具权限
                     # PROMPT 和 AGENT 类型均可触发（用户可能在卡片选了"提示词"而非"智能体"）
                     self._apply_agent_command_permissions(cmd_result.command_name)
-                    selected_text = cmd_result.replacement
-                    # 🆕 改为 PreUserMessage hook 注入模式：
-                    # 不再直接替换 user_text，而是将命令信息存入 session.metadata，
-                    # 供 engine.py → PreUserMessage hook 读取并注入提示词。
-                    session = self.session_manager.get_current_session()
-                    if session:
-                        session.metadata.pop("_pending_skill", None)
-                        session.metadata["_pending_command"] = {
-                            "prompt_text": selected_text,
-                            "command_name": cmd_result.command_name,
-                            "remainder": cmd_result.remainder or "",
-                        }
-                    # 用户消息保持原始输入不变（含 /xxx 前缀）
-                    # 命令提示词已通过 hook 注入，不再替换 user_text
-        # ---- 内置命令拦截结束 ----
-
-        # ---- 技能名称替换：/skillname → hook 注入技能内容 ----
+                    command_parser.stage_command(
+                        self.session_manager.get_current_session(),
+                        cmd_result.command_name,
+                        cmd_result.remainder,
+                        prompt=cmd_result.replacement,
+                    )
         if cmd_result is None and user_text.startswith("/"):
-            from ...dependencies import base_resources
-
-            parts = user_text[1:].split(maxsplit=1)
-            if parts:
-                # 确定实际技能名：优先用完整名 parts[0] 查找，失败才回退到 raw_name
-                # 修复：parse_suffixed_name 会把技能真名"my-skill"错误截断为"my"，
-                # 导致 get_skill_by_name("my") 查不到（技能实际叫"my-skill"）
-                raw_name, _ = command_parser.parse_suffixed_name(parts[0])
-                _proj_wd = self._get_current_workdir() or None
-                skill = base_resources.get_skill_by_name(parts[0], project_dir=_proj_wd)
-                if skill:
-                    skill_name = parts[0]
-                elif raw_name:
-                    skill = base_resources.get_skill_by_name(raw_name, project_dir=_proj_wd)
-                    skill_name = raw_name if skill else parts[0]
-                else:
-                    skill_name = parts[0]
-                if skill:
-                    remainder = parts[1] if len(parts) > 1 else ""
-                    # ── --enable / --disable 作为 FUNCTION 命令执行 ──
-                    if remainder == "--enable":
-                        self._execute_skill_toggle(skill_name, enable=True)
-                        return
-                    elif remainder == "--disable":
-                        self._execute_skill_toggle(skill_name, enable=False)
-                        return
-                    # 🆕 直接调用 load_skill 读取技能内容，通过 PreUserMessage hook 注入
-                    from ...dependencies import base_resources
-
-                    success, content, workspace = base_resources.load_skill(skill_name, project_dir=_proj_wd)
-                    if not success:
-                        logger.warning(f"[Skill] load_skill failed for '{skill_name}': content={len(content)}")
-                    if success:
-                        session = self.session_manager.get_current_session()
-                        if session:
-                            # 🛡️ 清除可能残留的旧 pending_command（防止劫持技能注入）
-                            session.metadata.pop("_pending_command", None)
-                            session.metadata["_pending_skill"] = {
-                                "name": skill_name,
-                                "content": content,
-                                "workspace": workspace,
-                                "remainder": remainder or "",
-                            }
-                    # 用户消息保持原始输入不变（含 /xxx 前缀）
-                    # 技能内容已通过 hook 注入，不再替换 user_text
-        # ---- 技能替换结束 ----
+            toggle = command_parser.stage_skill(
+                self.session_manager.get_current_session(), user_text, self._get_current_workdir() or None
+            )
+            if toggle:
+                self._execute_skill_toggle(toggle["name"], enable=toggle["enable"])
+                return
 
         # ---- 检查模型配置（用于后续判断图片支持）----
         # 历史会话仍可能携带已停用的模型名。和模型选择器共用停用规则，保留原草稿和附件。
@@ -1325,21 +1270,11 @@ class ReplyMixin(ConversationHost):
 
     @staticmethod
     def _take_busy_turn_prompt(session, text):
-        meta = getattr(session, "metadata", None)
-        if not isinstance(meta, dict) or not text.startswith("/"):
-            return {}
-        return {
-            key: copy.deepcopy(meta.pop(field))
-            for key, field in (("command", "_pending_command"), ("skill", "_pending_skill"))
-            if field in meta
-        }
+        return command_parser.take_turn_prompt(session, text)
 
     @staticmethod
     def _restore_busy_turn_prompt(session, prompt):
-        meta = getattr(session, "metadata", None)
-        if isinstance(meta, dict) and not any(key in meta for key in ("_pending_command", "_pending_skill")):
-            for key, value in prompt.items():
-                meta["_pending_" + key] = copy.deepcopy(value)
+        command_parser.restore_turn_prompt(session, prompt)
 
     def _dispatch_busy_send(
         self,
@@ -1381,9 +1316,10 @@ class ReplyMixin(ConversationHost):
             else:
                 if expected_request_id is not None:
                     extra["expected_request_id"] = expected_request_id
+                original_session = self.session_manager.get_current_session() if turn_prompt else None
                 if self._interject_message(user_text, image_paths, **extra) is False:
                     if turn_prompt:
-                        self._restore_busy_turn_prompt(self.session_manager.get_current_session(), turn_prompt)
+                        self._restore_busy_turn_prompt(original_session, turn_prompt)
                     return  # 拒绝时保留原始输入、附件和命令。
             if not preserve_input:
                 self._clear_input_area()

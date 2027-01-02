@@ -3,22 +3,21 @@
 from loguru import logger
 from PyQt5.QtCore import QObject, QThreadPool, pyqtSignal
 
-from ....dependencies import edit_review
+from ....dependencies import security_settings
 from ....qt.info_bar import InfoBar, InfoBarPosition
 
 
 class _Cleanup(QObject):
     finished = pyqtSignal(object, str)
 
-    def __init__(self, owner, limit):
+    def __init__(self, owner):
         super().__init__(owner)
-        self.limit = limit
         self.owner = owner
         self.finished.connect(self._done)
 
     def run(self):
         try:
-            result = edit_review.cleanup(self.limit)
+            result = security_settings.cleanup_backups()
             error = ""
         except Exception as exc:
             logger.warning(f"清理备份失败 {exc}")
@@ -50,7 +49,7 @@ class _Cleanup(QObject):
 def start_cleanup(owner, limit):
     if limit <= 0 or getattr(owner, "_backup_cleanup", None) is not None:
         return
-    owner._backup_cleanup = _Cleanup(owner, limit)
+    owner._backup_cleanup = _Cleanup(owner)
     if hasattr(owner, "clean_btn"):
         owner.clean_btn.setEnabled(False)
     pool = QThreadPool.globalInstance()

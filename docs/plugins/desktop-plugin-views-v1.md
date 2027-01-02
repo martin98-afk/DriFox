@@ -23,3 +23,22 @@ local_form_values_v1 和 save_local_control_v1 仅供本机设置控件回显，
 读操作校验 generation 和有序 revisions，写操作同时校验 generation、key 和 revision。
 旧控件不得重试写入新声明。local_form_action 仅用于本机已声明工具对话框。
 试制安装的审批回调、SDK 对象和原生挂载对象不属于可序列化消息。
+
+## 对话助手的插件设置
+
+受信桌面入口在当前窗口和会话内核对调用权限，再绑定本地回调。工具参数不能指定回调。
+ui_settings.inspect_assistant_v1 负责字段筛选、分页、模型清单和范围版本。
+ui_settings.configure_assistant_v1 复查 AI 接管与退出状态，逐插件比较原值并保存、回读和发布事件。
+批量操作遇到冲突即停止，已写入的插件不会回滚。只向本地控件回显插件名、声明代号、
+字段名、字段代号与新值，工具只取得原有回执。
+候选回调绑定 model_selection.assistant_model_choices_v1，仅返回经过筛选的聊天模型名称。
+应用偏好行与控件回显由 Qt 绑定。原始声明、非限定字段读写与整表读取不再经 ui_settings 发布。
+
+## 试制工作区
+
+ui_sources.accept_request_v1 在当前数据根核对项目编号和工作目录，只接收完整首稿、
+创建、进度与预览请求。调用方保留请求序号和无效首稿摘要。请求文件不能触发安装。
+preview_source_v1、snapshot_v1 和 matches_work_v1 共用唯一工作目录与目标名校验。
+宿主解析试选声明，trial_changed_v1 排除运行时配置后比较安装基线与试选结果。
+Qt 负责预检子进程、控件挂载和交互，加载前由 check_snapshot_v1 再次核对该版本的文件。
+正式安装仍须通过原有 review_trial 的一次性确认和权限复查。

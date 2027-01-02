@@ -3,23 +3,63 @@
 from loguru import logger
 
 
-def truncate_messages_at_round(session, round_index: int, round_ranges: list) -> bool:
-    """
-    截断会话消息到指定 round 之前
+def branch_selection(session, *, message_index=None, round_index=None, fallback_round=None):
+    """轨迹按原始消息截断，页脚按完整轮次截断。只返回选中范围内配对完整的消息。"""
+    from ..core.conversation import message_content as messages
 
-    Args:
-        session: ChatSession 对象
-        round_index: round 索引
-        round_ranges: round 范围列表
+    if not session or getattr(session, "is_temp", False) or (message_index is None) == (round_index is None):
+        return None
+    if message_index is not None:
+        if not 0 <= message_index < len(session.messages):
+            return None
+        # 只规范化原始前缀。非法首条不能向后取到用户未选中的消息。
+        rows = messages.consolidate_messages(session.messages[: message_index + 1])
+        cutoff = len(rows)
+    else:
+        rows = messages.consolidate_messages(session.messages)
+        ranges = messages.get_user_round_ranges(rows, consolidated=True)
+        if not 0 <= round_index < len(ranges):
+            round_index = fallback_round
+        if round_index is None or not 0 <= round_index < len(ranges):
+            return None
+        cutoff = ranges[round_index][1]
+    selected = messages.truncate_messages_at(rows, cutoff - 1)
+    if not selected:
+        return None
+    if message_index is not None:
+        # 轨迹分支调用方可以在创建窗口前继续处理原会话事件，冻结点击时的消息。
+        from copy import deepcopy
 
-    Returns:
-        是否成功
-    """
-    if round_index < 0 or round_index >= len(round_ranges):
+        selected = deepcopy(selected)
+    name = (session.name or "对话").replace(" [分支]", "")
+    return {"messages": selected, "name": f"{name} [分支]", "round_index": round_index}
+
+
+def _round_selection(session, round_index, expected=None):
+    """只在同一份规范消息上计算并使用轮次边界。拒绝过期的调用方范围。"""
+    from ..core.conversation import message_content as messages
+
+    rows = messages.consolidate_messages(session.messages)
+    ranges = messages.get_user_round_ranges(rows, consolidated=True)
+    if not 0 <= round_index < len(ranges) or (expected is not None and ranges != expected):
+        return None
+    return rows, ranges[round_index]
+
+
+def removed_messages(session, round_index, *, through_tail):
+    selection = _round_selection(session, round_index)
+    if selection is None:
+        return None
+    rows, (start, end) = selection
+    return start, rows[start:] if through_tail else rows[start:end]
+
+
+def truncate_messages_at_round(session, round_index: int, round_ranges=None) -> bool:
+    selection = _round_selection(session, round_index, round_ranges)
+    if selection is None:
         return False
-
-    cutoff_index = round_ranges[round_index][0]
-    session.set_messages(session.messages[:cutoff_index], preserve_compaction=False)
+    rows, (start, _) = selection
+    session.set_messages(rows[:start], preserve_compaction=False)
     return True
 
 
@@ -106,13 +146,10 @@ def truncate_and_remove_round(session, round_index, round_ranges, remove_cards_f
     Returns:
         (success, old_count, new_count)
     """
-    if round_index < 0 or round_index >= len(round_ranges):
+    selection = _round_selection(session, round_index, round_ranges)
+    if selection is None:
         return False, 0, 0
-
-    from ..core.conversation import message_content as engine_messages
-
-    start_idx, end_idx = round_ranges[round_index]
-    canonical = engine_messages.consolidate_messages(session.messages)
+    canonical, (start_idx, end_idx) = selection
     old_count = len(canonical)
     new_messages = canonical[:start_idx] + canonical[end_idx:]
     new_count = len(new_messages)
@@ -191,6 +228,37 @@ def empty_session(session):
         msg.get("role") in ("user", "assistant", "tool") and not _is_hook_message(msg)
         for msg in session.messages
     )
+
+
+def settle_pinned_draft(history, session):
+    if (
+        getattr(session, "pin_on_first_save", False) is not True
+        or getattr(session, "is_temp", False)
+        or not session.messages
+    ):
+        return False
+    header_reader = getattr(history, "get_session_header", None)
+    if not callable(header_reader):
+        return False
+    try:
+        header = header_reader(session.session_id, allow_full_read=False)
+    except (OSError, RuntimeError, LookupError):
+        # 写入失败或 worker 暂未就绪时保留意图，不能按收到 UI 事件猜测成功。
+        return False
+    if not header or header.get("session_id") != session.session_id or not header.get("message_count", 0):
+        return False
+    session.pin_on_first_save = False
+    return True
+
+
+def discard_empty(history, session):
+    """空草稿只清理自己的旧记录，写入冲突留待下次保存时重试。"""
+    if not session or not session.session_id or not empty_session(session):
+        return False
+    session._has_user_message_cached = False
+    removed = session.is_temp or not history or history.delete_history_by_id(session.session_id, missing_ok=True)
+    session._empty_history_cleanup_pending = not removed
+    return bool(removed)
 
 
 def save_decision(session):

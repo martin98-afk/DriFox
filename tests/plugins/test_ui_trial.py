@@ -504,3 +504,43 @@ def test_trial_rechecks_reviewed_access_and_work_location(project, tmp_path):
     assert not live.exists()
     with pytest.raises(ValueError, match="重新确认"):
         confirm(trial)
+
+
+def test_host_checks_single_source_and_version_before_mount(project):
+    from plugins.qt_frontend.dependencies import ui_sources
+
+    trial, host, work, live = project
+    project_id = trial.folder.name
+    preview = ui_sources.preview_source_v1(project_id, "")
+    assert preview["name"] == NAME
+    with pytest.raises(ValueError, match="目标插件名"):
+        ui_sources.preview_source_v1(project_id, "another")
+    trial.load(host)
+    ready = trial.ready
+    assert ready.files == preview["files"] and trial.matches_work()
+    write(ready.root / "ui/__init__.py", ENTRY + "# changed")
+    with pytest.raises(ValueError, match="快照被改动"):
+        ui_sources.check_snapshot_v1(project_id, NAME, ready.root.parent.name, ready.files)
+    (work.parent / "other").mkdir()
+    assert not trial.matches_work()
+    with pytest.raises(ValueError, match="找到 2 个"):
+        trial.load(host)
+    assert not live.exists()
+
+
+def test_host_request_receipts_ignore_replay_and_refuse_install(project):
+    import json
+
+    trial, _, _, live = project
+    request = trial.work / "request.json"
+    reply = trial.folder / "reply.json"
+    write(request, '{"id": 2, "action": "stage", "entry": "one"}')
+    trial.accept_request()
+    assert json.loads(reply.read_bytes())["revision"] == "2"
+    write(request, '{"id": 2, "action": "stage", "entry": "two"}')
+    trial.accept_request()
+    assert json.loads((trial.folder / "ready.json").read_bytes())["entry"] == "one"
+    write(request, '{"id": 3, "action": "install"}')
+    trial.accept_request()
+    assert json.loads(reply.read_bytes())["ok"] is False
+    assert not live.exists()

@@ -71,22 +71,50 @@ def test_mode_selection_persists(proxy_writer):
 def test_http_addr_commit_persists(proxy_writer):
     """手动代理地址提交后 ProxyUrl 必须落盘"""
     host, _errors = proxy_writer
-    host._write_proxy_addr(host.cfg.update_proxy_url, update_proxy.MODE_HTTP, "http://127.0.0.1:7890")
+    host._write_proxy_addr(update_proxy.MODE_HTTP, "http://127.0.0.1:7890")
     assert _disk_update_section()["ProxyUrl"] == "http://127.0.0.1:7890"
 
 
 def test_addr_clear_persists_empty(proxy_writer):
     """清空地址提交后 ProxyUrl 必须落盘为空串（同样不允许只改内存）"""
     host, _errors = proxy_writer
-    host._write_proxy_addr(host.cfg.update_proxy_url, update_proxy.MODE_HTTP, "http://127.0.0.1:7890")
-    host._write_proxy_addr(host.cfg.update_proxy_url, update_proxy.MODE_HTTP, "")
+    host._write_proxy_addr(update_proxy.MODE_HTTP, "http://127.0.0.1:7890")
+    host._write_proxy_addr(update_proxy.MODE_HTTP, "")
     assert _disk_update_section()["ProxyUrl"] == ""
 
 
 def test_invalid_addr_not_persisted(proxy_writer):
     """非法地址被拦截并弹错误提示：磁盘保持旧值"""
     host, errors = proxy_writer
-    host._write_proxy_addr(host.cfg.update_proxy_url, update_proxy.MODE_HTTP, "http://127.0.0.1:7890")
-    host._write_proxy_addr(host.cfg.update_proxy_url, update_proxy.MODE_HTTP, "http://127.0.0.1")  # 缺端口
+    host._write_proxy_addr(update_proxy.MODE_HTTP, "http://127.0.0.1:7890")
+    host._write_proxy_addr(update_proxy.MODE_HTTP, "http://127.0.0.1")  # 缺端口
     assert _disk_update_section()["ProxyUrl"] == "http://127.0.0.1:7890"
     assert len(errors) == 1, "非法地址必须拦截并弹出提示"
+
+
+def test_update_page_switches_are_persisted_and_limited(proxy_writer):
+    from unittest.mock import MagicMock
+
+    from plugins.qt_frontend.dependencies import desktop_updates
+    from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import LLMSettingsCard
+
+    host = MagicMock(cfg=proxy_writer[0].cfg)
+    LLMSettingsCard._build_update_page(host)
+    writers = host._add_web_page.call_args.kwargs["writers"]
+    before = desktop_updates.preferences()
+    try:
+        for key, disk_key in (("allow_beta_update", "AllowBetaUpdate"), ("auto_check_update", "AutoCheckUpdate")):
+            enabled = not before[key]
+            writers[key](str(enabled).lower())
+            assert json.loads(Path(host.cfg.file).read_bytes())["General"][disk_key] is enabled
+            with pytest.raises(ValueError):
+                writers[key]("invalid")
+            assert desktop_updates.preferences()[key] is enabled
+        assert desktop_updates.auto_check_enabled() is not before["auto_check_update"]
+        with pytest.raises(ValueError):
+            desktop_updates.set_update_option("github_token", False)
+        with pytest.raises(ValueError):
+            desktop_updates.set_update_option("allow_beta_update", "false")
+    finally:
+        for key in ("allow_beta_update", "auto_check_update"):
+            desktop_updates.set_update_option(key, before[key])

@@ -36,3 +36,21 @@ def test_removed_provider_only(settings):
     store.delete.assert_not_called()
     actions.purge_removed_provider("gone")
     store.delete.assert_called_once_with("p:gone")
+
+
+def test_mode_state_is_read_only_and_distinguishes_backup_from_lock(settings):
+    actions, cfg, store = settings
+    cfg.secret_mode.value = actions.MODE_PASSWORD
+    cfg._cipher_backup = {"account": "synthetic-backup"}
+    assert actions.mode_state() == {
+        "mode": actions.MODE_PASSWORD, "encrypted": True, "locked": False,
+        "has_password": True, "toggle_target": actions.MODE_NONE,
+    }
+    cfg.secrets_locked = True
+    assert actions.mode_state()["locked"] is True
+    cfg.secret_mode.value = actions.MODE_NONE
+    assert actions.mode_state()["toggle_target"] == actions.MODE_KEYRING
+    cfg.secret_mode.value = ""
+    assert actions.mode_state()["mode"] == actions.MODE_KEYRING
+    cfg.switch_secret_mode.assert_not_called()
+    assert not store.mock_calls

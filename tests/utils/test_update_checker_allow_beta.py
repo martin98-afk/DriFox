@@ -46,7 +46,7 @@ def test_default_allow_beta_off():
 
 # ── 预发布版自动启用 beta 检查 ──
 
-from plugins.qt_frontend.update_checker import _is_prerelease
+from plugins.foundation.utils.desktop_updates import is_prerelease as _is_prerelease
 
 
 def test_is_prerelease_b3():
@@ -91,7 +91,6 @@ def test_prerelease_current_version_forces_beta_check(qapp, monkeypatch):
         current_version = "v0.8.0b3"
         allow_beta_update = type("B", (), {"value": False})()
 
-    monkeypatch.setattr(uc, "base_settings", lambda: _FakeCfg())
     monkeypatch.setattr(uc.UpdateChecker, "_instance", None)
     monkeypatch.setattr(uc.UpdateChecker, "_initialized", False)
     parent = uc.QWidget()

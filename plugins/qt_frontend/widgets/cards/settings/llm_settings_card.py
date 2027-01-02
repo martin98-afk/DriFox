@@ -4209,6 +4209,14 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         """更新页：产品介绍版本横幅 + 原有开关/单选/代理配置结构"""
         from drifox_zero.version_gate import HOST_PLUGIN_API_VERSION
 
+        from ....dependencies import desktop_updates
+
+        def write_option(key, raw):
+            value = str(raw).lower()
+            if value not in ("true", "false"):
+                raise ValueError("无效的开关值")
+            return desktop_updates.set_update_option(key, value == "true")
+
         self.updateWebSection = self._add_web_page(
             "update",
             {
@@ -4285,15 +4293,11 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             },
             values_provider=self._update_values,
             writers={
-                "auto_check_update": lambda v: _write_switch(self.cfg, self.cfg.auto_check_update, v),
-                "allow_beta_update": lambda v: _write_switch(self.cfg, self.cfg.allow_beta_update, v),
+                "auto_check_update": lambda v: write_option("auto_check_update", v),
+                "allow_beta_update": lambda v: write_option("allow_beta_update", v),
                 "update_proxy_mode": self._write_proxy_mode,
-                "update_proxy_prefix": lambda v: self._write_proxy_addr(
-                    self.cfg.update_proxy_prefix, "prefix", v
-                ),
-                "update_proxy_url": lambda v: self._write_proxy_addr(
-                    self.cfg.update_proxy_url, "http", v
-                ),
+                "update_proxy_prefix": lambda v: self._write_proxy_addr("prefix", v),
+                "update_proxy_url": lambda v: self._write_proxy_addr("http", v),
             },
             actions={
                 "check_update": self._on_check_update_clicked,
@@ -4313,7 +4317,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
         desktop_updates.set_mode(raw)
 
-    def _write_proxy_addr(self, item, mode: str, raw: str) -> None:
+    def _write_proxy_addr(self, mode: str, raw: str) -> None:
         from ....qt.info_bar import InfoBar, InfoBarPosition
         from ....dependencies import desktop_updates
 

@@ -3,8 +3,8 @@
 import json
 import re
 
-from ..dependencies import ui_settings, event_bus
-from ..widgets.cards.settings.plugin_config_form import refresh_config_field
+from ..dependencies import event_bus
+from . import settings_ui as ui_settings
 from . import assistant_models as models
 
 
@@ -26,7 +26,7 @@ def _profile_document(raw):
     return doc, rows, indexed
 
 
-def add_profile(cfg, plugin, profile, label, description, expected, value):
+def add_profile(cfg, plugin, profile, label, description, expected, value, choices):
     from drifox_zero.sdk import MODEL_TIERS, normalize_model_profiles
 
     if (
@@ -38,7 +38,7 @@ def add_profile(cfg, plugin, profile, label, description, expected, value):
     for text, limit in ((label, 80), (description, 240)):
         if not isinstance(text, str) or not text.isprintable() or text != text.strip() or len(text) > limit:
             raise ValueError("档案名称和用途须为简短单行文本")
-    if not isinstance(value, str) or (value and value not in models.candidates(cfg)):
+    if not isinstance(value, str) or (value and value not in choices()):
         raise ValueError("请使用 model_options 中的候选原值，或留空跟随统一模型")
     snapshot = models.Snapshot()
     schema = ui_settings.schema_for(plugin)
@@ -54,9 +54,7 @@ def add_profile(cfg, plugin, profile, label, description, expected, value):
         raise ValueError("档案 ID 已存在，请选择不同 ID 或修改原档案")
     rows.append(dict(id=profile, label=label or profile, description=description, model=value))
     raw = json.dumps(doc, ensure_ascii=False)
-    if not ui_settings.save_public_fields(
-        plugin, {"model_profiles": raw}, expected=old, expected_schema=schema
-    ):
+    if not ui_settings.save_public_fields(plugin, {"model_profiles": raw}, expected=old, expected_schema=schema):
         raise RuntimeError("未能保存子代理档案，请重新查询")
     if ui_settings.public_value(plugin, "model_profiles") != raw:
         raise RuntimeError("档案回读不一致，请重新查询")
@@ -124,7 +122,7 @@ def _plans(snapshot, targets, value):
         yield name, schema, changes, expected
 
 
-def update_models(cfg, plugin, key, profile, expected, value):
+def update_models(cfg, plugin, key, profile, expected, value, choices, refresh):
     if not isinstance(value, str) or not isinstance(profile, str) or not isinstance(expected, str):
         raise ValueError("模型选择和原值必须为字符串")
     batch = key == "plugin_models"
@@ -132,7 +130,7 @@ def update_models(cfg, plugin, key, profile, expected, value):
         raise ValueError("统一插件模型需要明确候选值，不能指定单个档案")
     if not batch and (not plugin or (key == "model_profiles") != bool(profile)):
         raise ValueError("单项修改需要 plugin；模型档案还需指定 profile")
-    if value and value not in models.candidates(cfg):
+    if value and value not in choices():
         raise ValueError("该供应商与模型组合不可用。用 drifox_settings(scope=model_options,query=名称) 查准确 value")
     snapshot = models.Snapshot()
     report = models.inventory(cfg, plugin, "", None, "models", snapshot=snapshot)
@@ -147,15 +145,13 @@ def update_models(cfg, plugin, key, profile, expected, value):
     saved = []
     for name, schema, changes, previous in plans:
         try:
-            if not ui_settings.save_public_fields(
-                name, changes, expected=previous, expected_schema=schema
-            ):
+            if not ui_settings.save_public_fields(name, changes, expected=previous, expected_schema=schema):
                 raise RuntimeError("未能保存配置")
             saved.append(name)
             for changed, actual in changes.items():
                 if ui_settings.public_value(name, changed) != (actual or schema.get_field(changed).default):
                     raise RuntimeError("设置回读不一致")
-                refresh_config_field(name, schema.get_field(changed), actual)
+                refresh(name, schema, changed, actual)
             event_bus().publish(
                 "plugin.config.changed",
                 plugin_name=name,

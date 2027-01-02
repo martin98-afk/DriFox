@@ -26,7 +26,11 @@ from .ui_catalog import (
     layout_allowed_v1 as layout_allowed_v1,
     navigation_v1 as navigation_v1,
 )
-from .preferences import assistant_keys, assistant_row, preferences, save_assistant
+from .preferences import preferences as preferences
+from .assistant_settings import (
+    inspect_assistant_v1 as inspect_assistant_v1,
+    configure_assistant_v1 as configure_assistant_v1,
+)
 from ..contracts.plugin_display import plugin_display_name
 from ..managers import plugin_config_store
 
@@ -428,11 +432,6 @@ def _current_control(schema, key, revision):
         if len(matches) == 1 and not matches[0].hidden and _schema_generation(matches[0]) == revision:
             return matches[0]
     return None
-
-
-def matches_local_field(plugin, generation, revision, field):
-    """Bridge legacy assistant notifications only when the exact registered control is still live."""
-    return field is not None and _current_control(_current_form(plugin, generation), field.key, revision) is field
 
 
 def local_form_action(plugin, generation, key, revision):

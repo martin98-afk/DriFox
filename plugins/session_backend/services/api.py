@@ -20,7 +20,7 @@ def _memory(*args, **kwargs):
 
 
 def _history_edits(action, *args, **kwargs):
-    from . import history_contracts, history_edits, session_access, team_access, team_history, team_identity, team_restore
+    from . import history_contracts, history_edits, session_access, team_access, team_history, team_identity, team_restore, team_round
 
     return {
         "history_set_pinned": history_contracts.set_pinned,
@@ -47,6 +47,9 @@ def _history_edits(action, *args, **kwargs):
         "team_identity_view": team_identity.view,
         "restore_team_identity": team_identity.restore_identity,
         "team_successor": team_restore.successor,
+        "team_member_options": team_round.member_options,
+        "team_spawn": team_round.spawn,
+        "team_new_task": team_round.new_task,
         "team_restore": team_restore.restore,
         "team_mail_target": team_access.mail_target,
         "team_history_target": team_access.history_target,
@@ -60,6 +63,11 @@ def _history_edits(action, *args, **kwargs):
         "usage": history_edits.usage_for,
         "metadata": history_edits.metadata_for,
         "restore": history_edits.restore,
+        "delete_current": history_contracts.delete_current,
+        "settle_pinned_draft": history_edits.settle_pinned_draft,
+        "discard_empty": history_edits.discard_empty,
+        "removed_messages": history_edits.removed_messages,
+        "branch_selection": history_edits.branch_selection,
         "truncate": history_edits.truncate_messages_at_round,
         "compaction": history_edits.get_session_compaction_info,
         "save": history_edits.save_or_archive_session,
@@ -130,6 +138,11 @@ def register(services):
         "detail",
         "has_parameters",
         "fallback_prompt",
+        "clear_turn_prompt",
+        "stage_command",
+        "stage_skill",
+        "take_turn_prompt",
+        "restore_turn_prompt",
         "parse_input",
         "resolve_token",
         "parse_suffixed_name",

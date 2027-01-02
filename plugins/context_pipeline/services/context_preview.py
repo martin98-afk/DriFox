@@ -46,7 +46,13 @@ def _line_tokens(window: int, effective: int, value: int, pipeline: dict, group:
     return value
 
 
+def _sample_defaults():
+    return {"模型名称": "gpt-4", "context_limit": 8192}
+
+
 def thresholds(config, groups: list[dict[str, Any]], values: dict[str, Any]):
+    if config is None:
+        config = _sample_defaults()
     try:
         window = int(model_capabilities_api.resolve_context_limit(config) or 128000)
     except Exception:
@@ -219,6 +225,7 @@ def _trial_input(stage, plan, config, choice, selected, comparison, sample):
 def project_sample(stage, plan, config, selected="", choice="auto", comparison="", sample=None, artifact_root=None):
     from .context_editor import preview
 
+    config = config or _sample_defaults()
     # Synthetic previews never receive saved account fields, transport secrets or provider callbacks.
     allowed = {"模型名称", "provider_name", "context_limit", "最大Token", "上下文长度", "声明_上下文长度",
                "最大输出", "声明_最大输出", "max_new_tokens", "思考模式", "思考预算", "思考等级"}

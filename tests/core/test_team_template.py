@@ -800,8 +800,16 @@ class TestTemplateJoinDelayConstant:
     def test_handle_team_load_uses_constant_not_magic_number(self):
         """成员会话直接创建，不能重新引入旧窗口的 300ms 延迟。"""
         assert "team_template_action" in window_calls("_handle_team_load")
-        assert "_create_team_member_session" in window_calls("_spawn_team_members")
-        assert not re.search(r"\b300\b", ast.unparse(method_node("_spawn_team_members")))
+        from inspect import getsource
+        from plugins.session_backend.services import api, team_round
+
+        source = ast.unparse(method_node("_spawn_team_members"))
+        assert "history_edits" in window_calls("_spawn_team_members")
+        assert "team_spawn" in source and "self._create_team_member_session" in source
+        assert '"team_spawn": team_round.spawn' in getsource(api._history_edits)
+        worker = getsource(team_round.spawn)
+        assert "create_member(" in worker
+        assert not re.search(r"\b300\b", source + worker)
 
 
 # ══════════════════════════════════════════════════════════

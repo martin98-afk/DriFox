@@ -2,7 +2,7 @@
 
 import shutil
 
-from ..dependencies import base_paths
+from ..dependencies import base_paths, file_operation_recorder
 from .sandbox import APPROVAL_MODES, APPROVAL_TIMEOUT_ACTIONS, APPROVAL_TIMEOUT_MAX_SEC, read_approval_policy
 
 
@@ -93,8 +93,16 @@ def _config():
     return SandboxConfig.get_instance()
 
 
-def backup_limit_mb():
-    return _read_limit(_config(), "backup_limit_mb")
+def cleanup_backups():
+    """启动和手动清理均以执行时配置为准，调用方不能指定目录或配额。"""
+    limit = _read_limit(_config(), "backup_limit_mb")
+    if limit <= 0:
+        return {"edits": 0, "snapshots": 0}
+    removed = file_operation_recorder.cleanup_backups_partitioned(base_paths.get_app_data_dir() / "backups", limit)
+    return {
+        "edits": len(removed.get("file_backups_removed") or []),
+        "snapshots": len(removed.get("snapshots_removed") or []),
+    }
 
 
 def _read_limit(cfg, path):

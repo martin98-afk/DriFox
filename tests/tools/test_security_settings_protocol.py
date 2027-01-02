@@ -1,5 +1,7 @@
 """两种设置界面使用同一安全选项协议，无需加载窗口。"""
 
+from unittest.mock import Mock
+
 import pytest
 
 from plugins.qt_frontend.dependencies import security_settings
@@ -44,5 +46,19 @@ def test_security_receipts_and_detached_rule_lists(config):
     assert not security_settings.change_security("network_enabled", False)["network_rules"]
     assert security_settings.change_rule("path_blacklist", remove=0)["rule_count"] == 0
     security_settings.change_security("backup_limit_mb", 256)
-    assert security_settings.backup_limit_mb() == 256
+    assert security_settings.security_view()["values"]["backup_limit_mb"] == 256
     assert SandboxConfig(config._path).get("backup_limit_mb") == 256
+
+
+def test_cleanup_bound_to_application_data(config, monkeypatch, tmp_path):
+    from plugins.foundation.utils import app_paths, file_operation_recorder
+
+    cleanup = Mock(return_value={"file_backups_removed": ["sensitive"], "snapshots_removed": []})
+    monkeypatch.setattr(app_paths, "get_app_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(file_operation_recorder, "cleanup_backups_partitioned", cleanup)
+    config.set("backup_limit_mb", 0)
+    assert security_settings.cleanup_backups() == {"edits": 0, "snapshots": 0}
+    cleanup.assert_not_called()
+    config.set("backup_limit_mb", 100)
+    assert security_settings.cleanup_backups() == {"edits": 1, "snapshots": 0}
+    cleanup.assert_called_once_with(tmp_path / "backups", 100)

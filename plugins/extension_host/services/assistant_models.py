@@ -4,8 +4,9 @@ import hashlib
 import json
 import re
 
-from ..dependencies import ui_settings, model_selection
-from ..widgets.cards.settings.model_picker import FOLLOW_LABEL
+from . import settings_ui as ui_settings
+
+FOLLOW_LABEL = "跟随当前会话模型"
 
 _TOPIC = re.compile(r"供应商|服务商|模型|\b(?:providers?|models?|llm)\b", re.I)
 _PRIVATE_VALUE = re.compile(r"://|[?&=]|#(?![0-9]+:)|(?:^|[:\s])(?:sk-|bearer\s)|api[_-]?key|password|token\s*:", re.I)
@@ -88,24 +89,9 @@ def _fold(text):
     return "".join(c for c in text.casefold() if c.isalnum() and c != "的")
 
 
-def candidates(cfg):
-    """复用桌面选择器的重名消歧与禁用过滤，只向工具返回公开名称。"""
-    configs = model_selection.provider_configs(cfg.llm_saved_providers.value or {})
-    for cid, config in configs.items():
-        name = config.get("display_name", "")
-        if not name or ":" in name or config.get("capability_type", "chat") != "chat":
-            continue
-        if model_selection.provider_id(configs, name) != cid:
-            continue
-        for model in model_selection.provider_models(config, cid):
-            value = f"{name}:{model}"
-            if model and _public(value) == value:
-                yield value
-
-
-def options(cfg, query, page):
+def options(choices, query, page):
     terms = [_fold(t) for t in re.split(r"[\s的:/]+", query) if _fold(t)]
-    values = list(dict.fromkeys(v for v in candidates(cfg) if all(t in _fold(v) for t in terms)))
+    values = list(dict.fromkeys(v for v in choices if all(t in _fold(v) for t in terms)))
     values.sort(key=lambda v: (_fold(v) != _fold(query), len(v), v))
     start = (page - 1) * 32
     return dict(

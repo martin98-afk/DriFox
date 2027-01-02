@@ -12,12 +12,6 @@ def _mw_team_current_session_id(widget) -> str:
     return str(_mw_attr(widget, "_current_session_id", "") or "")
 
 
-def _mw_team_runtime(manager, backend, run_id: str, origin: str = "") -> str:
-    from ...dependencies import agent_runtimes
-
-    return agent_runtimes.team_choice(manager, backend, run_id, origin)
-
-
 def _mw_team_member_id(widget) -> str:
     """widget 当前会话的团队成员身份 id（会话化：session_id；无会话上下文回退窗口 id）。"""
     sid = _mw_team_current_session_id(widget)

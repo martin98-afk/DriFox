@@ -9,9 +9,22 @@ def available():
     return bool(secret_store.SecretStore().available)
 
 
-def has_password():
-    cfg = Settings.get_instance()
+def _has_password(cfg):
     return bool(cfg._secret_password or cfg._cipher_backup)
+
+
+def mode_state():
+    """只投影模式与交互条件。解锁后仍可能保留密文备份，不能据此判定锁定。"""
+    cfg = Settings.get_instance()
+    mode = str(cfg.secret_mode.value or MODE_KEYRING)
+    encrypted = mode != MODE_NONE
+    return {
+        "mode": mode,
+        "encrypted": encrypted,
+        "locked": bool(cfg.secrets_locked),
+        "has_password": _has_password(cfg),
+        "toggle_target": MODE_NONE if encrypted else MODE_KEYRING,
+    }
 
 
 def claim_unlock_prompt():
@@ -47,7 +60,7 @@ def change_password(old, new):
     cfg = Settings.get_instance()
     if cfg.secrets_locked:
         return False, "请先解锁密钥"
-    if has_password() and (not old or old != cfg._secret_password):
+    if _has_password(cfg) and (not old or old != cfg._secret_password):
         return False, "旧密码不正确"
     if not new or not cfg.set_secret_password(new):
         return False, "无法完成重新加密"

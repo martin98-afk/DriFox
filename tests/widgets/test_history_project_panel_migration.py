@@ -80,19 +80,18 @@ def test_host_no_longer_owns_project_card():
 
 def test_host_project_icon_opens_plugin_panel(monkeypatch):
     """运行「选择项目」命令，确保已打开的浮动卡不会被再次切换关闭。"""
-    from plugins.qt_frontend import dependencies
+    from plugins.qt_frontend import main_widget
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
     manager, service, commands = MagicMock(), MagicMock(), MagicMock()
     project = method_module("_open_project_selector_panel")
     monkeypatch.setattr(project.TabManagerWindow, "get_instance", lambda: manager)
-    monkeypatch.setattr(dependencies, "engine_commands", lambda: commands)
-    commands.has_command.return_value = False
+    monkeypatch.setattr(main_widget, "builtin_commands", commands)
     host = MagicMock(_function_command_handlers={})
     host._open_project_selector_panel = lambda: OpenAIChatToolWindow._open_project_selector_panel(host)
     host._history_service.return_value = service
     OpenAIChatToolWindow._register_system_card_commands(host)
-    registered = {call.kwargs["name"]: call.kwargs["description"] for call in commands.register.call_args_list}
+    registered = dict(call.args for call in commands.register_card.call_args_list)
     assert registered["project_selector"] == "选择项目"
     select = host._function_command_handlers["project_selector"]
     service.visible_page.return_value = None

@@ -644,16 +644,16 @@ def test_spawn_team_members_none_not_counted(qapp):
 # ══════════════════════════════════════════════════════════
 
 
-def test_handle_team_add_member_no_template_no_member_warns(qapp):
+def test_handle_team_add_member_no_template_no_member_warns(qapp, monkeypatch):
     """无模板且无成员 → InfoBar.warning 提示（F14：不再要求必须有模板）"""
     from plugins.qt_frontend.qt import InfoBar
 
     inst = _make_main_widget_instance()
     inst.__dict__["_team_run_id"] = "run-A"  # ref_win 团队归属（M1'）
     fake_tm = MagicMock()
-    fake_tm.get_template.return_value = None
+    fake_tm.get_template_for_run_id.return_value = None
     fake_tm.get_members.return_value = []
-    inst._get_team_manager = MagicMock(return_value=fake_tm)
+    monkeypatch.setattr("plugins.session_backend.services.team_round.teams", lambda: fake_tm)
     inst._spawn_team_members = MagicMock()
 
     with patch.object(InfoBar, "warning") as m_warn:
@@ -663,7 +663,7 @@ def test_handle_team_add_member_no_template_no_member_warns(qapp):
     assert not inst._spawn_team_members.called
 
 
-def test_handle_team_add_member_menu_lists_template_and_members(qapp):
+def test_handle_team_add_member_menu_lists_template_and_members(qapp, monkeypatch):
     """菜单列出模板角色 ∪ 当前成员角色（F14：不再有"角色已齐"拦截）"""
     from plugins.qt_frontend.qt import InfoBar
 
@@ -671,13 +671,13 @@ def test_handle_team_add_member_menu_lists_template_and_members(qapp):
     inst.__dict__["_team_run_id"] = "run-A"
     inst.__dict__["_team_name"] = "团队A"
     fake_tm = MagicMock()
-    fake_tm.get_template.return_value = {
+    fake_tm.get_template_for_run_id.return_value = {
         "name": "t",
         "agents": [{"agent_name": "build"}, {"agent_name": "plan"}],
     }
     # build/plan 都已加入 → 仍弹菜单（可重复选，F14 不再去重）
     fake_tm.get_members.return_value = [{"agent_name": "build"}, {"agent_name": "plan"}]
-    inst._get_team_manager = MagicMock(return_value=fake_tm)
+    monkeypatch.setattr("plugins.session_backend.services.team_round.teams", lambda: fake_tm)
     inst._spawn_team_members = MagicMock(return_value=1)
 
     fake_menu_cls, actions = _setup_add_member_menu_patch("build")
@@ -690,7 +690,7 @@ def test_handle_team_add_member_menu_lists_template_and_members(qapp):
     assert "build" in actions and "plan" in actions
 
 
-def test_handle_team_add_member_no_template_uses_member_roles(qapp):
+def test_handle_team_add_member_no_template_uses_member_roles(qapp, monkeypatch):
     """无模板（手动 join 团队）→ 菜单列出当前成员角色（F14 兜底）"""
     from plugins.qt_frontend.qt import InfoBar
 
@@ -698,9 +698,9 @@ def test_handle_team_add_member_no_template_uses_member_roles(qapp):
     inst.__dict__["_team_run_id"] = "run-A"
     inst.__dict__["_team_name"] = "团队A"
     fake_tm = MagicMock()
-    fake_tm.get_template.return_value = None
+    fake_tm.get_template_for_run_id.return_value = None
     fake_tm.get_members.return_value = [{"agent_name": "build"}, {"agent_name": "build"}]  # 重复成员
-    inst._get_team_manager = MagicMock(return_value=fake_tm)
+    monkeypatch.setattr("plugins.session_backend.services.team_round.teams", lambda: fake_tm)
     inst._spawn_team_members = MagicMock(return_value=1)
 
     fake_menu_cls, actions = _setup_add_member_menu_patch("build")
@@ -735,7 +735,7 @@ def _setup_add_member_menu_patch(choice):
     return fake_menu_cls, actions_by_text
 
 
-def test_handle_team_add_member_single_create(qapp):
+def test_handle_team_add_member_single_create(qapp, monkeypatch):
     """单角色创建：菜单选择角色 → _spawn_team_members([该角色])"""
     from plugins.qt_frontend.qt import InfoBar
 
@@ -748,7 +748,7 @@ def test_handle_team_add_member_single_create(qapp):
         "agents": [{"agent_name": "build"}, {"agent_name": "plan"}],
     }
     fake_tm.get_members.return_value = [{"agent_name": "build"}]
-    inst._get_team_manager = MagicMock(return_value=fake_tm)
+    monkeypatch.setattr("plugins.session_backend.services.team_round.teams", lambda: fake_tm)
     inst._spawn_team_members = MagicMock(return_value=1)
 
     fake_menu_cls, actions = _setup_add_member_menu_patch("plan")
@@ -759,7 +759,7 @@ def test_handle_team_add_member_single_create(qapp):
     m_success.assert_called_once()
 
 
-def test_handle_team_add_member_no_batch_fill_action(qapp):
+def test_handle_team_add_member_no_batch_fill_action(qapp, monkeypatch):
     """F14：菜单不再包含"批量补齐全部角色"入口（原补齐逻辑移除）"""
     from plugins.qt_frontend.qt import InfoBar
 
@@ -767,12 +767,12 @@ def test_handle_team_add_member_no_batch_fill_action(qapp):
     inst.__dict__["_team_run_id"] = "run-A"
     inst.__dict__["_team_name"] = "团队A"
     fake_tm = MagicMock()
-    fake_tm.get_template.return_value = {
+    fake_tm.get_template_for_run_id.return_value = {
         "name": "t",
         "agents": [{"agent_name": "build"}, {"agent_name": "plan"}, {"agent_name": "review"}],
     }
     fake_tm.get_members.return_value = [{"agent_name": "build"}]
-    inst._get_team_manager = MagicMock(return_value=fake_tm)
+    monkeypatch.setattr("plugins.session_backend.services.team_round.teams", lambda: fake_tm)
     inst._spawn_team_members = MagicMock(return_value=1)
 
     fake_menu_cls, actions = _setup_add_member_menu_patch("build")
@@ -787,7 +787,7 @@ def test_handle_team_add_member_no_batch_fill_action(qapp):
 # ⑧ main_widget._handle_team_new_task：新建任务（全员新成员会话 + 新 run_id）
 # ══════════════════════════════════════════════════════════
 
-def _make_new_task_host(members):
+def _make_new_task_host(monkeypatch, members):
     """构造 _handle_team_new_task 宿主：当前会话是首个成员（会话化）"""
     from unittest.mock import MagicMock
 
@@ -800,13 +800,13 @@ def _make_new_task_host(members):
     fake_tm.get_members.return_value = list(members)
     fake_tm.get_template_for_run_id.return_value = {"name": "团队A"}
     fake_tm.advance_run.return_value = "new-run-123"
-    inst._get_team_manager = MagicMock(return_value=fake_tm)
+    monkeypatch.setattr("plugins.session_backend.services.team_round.teams", lambda: fake_tm)
     inst._sync_active_windows_to_team_manager = MagicMock()
     inst._start_team_watcher = MagicMock()
     return inst, fake_tm
 
 
-def test_handle_team_new_task_rotates_run_id(qapp):
+def test_handle_team_new_task_rotates_run_id(qapp, monkeypatch):
     """新建任务（会话化）：advance_run → 旧成员会话离队 → 按原角色建全新成员会话。"""
     from plugins.qt_frontend.qt import InfoBar
 
@@ -816,7 +816,7 @@ def test_handle_team_new_task_rotates_run_id(qapp):
         {"window_id": "sess-old1", "agent_name": "leader", "model_profile": ""},
         {"window_id": "sess-old2", "agent_name": "build", "model_profile": ""},
     ]
-    inst, fake_tm = _make_new_task_host(members)
+    inst, fake_tm = _make_new_task_host(monkeypatch, members)
     s1, s2 = _FakeSession("sess-new1"), _FakeSession("sess-new2")
     inst._create_team_member_session = MagicMock(side_effect=[s1, s2])
 
@@ -847,11 +847,11 @@ def test_handle_team_new_task_rotates_run_id(qapp):
     m_success.assert_called_once()
 
 
-def test_handle_team_new_task_no_members_warns(qapp):
+def test_handle_team_new_task_no_members_warns(qapp, monkeypatch):
     """无成员 → InfoBar.warning，不 advance_run。"""
     from plugins.qt_frontend.qt import InfoBar
 
-    inst, fake_tm = _make_new_task_host([])
+    inst, fake_tm = _make_new_task_host(monkeypatch, [])
     with patch.object(InfoBar, "warning") as m_warn:
         inst._handle_team_new_task()
 
@@ -859,11 +859,11 @@ def test_handle_team_new_task_no_members_warns(qapp):
     assert not fake_tm.advance_run.called
 
 
-def test_handle_team_new_task_advance_failure_warns(qapp):
+def test_handle_team_new_task_advance_failure_warns(qapp, monkeypatch):
     """advance_run 失败（成员状态已变化）→ InfoBar.warning，不建新会话。"""
     from plugins.qt_frontend.qt import InfoBar
 
-    inst, fake_tm = _make_new_task_host([{"window_id": "sess-old1", "agent_name": "leader"}])
+    inst, fake_tm = _make_new_task_host(monkeypatch, [{"window_id": "sess-old1", "agent_name": "leader"}])
     fake_tm.advance_run.return_value = ""
     inst._create_team_member_session = MagicMock()
     with patch.object(InfoBar, "warning") as m_warn:

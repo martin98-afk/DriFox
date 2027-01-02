@@ -120,7 +120,7 @@ def _read_main_source() -> str:
 def test_startup_dispatches_cleanup_in_background_thread():
     """启动期必须把清理派发到后台线程（实测万级文件 11.7s，主线程会冻结 UI）"""
     src = _read_main_source()
-    assert "edit_review.cleanup(limit)" in src, "启动期未接线清理入口"
+    assert "security_settings.cleanup_backups()" in src, "启动期未接线清理入口"
     assert "_cleanup_backups" in src and "threading.Thread" in src, "清理必须走后台线程"
     # 派发点必须带 daemon=True（不能阻塞进程退出）
     idx = src.find("def _cleanup_backups")
@@ -143,8 +143,8 @@ def test_startup_reads_limit_from_sandbox_config():
     src = _read_main_source()
     idx = src.find("def _cleanup_backups")
     seg = src[idx : idx + 800]
-    assert "backup_limit_mb" in seg
-    assert "security_settings.backup_limit_mb()" in seg
+    assert "backup_limit_mb" not in seg
+    assert "security_settings.cleanup_backups()" in seg
 
 
 def test_startup_cleanup_is_deferred_not_at_import():

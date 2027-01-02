@@ -683,7 +683,6 @@ def test_search_shortcut_and_enter_skip_composition(hub, qtbot):
 @pytest.fixture
 def studio(hub, monkeypatch, tmp_path, qtbot):
     page_module = import_module("plugins.plugin-hub.ui.page")
-    from plugins.qt_frontend import ui_trial as preview
     from plugins.extension_host.managers.plugin_manager import PluginManager
     from tools.eol_guard import write_text_keep_eol
 
@@ -692,7 +691,7 @@ def studio(hub, monkeypatch, tmp_path, qtbot):
     write_text_keep_eol(root / "ui/__init__.py", "# 原插件")
     info = SimpleNamespace(plugin_type="user", path=root, overridden_by="", is_system=False, manifest={})
     monkeypatch.setitem(PluginManager.get_instance()._plugins, "test-card", info)
-    monkeypatch.setattr(preview, "base_paths", SimpleNamespace(get_app_data_dir=lambda: tmp_path))
+    monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path))
     hub.writer = Mock()
     hub.user_plugins = {"test-card"}
 
@@ -1421,8 +1420,20 @@ def register_ui(registry):
 
     # 模拟正式版已更新，旧记录再改要以新安装内容为准，不能写回已安装记录。
     write(root / "ui/__init__.py", original.replace("喂食", "喂小鱼"))
-    monkeypatch.setattr(session, "_install", lambda: setattr(session, "installed", True))
+    # The fixture has already simulated the on-disk update above. Use the
+    # currently supported review/confirm callback rather than a retired method.
+    def prepare_review(reviewed):
+        assert reviewed is session
+
+        def confirm(approved):
+            assert approved is reviewed
+            approved.installed = True
+
+        return confirm
+
+    monkeypatch.setattr(page, "prepare_install", prepare_review)
     trial.install.click()
+    assert trial.reviewing and not session.installed
     trial.install.click()
     assert trial.edit.isVisible() and trial.edit.text() == "标注修改"
     trial.edit.click()

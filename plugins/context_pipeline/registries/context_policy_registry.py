@@ -57,6 +57,7 @@ class PipelinePlan:
     inactive: dict[str, str]
     tiers: dict
     resolvers: dict
+    missing_tiers: dict[str, list[str]]
 
 
 def component_snapshot_key(component):
@@ -232,7 +233,7 @@ class ContextPolicyRegistry:
                 if key in tiers and stage in tiers[key][0].stages and key not in inactive and key not in explicit:
                     inactive[key] = f"由 {tier.id} 替代"
         chain = ordered_tiers([t for t in candidates if t.id not in inactive], layout.order)
-        return PipelinePlan(resolver, chain, reason, inactive, tiers, resolvers)
+        return PipelinePlan(resolver, chain, reason, inactive, tiers, resolvers, missing)
 
     @turns.reader
     def get_budget_resolver(self) -> Optional[ContextBudgetResolver]:
