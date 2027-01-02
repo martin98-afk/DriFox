@@ -3166,7 +3166,8 @@ class ModelExchange(session_events_api.TurnSignals):
                         metrics["cache_read_tokens"] = stats.cache_read_tokens if stats.cache_reported else None
                     metrics["ttft_ms"] = getattr(self, "_last_ttft_ms", 0) or None
                     self._last_transport_metrics = metrics
-                    logger.info("[ModelTransport] {}", metrics)
+                    # 指标已随消息写入 _model_transport 落库；日志默认静默，排障用 DRIFOX_LOG_LEVEL=TRACE 打开。
+                    logger.trace("[ModelTransport] {}", metrics)
 
     def _request_with_retries(self, messages: List[Dict], use_cache: bool, control: RequestControl):
         """
