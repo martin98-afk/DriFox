@@ -662,6 +662,34 @@ class _FooterStatLabel(QLabel):
                  max(bounds.top(), min(y, bounds.bottom() - tip.height())))
 
 
+class _WelcomeTabHost(TabHoverSyncHost):
+    """欢迎页签按实际宽度自测高度，布局变化不依赖窗口 resize。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._height_sync_timer = QTimer(self)
+        self._height_sync_timer.setSingleShot(True)
+        self._height_sync_timer.timeout.connect(self.sync_row_height)
+
+    def event(self, event):
+        result = super().event(event)
+        # 字号、页签内容和延迟 polish 都可能只产生 LayoutRequest，
+        # 而没有 Resize。等 Qt 处理完布局后合并计算一次；隐藏时不做工作。
+        if event.type() in (QEvent.LayoutRequest, QEvent.Resize, QEvent.Show):
+            timer = getattr(self, "_height_sync_timer", None)
+            if timer is not None and not timer.isActive() and self.isVisible():
+                timer.start(0)
+        return result
+
+    def sync_row_height(self):
+        bar = self.layout()
+        if bar is None or self.width() <= 0 or self.isHidden():
+            return
+        height = bar.heightForWidth(self.width())
+        if height > 0 and (self.minimumHeight() != height or self.maximumHeight() != height):
+            self.setFixedHeight(height)
+
+
 class MessageCard(SimpleCardWidget):
     IMAGE_STRIP_MIN_HEIGHT = 86
     # 文件热重载保留旧卡片实例，兼容构造时还没有此字段的消息。
@@ -2065,7 +2093,7 @@ class MessageCard(SimpleCardWidget):
         选中前景色 14% 底 + 文字提亮加粗。FlowLayout 负责自动折行，其
         minimumWidth 只取最宽单个子项，不会把卡片撑宽。
         """
-        host = TabHoverSyncHost(self)
+        host = _WelcomeTabHost(self)
         self._welcome_tab_host = host
         host.setStyleSheet("background: transparent;")
         # 高度策略：FlowLayout 的 heightForWidth 已是真实折行高度，但 Qt5 在
@@ -2102,9 +2130,12 @@ class MessageCard(SimpleCardWidget):
         if width <= 0:
             return
         try:
-            h = bar.heightForWidth(width)
-            if h > 0 and host.height() != h:
-                host.setFixedHeight(h)
+            if isinstance(host, _WelcomeTabHost):
+                host.sync_row_height()
+            else:  # 兼容热重载保留的旧宿主实例
+                h = bar.heightForWidth(width)
+                if h > 0 and host.height() != h:
+                    host.setFixedHeight(h)
         except RuntimeError:
             self._welcome_tab_host = None
             self._welcome_tabs_bar_layout = None
