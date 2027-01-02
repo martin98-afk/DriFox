@@ -1019,6 +1019,33 @@ class TestPermissionLinkage:
         pc.close()
         qt_app.processEvents()
 
+    def test_control_snapshot_projects_one_revision_without_execution_state(self, monkeypatch):
+        import json
+        from plugins.tool_backend import toolkit
+        from plugins.qt_frontend.dependencies import tools_registry
+
+        monkeypatch.setattr(toolkit, "_ensure_plugin_tools_loaded", lambda: None)
+        reg = ToolRegistry.get_instance()
+        for name, danger, group in [("safe_z", "safe", "z"), ("danger_b", "dangerous", "b"),
+                                    ("safe_b", "safe", "b"), ("danger_a", "dangerous", "a")]:
+            assert reg.register(name, {"type": "function", "function": {"name": name}},
+                                impl=lambda: None, danger=danger, group=group, source="plugin:test",
+                                metadata={"_plugin_root_kind": "user", "secret_probe": "excluded"})
+        before = tools_registry().control_snapshot()
+        assert before["version"] == reg.version()
+        assert [group["title"] for group in before["groups"]] == ["a", "b", "z"]
+        rows = [row for group in before["groups"] for row in group["tools"]]
+        assert [row["name"] for row in rows] == ["danger_a", "danger_b", "safe_b", "safe_z"]
+        assert [row["dangerous"] for row in rows] == [True, True, False, False]
+        assert set(before["default_toggles"]) == {row["name"] for row in rows}
+        assert all(set(row) == {"name", "title", "description", "dangerous", "source", "root_kind"} for row in rows)
+        assert "secret_probe" not in json.dumps(before)
+        reg.unregister("danger_b")
+        after = tools_registry().control_snapshot()
+        assert after["version"] > before["version"]
+        assert "danger_b" not in after["default_toggles"]
+        assert "danger_b" in before["default_toggles"]  # independent prior projection
+
     def test_control_card_groups(self, qt_app):
         from plugins.tool_backend.toolkit.registry import ToolRegistry
         from plugins.tool_backend.execution.tool_permission_controller import ToolPermissionController
@@ -1247,6 +1274,50 @@ class TestPerToolPolicy:
             qt_app.processEvents()
         finally:
             self._restore_settings(snap)
+
+    def test_uniform_policy_commits_once_without_enabling_tools_or_overwriting_agent_defaults(self, qt_app, monkeypatch):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from plugins.tool_backend.execution import tool_permission_controller as control
+        from plugins.tool_backend import toolkit
+
+        reg = ToolRegistry.get_instance()
+        assert reg.register("probe", {"type": "function", "function": {"name": "probe"}},
+                            danger="dangerous", source="plugin:test")
+        monkeypatch.setattr(toolkit, "_ensure_plugin_tools_loaded", lambda: None)
+        monkeypatch.setattr(toolkit, "plugin_tools_ready", lambda: True)
+        preferences = SimpleNamespace(
+            tool_toggles=SimpleNamespace(value={"probe": False}),
+            tool_off_behavior=SimpleNamespace(value="deny"),
+            tool_permission_policy=SimpleNamespace(value={}),
+            save=Mock(),
+        )
+        monkeypatch.setattr(control, "base_settings", lambda: preferences)
+        controller = control.ToolPermissionController()
+        observed = []
+        controller.policiesChanged.connect(lambda _: observed.append(controller.get_behavior()))
+        try:
+            controller.set_uniform_user_policy("ask")
+            assert preferences.save.call_count == 1
+            assert observed == ["ask"]
+            assert preferences.tool_permission_policy.value == {"probe": "ask"}
+            assert preferences.tool_off_behavior.value == "ask"
+            assert controller.get_toggles() == {"probe": False}
+            assert not controller.is_user_modified("probe")
+            controller.apply_agent(agent_name="test_agent", agent_tools={"probe": False},
+                                   agent_permission={"probe": "deny", "*": "deny"})
+            controller.set_uniform_user_policy("deny")
+            assert preferences.save.call_count == 1
+            assert controller.get_tool_policy("probe") == "deny"
+            assert controller.get_user_tool_policy("probe") == "ask"
+            assert not controller.is_user_modified("probe")
+            controller.set_uniform_user_policy("allow")  # not an accepted closing policy
+            assert controller.get_tool_policy("probe") == "deny"
+            controller.restore_user()
+            assert controller.get_tool_policy("probe") == "ask"
+        finally:
+            controller.close()
+            qt_app.processEvents()
 
     def test_tool_policy_combo_visibility(self, qt_app):
         from plugins.tool_backend.toolkit.registry import ToolRegistry

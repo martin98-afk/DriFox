@@ -579,6 +579,12 @@ class ToolRegistry:
             return dict(self._tools)
 
     @turns.reader
+    def versioned_entries(self):
+        """Capture one registry revision, without mixing entries from a later reload."""
+        with self._lock:
+            return self._version, tuple(self._tools.values())
+
+    @turns.reader
     def version(self) -> int:
         with self._lock:
             return self._version

@@ -31,6 +31,7 @@ def overrides(monkeypatch):
 
     item = _FakeItem({})
     monkeypatch.setattr(Settings, "llm_model_overrides", item, raising=False)
+    monkeypatch.setattr(Settings.get_instance(), "llm_model_overrides", item, raising=False)
     return item
 
 

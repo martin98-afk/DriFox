@@ -1283,14 +1283,11 @@ class ChatBackend:
     def _start_team_delivery(self):
         if self.__dict__.get("_team_delivery") is not None or self._history_manager is None:
             return
-        from importlib import import_module
-
-        from ...dependencies import teams
+        from ...dependencies import team_delivery, teams
         from ...services.team_history import last_assistant_text, mail_was_responded
         from .message_content import team_mail_content, team_mail_envelope
 
-        registry = import_module("plugins.system-team.services.delivery").registry
-        self._team_delivery = registry.attach(
+        self._team_delivery = team_delivery.attach(
             self, manager=teams, schedule=dispatch.call_later,
             lookup=self._session_location_record, owned=self.owns_session,
             register=self.register_owned_session, busy=self._internal_delivery_is_busy,
@@ -1299,7 +1296,17 @@ class ChatBackend:
             ),
             responded=mail_was_responded, result=last_assistant_text,
         )
-        self._team_delivery_registry = registry
+
+    def _release_team_delivery(self):
+        # A live source upgrade may leave a previous-generation backend holding
+        # the old bare worker and its registry. Detach just this client in that
+        # case; worker.close() would stop delivery for every remaining client.
+        previous_registry = self.__dict__.pop("_team_delivery_registry", None)
+        delivery = self.__dict__.pop("_team_delivery", None)
+        if previous_registry is not None:
+            previous_registry.detach(self)
+        elif delivery is not None:
+            delivery.close()
 
     def _submit_team_turn(self, sid, content, envelope):
         request_id = uuid.uuid4().hex
@@ -3432,9 +3439,7 @@ class ChatBackend:
         - 不清除任何单例/共享组件（AgentManager/MemoryManagerCore/HistoryManager/BuiltinTools）
         - 仅释放本窗口创建的实例和引用
         """
-        if registry := self.__dict__.pop("_team_delivery_registry", None):
-            self.__dict__.pop("_team_delivery", None)
-            registry.detach(self)
+        self._release_team_delivery()
         self._initialized = False
         self.__dict__.get("_retained_temp_sessions", {}).clear()
 

@@ -31,6 +31,7 @@
       "model.model_capabilities_api",
       "model.model_catalog",
       "model.model_declarations",
+      "model.editor_settings",
       "model.model_discovery",
       "model.model_exchange_api",
       "model.model_meta",

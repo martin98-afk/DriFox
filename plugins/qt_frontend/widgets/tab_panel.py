@@ -1522,7 +1522,7 @@ class TabItem(_SidebarRow):
 
                     history = shared_history()
                     if history is not None:
-                        record = history.peek_session_record(sid) or {}
+                        record = history.frontend_session_hover(sid) or {}
                 except Exception:
                     record = {}
             if record:

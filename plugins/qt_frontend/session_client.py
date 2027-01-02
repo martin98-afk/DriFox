@@ -445,6 +445,9 @@ class SessionClient(QObject):
     def leave_team_navigation(self, sid, expected, settled, **options):
         return self._transport.command(self._key, "leave_team_navigation", settled, sid, expected, **options)
 
+    def team_template_action(self, action, settled, *, sid="", name=""):
+        return self._transport.command(self._key, "team_template_action", settled, action, sid, name)
+
     def query_team_management(self, sid, settled):
         return self._transport.command(self._key, "query_team_management", settled, sid)
     def activate_history_async(self, sid, *, expected_session_id, navigation, ticket, settled, dirty=False, pinned=False, workdir_hint=None, temporary_target=False):

@@ -1,4 +1,4 @@
-"""Durable team mailbox consumer. Uses only Python and injected session operations."""
+"""Authoritative team-mail delivery; no optional UI/tool plugin is loaded here."""
 
 from queue import Empty, SimpleQueue
 from threading import Event, Lock, Thread
@@ -182,7 +182,43 @@ class DeliveryRegistry:
             worker.close()
 
 
-registry = DeliveryRegistry()
+_registry = DeliveryRegistry()
+
+
+class DeliveryLease:
+    """Only a client's live delivery operations, not the shared registry itself.
+
+    Capture the generation's registry for cleanup even after a service reload.
+    """
+
+    def __init__(self, registry, key, worker):
+        self._registry = registry
+        self._key = key
+        self._worker = worker
+
+    def terminal(self, *args, **kwargs):
+        if worker := self._worker:
+            worker.terminal(*args, **kwargs)
+
+    def retry(self, sid):
+        if worker := self._worker:
+            worker.retry(sid)
+
+    def failed(self):
+        worker = self._worker
+        return worker.failed() if worker is not None else []
+
+    def close(self):
+        if self._worker is not None:
+            self._worker = None
+            registry, key = self._registry, self._key
+            self._registry = self._key = None
+            registry.detach(key)
+
+
+def attach(key, **callbacks):
+    """Allocate a backend-local lease. Never export the shared registry."""
+    return DeliveryLease(_registry, key, _registry.attach(key, **callbacks))
 
 
 def team_view(manager, service, sid, failures):

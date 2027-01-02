@@ -2,7 +2,7 @@ from importlib import import_module
 from types import SimpleNamespace
 
 
-worker = import_module("plugins.system-team.services.delivery")
+worker = import_module("plugins.tool_backend.team.delivery")
 
 
 def test_original_queue_is_claimed_serially_without_window(fresh_tm):
@@ -66,3 +66,62 @@ def test_management_view_does_not_read_synchronously_or_show_a_stale_dialog():
     describe("second", lambda state, error: received.append((state, error)))
     pending.pop()[1]({"run_id": "new"}, None)
     assert received[1] == ({"run_id": "new", "has_draft": True}, None)
+
+
+def test_backend_delivery_lease_owns_single_registry_and_last_client_closes(fresh_tm, monkeypatch):
+    from plugins.session_backend.dependencies import team_delivery
+
+    registry = worker.DeliveryRegistry()
+    monkeypatch.setattr(worker, "_registry", registry)
+    ticks = []
+    callbacks = dict(manager=lambda: fresh_tm, lookup=lambda sid: None, owned=lambda sid: False,
+                     register=lambda record: None, busy=lambda sid: False, send=lambda sid, mail: False,
+                     responded=lambda session, mail: False, result=lambda session: "", schedule=lambda _, cb: ticks.append(cb))
+    one = team_delivery.attach(object(), **callbacks)
+    two = team_delivery.attach(object(), **callbacks)
+    backend_worker = registry._worker
+    assert backend_worker and len(registry._clients) == 2 and len(ticks) == 1
+    assert not hasattr(one, "attach") and not hasattr(one, "scan")
+    one.close()
+    one.close()
+    assert len(registry._clients) == 1 and registry._worker is backend_worker and not backend_worker._closed.is_set()
+    two.close()
+    assert registry._worker is None and backend_worker._closed.is_set()
+    ticks.pop()()
+    assert not ticks
+
+
+def test_delivery_runtime_roles_not_exposed_to_ui_or_wrong_backend():
+    import pytest
+    from drifox_zero.application import _Link
+    from plugins.model_backend.dependencies import team_mail_inject
+    from plugins.session_backend.dependencies import team_delivery
+
+    registry_port = "service.tool_service:team_delivery"
+    injection_port = "service.tool_service:team_mail_inject"
+    for plugin in ("qt_frontend", "system-team", "model_backend"):
+        with pytest.raises(PermissionError):
+            _Link(registry_port, plugin)("attach")
+    for plugin in ("qt_frontend", "system-team", "session_backend"):
+        with pytest.raises(PermissionError):
+            _Link(injection_port, plugin)(None, "", "")
+    with pytest.raises(AttributeError):
+        getattr(team_delivery, "registry")
+    assert team_mail_inject(None, "", "", content=None, envelope=None, wrap=None, append=None) is None
+
+
+def test_release_team_delivery_preserves_old_live_backend_generation():
+    from unittest.mock import Mock
+    from plugins.session_backend.core.conversation.backend import ChatBackend
+
+    old_worker, old_registry = Mock(), Mock()
+    old = SimpleNamespace(_team_delivery=old_worker, _team_delivery_registry=old_registry)
+    ChatBackend._release_team_delivery(old)
+    ChatBackend._release_team_delivery(old)
+    old_registry.detach.assert_called_once_with(old)
+    old_worker.close.assert_not_called()
+    new_lease = Mock()
+    new = SimpleNamespace(_team_delivery=new_lease)
+    ChatBackend._release_team_delivery(new)
+    ChatBackend._release_team_delivery(new)
+    new_lease.close.assert_called_once_with()

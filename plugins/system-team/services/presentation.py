@@ -1,7 +1,8 @@
 """Window-independent, JSON-only presentation for an authorized team view.
 
-The worker owns membership, mail, permissions and navigation. This module only
-projects an already scoped snapshot and never resolves a session or executes an
+Compatibility projector for older Workers without the curated DTO. The
+current Worker owns and projects team state in tool_backend; this optional
+plugin remains usable on older hosts. This module only projects an already scoped snapshot and never resolves a session or executes an
 action. Frontends can render the same feature in any available presentation.
 """
 from collections import Counter

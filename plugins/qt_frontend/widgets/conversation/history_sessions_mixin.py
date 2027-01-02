@@ -1685,8 +1685,11 @@ class HistorySessionMixin(ConversationHost):
         self._pending_history_load = None
         self._loading_session_id = session_id
 
-        # 通过 session_id 获取会话消息，确保即使列表顺序变化也能加载正确的会话
-        # 短会话内存命中可即时显示。上千轮即使已经在内存，规范化也会阻塞输入。
+        # 远程存储的 peek 也可能传输完整正文。交互入口不能在 Qt 线程中等待
+        # 巨量快照；只保留进程内短记录即时显示，跨进程统一后台读取。
+        if callable(getattr(type(self.history_manager), "navigation_revision", None)):
+            self._kick_load_history_messages(session_record, session_id, guard_archive=True)
+            return
         cached = self.history_manager.peek_session_record(session_id)
         if cached and is_short_cached_history(cached):
             record = {**session_record, **cached}
@@ -1708,8 +1711,6 @@ class HistorySessionMixin(ConversationHost):
         on_missing=None,
     ) -> None:
         """后台读取完整快照，规范化后回主线程创建控件。"""
-        from ...dependencies import session_queries
-
         # 每次请求独立持有切换动作。窗口只保留最新请求，连点和发送会使旧结果失效。
         request = _HistoryLoadRequest(session_id, on_ready, message_id, after_bind, on_missing)
         history = self.history_manager
@@ -1724,13 +1725,10 @@ class HistorySessionMixin(ConversationHost):
             record = _read_for_display(history, session_id)
             if not current():
                 return None
-            if record is None or (not record.get("messages") and record.get("_messages_released")):
-                # 只实现基础存储契约的插件通过 get 提供完整记录；内存态已释放
-                # 消息体的记录也回存储补读。真正 0 条消息的会话（如团队新成员）
-                # 保留 record 继续加载，否则点成员会静默不切换。
-                fallback = session_queries().get(session_id)
-                if fallback is not None:
-                    record = fallback
+            # 后端 prepare_session_open 已统一完整记录与基础 get 回退；
+            # 轻量占位不能作为可写会话恢复。
+            if record and record.get("_messages_released"):
+                return None
             if record is None:
                 return False if on_missing is not None else None
             if not current():

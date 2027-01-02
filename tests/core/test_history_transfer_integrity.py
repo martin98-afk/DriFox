@@ -15,6 +15,10 @@ from tests.core.test_session_extras import _msg, _session
 
 @pytest.fixture
 def env(tmp_path, store, monkeypatch):
+    from plugins.tool_backend.team.team_manager import TeamManager
+
+    # Import can lazily initialize the team manager while the data directory is patched.
+    monkeypatch.setattr(TeamManager, "_instance", None)
     monkeypatch.setattr("plugins.foundation.utils.app_paths.get_app_data_dir", lambda: tmp_path)
     monkeypatch.setattr(HistoryManager, "_init_storage", lambda self: None)
     engine = import_module("plugins.system-storages.storages.sqlite").SqliteStorageEngine()
@@ -380,6 +384,32 @@ def test_import_open_ticket(env, monkeypatch):
     opened = manager.consume_session_open("open", current["_open_ticket"])["messages"][0]["content"]
     read.assert_called_once_with("open", cache_messages=False)
     assert opened == persisted == "旧版"
+
+
+def test_prepare_open_uses_basic_storage_fallback_and_validates_body(env, monkeypatch):
+    from unittest.mock import Mock
+    from types import SimpleNamespace
+    from plugins.storage_backend.utils import history_manager
+
+    manager, _, _ = env
+    full = {"session_id": "old", "messages": [_msg("user", "兼容正文")], "message_count": 1}
+    engine = SimpleNamespace(is_initialized=True, get=Mock(return_value=full))
+    manager._session_store = engine
+    monkeypatch.setattr(manager, "get_session_by_session_id", lambda *a, **k: {
+        "session_id": "old", "messages": [], "message_count": 1, "_messages_released": True,
+    })
+    monkeypatch.setattr(history_manager, "dispatch", SimpleNamespace(call_later=lambda *a: None))
+    prepared = manager.prepare_session_open("old")
+    engine.get.assert_called_once_with("old")
+    prepared["messages"][0]["content"] = "界面改写"
+    restored = manager.consume_session_open("old", prepared["_open_ticket"])
+    assert restored["messages"][0]["content"] == "兼容正文"
+    assert full["messages"][0]["content"] == "兼容正文"
+    engine.get.return_value = {"session_id": "other", "messages": [], "message_count": 0}
+    with pytest.raises(OSError, match="会话编号或正文不完整"):
+        manager.prepare_session_open("old")
+    engine.get.return_value = None
+    assert manager.prepare_session_open("old") is None
 
 
 def test_failed_create_remains_insert_only(env, monkeypatch):

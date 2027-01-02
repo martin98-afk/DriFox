@@ -23,8 +23,7 @@ from PyQt5.QtWidgets import (
 )
 from ....qt.controls import ComboBox, SwitchButton
 
-from ....dependencies import tools_tool_metadata, tools_registry
-from ....dependencies import tool_classifier
+from ....dependencies import tools_registry
 from ....utils.design_tokens import Colors, font_size_css, opaque_surface_color, readable_text_on
 from ....utils.appearance import get_font_family_css, get_icon
 from .system_card_frame import SystemCardFrame
@@ -171,6 +170,7 @@ class ToolControlCardContent(QWidget):
         self._needs_rebuild = False  # 隐藏期间收到 registry 变更→延迟到下次显示时重建
         self._groups_cache = []  # 分组缓存（registry version 变化时失效）
         self._groups_cache_version = -1
+        self._default_toggles = {}
         self._registryChanged.connect(self._on_registry_changed_ui)  # 后台线程变更→主线程刷新
         # 成员 QTimer 替代 QTimer.singleShot：show_content 吸收排队时可用 stop()
         # 取消已排队的 _do_rebuild，避免「打开卡片吸收排队重建后，紧随的
@@ -391,11 +391,10 @@ class ToolControlCardContent(QWidget):
         self._needs_rebuild = False
         self._apply_styles()
         # 先触发首次加载，再从同一份注册表分组快照读取展示信息。
-        all_tools = tool_classifier.get_all_tools()
-        toggles = tool_classifier.get_default_toggles(all_tools)
+        groups = self._get_groups()
+        toggles = dict(self._default_toggles)
         if self._controller:
             toggles.update(self._controller.get_toggles())
-        groups = self._get_groups()
         # 首次读取也可能同步装载工具。只吸收这份分组已包含的变更，后到的版本仍须排队。
         if self._rebuild_pending and self._queued_version <= self._groups_cache_version:
             self._rebuild_timer.stop()
@@ -449,40 +448,18 @@ class ToolControlCardContent(QWidget):
         self._apply_toggles(toggles)
 
     def _get_groups(self) -> list:
-        """从 registry 动态聚合分组：[(group_name, [tool_name, ...]), ...]
-
-        组排序：危险工具占比高/含危险工具的组在前，全安全组在后。
-        ★ 性能：按 registry version 缓存，避免 _apply_toggles（每次状态变化
-        调用）反复执行 group_map + 排序；registry 变更（热重载）时 version
-        递增自动失效。
-        """
-        version = tools_registry().version()
-        if version != self._groups_cache_version:
-            groups = tools_registry().group_map()
-            ordered = sorted(
-                groups.items(),
-                key=lambda kv: (
-                    # 含危险工具 → 排前
-                    0 if any(r.danger == tools_tool_metadata.DANGER_DANGEROUS for r in kv[1]) else 1,
-                    # 组内危险工具数降序
-                    -sum(1 for r in kv[1] if r.danger == tools_tool_metadata.DANGER_DANGEROUS),
-                    kv[0],
-                ),
-            )
-            self._groups_cache = [(g, [r.name for r in tools]) for g, tools in ordered]
+        """Consume the tool domain's ordered, revisioned display projection."""
+        snapshot = tools_registry().control_snapshot()
+        self._default_toggles = snapshot["default_toggles"]
+        if snapshot["version"] != self._groups_cache_version:
+            groups = snapshot["groups"]
+            self._groups_cache = [(group["title"], [row["name"] for row in group["tools"]]) for group in groups]
             self._details = {
-                r.name: _ToolDetails(
-                    r.name,
-                    r.display_cn_name or r.name,
-                    r.description,
-                    r.danger == tools_tool_metadata.DANGER_DANGEROUS,
-                    r.source,
-                    (r.metadata or {}).get("_plugin_root_kind", ""),
-                )
-                for _, tools in ordered
-                for r in tools
+                row["name"]: _ToolDetails(**row)
+                for group in groups
+                for row in group["tools"]
             }
-            self._groups_cache_version = version
+            self._groups_cache_version = snapshot["version"]
         return self._groups_cache
 
     def _apply_toggles(self, toggles=None):
@@ -809,13 +786,8 @@ class ToolControlCardFrame(SystemCardFrame):
         """
         if self._controller is None:
             return
-        values = set(self._controller.get_active_tool_behavior_map().values())
-        if len(values) == 1:
-            target = next(iter(values))
-        elif not values:
-            target = self._controller.get_behavior()
-        else:
-            target = MIXED_OPTION[0]
+        uniform = self._controller.uniform_tool_policy()
+        target = uniform if uniform is not None else MIXED_OPTION[0]
         idx = self._behavior_combo.findData(target)
         if idx >= 0 and idx != self._behavior_combo.currentIndex():
             self._behavior_combo.blockSignals(True)
@@ -831,13 +803,8 @@ class ToolControlCardFrame(SystemCardFrame):
             self._sync_behavior_combo()
             return
         if value in ("deny", "ask"):
-            # 强制统一:所有工具关闭策略设为该值(含开启的工具,保持判定一致)
-
-            all_tools = tool_classifier.get_all_tools()
-            self._controller.set_user_tool_policies({t: value for t in all_tools})
-            # MINOR-1:同步全局 behavior——新注册工具(插件热插拔)缺失 per-tool 时回退一致
-            # set_user_behavior 自带双态语义(agent 只改 active 不持久化 user)
-            self._controller.set_user_behavior(value)
+            # 统一规则和持久化由权限控制器完成，不在界面枚举业务工具。
+            self._controller.set_uniform_user_policy(value)
         self._sync_behavior_combo()
 
     def _on_restore_clicked(self):

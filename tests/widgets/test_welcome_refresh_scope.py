@@ -16,7 +16,6 @@ from unittest.mock import Mock
 import pytest
 from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
-from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 from plugins.qt_frontend.widgets.conversation.welcome_mixin import WelcomeMixin
 from plugins.qt_frontend.widgets.message_card import MessageCard
 from plugins.qt_frontend.widgets.welcome_footer import WelcomeFooter
@@ -80,18 +79,15 @@ def test_welcome_refresh_event_fails_open_without_own_window_id(qtbot):
 
 
 @pytest.fixture()
-def reg():
-    # reset() 会把 _instance 置空：必须先 reset 再取，保证 reg 就是当前单例
-    UIPluginRegistry.get_instance().reset()
-    registry = UIPluginRegistry.get_instance()
+def reg(isolated_ui_plugin_registry):
+    registry = isolated_ui_plugin_registry
     registry.register_welcome_tab(
         plugin_name="token-usage",
         mode_key="token-usage",
         label="用量",
         render_func=lambda ctx: "<div></div>",
     )
-    yield registry
-    UIPluginRegistry.get_instance().reset()
+    return registry
 
 
 def _window(card, *, stale=False, rerender_ok=True):

@@ -1026,12 +1026,6 @@ class _McpListBridge(QObject):
 
     # ── 门禁 / 探活 / 补连 ──────────────────────────
 
-    def _mcp_gate_key(self, name: str) -> str:
-        from ....dependencies import mcp_lsp_safety
-
-        config = self._server(name) or {}
-        return mcp_lsp_safety.derive_gate_key("mcp", name, config)
-
     def _kick_probe(self) -> None:
         try:
             if not self.cfg.mcp_enabled.value:
@@ -1048,21 +1042,17 @@ class _McpListBridge(QObject):
             logger.debug(f"[MCP] 清除探活结果失败 {name}: {e}")
 
     def refresh_connections(self) -> None:
-        """重新连接所有已启用但未连接的服务器"""
-        from ....dependencies import mcp_lsp_safety
+        """Use the MCP domain's read-only reconnect decision for one config revision."""
+        from ....dependencies import mcp
 
-        if not self.cfg.mcp_enabled.value:
+        global_on = bool(self.cfg.mcp_enabled.value)
+        if not global_on:
             return
-        connected = {st["name"] for st in self._get_mcp_manager().get_status() if st.get("connected")}
-        for server in self._get_servers():
-            name = server.get("name", "")
-            if not server.get("enabled", True) or name in connected:
-                continue
-            # 门禁与连接使用同一份配置，避免逐台重新枚举并混用热更新前后的参数。
-            key = mcp_lsp_safety.derive_gate_key("mcp", name, server) if server.get("command") else ""
-            if mcp_lsp_safety.is_pending_confirm_by_key(key) or mcp_lsp_safety.is_session_denied(key):
-                continue
-            self._hot_connect(name, server, force=True)
+        servers = self._get_servers()
+        statuses = self._get_mcp_manager().get_status()
+        for index in mcp.settings_reconnect_indices(servers, statuses, global_on):
+            server = servers[index]
+            self._hot_connect(server.get("name", ""), server, force=True)
 
     def _refresh_if_visible(self) -> None:
         if self._card.isVisible() and self._card.__dict__.get("_current_tab") == "mcp":
@@ -1130,17 +1120,11 @@ class _McpListBridge(QObject):
         try:
             if sip.isdeleted(bridge):
                 return
-            from ....dependencies import base_tokens
+            from ....dependencies import mcp
 
-            servers = bridge._get_servers()
-            enabled = sum(1 for s in servers if s.get("enabled", True))
-            mgr = bridge._get_mcp_manager()
-            counts = {}
-            if mgr and bridge.cfg.mcp_enabled.value:
-                for name, schemas in mgr.get_tool_schemas_by_server().items():
-                    if schemas:
-                        counts[name] = base_tokens.estimate_tokens(json.dumps(schemas, ensure_ascii=False))
-            bridge._tokenCountReady.emit(f"{enabled}/{len(servers)} · ~{sum(counts.values()):,} tokens", counts)
+            usage = mcp.settings_usage_snapshot(bridge._get_servers(), bool(bridge.cfg.mcp_enabled.value))
+            summary = f"{usage['enabled']}/{usage['total']} · ~{usage['tokens']:,} tokens"
+            bridge._tokenCountReady.emit(summary, usage["by_server"])
         except RuntimeError:
             pass
         except Exception as e:

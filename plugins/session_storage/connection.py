@@ -43,6 +43,7 @@ _HISTORY_READS = frozenset(
         "get_total_storage_size",
         "is_archiving",
         "build_export_record",
+        "frontend_export_record",
     }
 )
 _HISTORY_COMMANDS = frozenset(
@@ -282,15 +283,30 @@ class _HistoryView(_Port):
     def sidebar(self):
         return deepcopy(self._rows), list(self._projects)
 
-    def navigation_revision(self, session_id):
-        """只读侧栏投影；缺失不代表不存在，索引外历史仍由后台打开。"""
-        fields = ("last_time", "message_count", "title", "project")
+    def _sidebar_member(self, session_id):
+        """团队汇总行不是会话自身投影。只读推送索引，不做额外 RPC。"""
         for group in self._rows:
-            # 团队汇总行的标题/消息数不属于具体会话。
             rows = (group.get("members") or ()) if group.get("team_merged") else (group,)
             for row in rows:
                 if row.get("session_id") == session_id:
-                    return tuple(row.get(key) for key in fields)
+                    return row
+        return None
+
+    def frontend_session_hover(self, session_id):
+        """悬停只显示后端已推送的轻量投影，缺项不阻塞 UI 查询。"""
+        row = self._sidebar_member(session_id)
+        if row is None:
+            return {}
+        return {
+            key: row.get(key) or ""
+            for key in ("session_id", "title", "project", "worktree_path", "preview", "last_user_ts", "last_time")
+        }
+
+    def navigation_revision(self, session_id):
+        """只读侧栏投影；缺失不代表不存在，索引外历史仍由后台打开。"""
+        row = self._sidebar_member(session_id)
+        if row is not None:
+            return tuple(row.get(key) for key in ("last_time", "message_count", "title", "project"))
         return None
 
     def subscribe(self, callback):

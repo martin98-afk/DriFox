@@ -18,6 +18,7 @@ API Key 字段存长效 refresh_token，聊天请求自动换取短效 access_to
 独立 family：动态 Authorization / chatgpt-account-id 只作用于本配置。
 """
 
+import os
 import threading
 import time
 import weakref
@@ -470,7 +471,7 @@ def _check_tibo_reset() -> None:
 
     无状态文件（首次）只播种现有公告不补弹历史；发送失败不记 seen 下轮重试。
     """
-    if _tibo_stop.is_set() or not _tibo_acquire_check_slot():
+    if os.environ.get("DRIFOX_NO_CODEX_RESET_FEED") == "1" or _tibo_stop.is_set() or not _tibo_acquire_check_slot():
         return
 
     # 公告无需登录，复用现有 JSON 客户端，避免空载轮询引入额外的 requests 依赖树。
@@ -526,7 +527,7 @@ def _check_tibo_reset() -> None:
 def _start_tibo_watcher() -> None:
     """仅桌面启用，每次注册的后台轮询随入口卸载或回滚结束。"""
     global _tibo_watcher_started
-    if _tibo_watcher_started or _tibo_stop.is_set():
+    if os.environ.get("DRIFOX_NO_CODEX_RESET_FEED") == "1" or _tibo_watcher_started or _tibo_stop.is_set():
         return
     from drifox_zero.sdk import frontend_attached, pool_for
 

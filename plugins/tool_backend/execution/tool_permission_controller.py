@@ -460,6 +460,41 @@ class ToolPermissionController:
             self.policiesChanged.emit(self.get_tool_policies())
             self.userPoliciesChanged.emit(self.get_user_tool_policies())
 
+    def uniform_tool_policy(self) -> str | None:
+        """One active closing policy, or None when tools differ."""
+        values = set(self.get_tool_policies().values())
+        if not values:
+            return self.get_behavior()
+        return next(iter(values)) if len(values) == 1 else None
+
+    def set_uniform_user_policy(self, policy: str):
+        """Apply one explicit settings choice to known tools and the default.
+
+        The active-agent override remains local and never changes user defaults.
+        The user-mode preference is committed once, after both fields agree.
+        Policy edits do not mark any tool explicitly enabled.
+        """
+        if policy not in VALID_TOOL_POLICIES:
+            return
+        policies = {name: policy for name in get_all_tools()}
+        self._active_tool_policies.update(policies)
+        self._active_tool_off_behavior = policy
+        user_mode = not self.is_agent_active()
+        if user_mode:
+            self._user_tool_policies.update(policies)
+            self._user_tool_off_behavior = policy
+            settings = base_settings()
+            settings.tool_permission_policy.value = dict(self._user_tool_policies)
+            settings.tool_off_behavior.value = policy
+            settings.save()
+        if policies:
+            self.policiesChanged.emit(self.get_tool_policies())
+            if user_mode:
+                self.userPoliciesChanged.emit(self.get_user_tool_policies())
+        self.behaviorChanged.emit(policy)
+        if user_mode:
+            self.userBehaviorChanged.emit(policy)
+
     def _persist_user_policies(self):
         """同步 user_tool_policies 到全局 Settings(保证新窗口默认值更新)"""
         base_settings().tool_permission_policy.value = dict(self._user_tool_policies)

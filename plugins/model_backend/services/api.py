@@ -19,9 +19,13 @@ def _provider_catalog():
     )
 
 
-def _model_refresh(*args, **kwargs):
+def _model_refresh(*args, stop_if_started=False, **kwargs):
     from ..core.modelmeta.model_refresh_service import ModelRefreshService
 
+    if stop_if_started:
+        if ModelRefreshService._instance is not None:
+            ModelRefreshService._instance.stop()
+        return None
     return ModelRefreshService.get_instance(*args, **kwargs)
 
 
@@ -50,6 +54,9 @@ def register(services):
         "query_target",
         "provider_target",
         "finalize_config",
+        "restore_frontend_selection",
+        "frontend_model_options",
+        "frontend_selector_projection",
     )
     publish_module(
         "provider_models",
@@ -81,6 +88,19 @@ def register(services):
         "describe_source",
         "read_declarations",
         "read_protocol_entry",
+    )
+    publish_module(
+        "editor_settings",
+        "..core.modelmeta.editor_settings",
+        "save_provider",
+        "declaration_snapshot",
+        "protocol_options",
+        "save_declarations",
+        "source_label",
+        "initial_models",
+        "switched_models",
+        "merge_fetched_models",
+        "failed_fetch_status",
     )
     publish_module(
         "model_discovery",

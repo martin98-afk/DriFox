@@ -132,12 +132,11 @@ def test_waiting_worker_releases_previous_card(monkeypatch):
 def test_reconnect_uses_one_server_snapshot_for_all_gate_checks(monkeypatch):
     servers = [{"name": f"local-{j}", "command": "echo", "args": [str(j)]} for j in range(25)]
     pending = {"local-3", "local-4"}
-    gate = SimpleNamespace(
-        derive_gate_key=lambda kind, name, config: config["name"],
-        is_pending_confirm_by_key=pending.__contains__,
-        is_session_denied=lambda key: key == "local-7",
-    )
-    monkeypatch.setattr(dependencies, "mcp_lsp_safety", gate)
+    from plugins.tool_backend.execution import mcp_lsp_safety
+
+    monkeypatch.setattr(mcp_lsp_safety, "derive_gate_key", lambda kind, name, config: config["name"])
+    monkeypatch.setattr(mcp_lsp_safety, "is_pending_confirm_by_key", pending.__contains__)
+    monkeypatch.setattr(mcp_lsp_safety, "is_session_denied", lambda key: key == "local-7")
     get_servers = Mock(return_value=servers)
     card = _mcp_card(get_servers, [{"name": "local-5", "connected": True}])
     card._hot_connect = Mock()

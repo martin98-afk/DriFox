@@ -35,11 +35,9 @@ from tests.main_window_source import method_module
 
 
 @pytest.fixture(autouse=True)
-def _cleanup_registry():
-    """每个测试前清空注册表，避免测试间相互污染"""
-    UIPluginRegistry.get_instance().reset()
-    yield
-    UIPluginRegistry.get_instance().reset()
+def _cleanup_registry(isolated_ui_plugin_registry):
+    """每个测试使用独立 registry，不破坏外层共享窗口。"""
+    return isolated_ui_plugin_registry
 
 
 def _register_stub_tab(mode_key: str = "proj-stats", seen: list | None = None) -> None:
@@ -222,7 +220,6 @@ class TestWelcomeRefreshDebounce:
     def test_refresh_uses_staggered_scheduling(self):
         """_refresh_welcome_cards 必须走 _schedule_initial_welcome（交错调度）"""
         reg = UIPluginRegistry.get_instance()
-        reg.reset()  # 隔离：清空其他测试残留的窗口引用
         mw = MagicMock()
         mw._window_id = "w1"
         mw._invalidate_welcome_card = MagicMock()
@@ -244,7 +241,6 @@ class TestWelcomeRefreshDebounce:
         from types import SimpleNamespace
 
         reg = UIPluginRegistry.get_instance()
-        reg.reset()  # 隔离：清空其他测试残留的窗口引用
         mw = SimpleNamespace(
             _window_id="w1",
             _invalidate_welcome_card=MagicMock(),

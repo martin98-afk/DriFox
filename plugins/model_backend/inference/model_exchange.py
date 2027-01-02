@@ -1120,13 +1120,11 @@ class ModelExchange(session_events_api.TurnSignals):
                 self._emit_with_callback("queued_user_injected", self.queued_user_injected, interject_count)
 
             if include_team_mail:
-                from importlib import import_module
-
-                from ..dependencies import teams
+                from ..dependencies import team_mail_inject, teams
 
                 sid = str(getattr(self, "session_id", "") or "")
                 member = sid or getattr(backend, "_window_id", "")
-                import_module("plugins.system-team.services.delivery").inject_pending(
+                team_mail_inject(
                     teams(), member, sid, content=engine_messages.team_mail_content,
                     envelope=engine_messages.team_mail_envelope, wrap=session_io.internal_format_hook_output,
                     append=lambda msg: self._append_injected_messages_transactional([msg], session_messages_target),

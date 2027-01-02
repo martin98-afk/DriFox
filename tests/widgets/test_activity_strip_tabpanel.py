@@ -5,6 +5,7 @@
 set_active_index；本文件确保这些调用在真实控件上生效（不只是替身）。
 """
 from __future__ import annotations
+import pytest
 
 from plugins.session_events.activity import ActivityRow, ActivityState
 from plugins.qt_frontend.widgets.activity_strip import ActivityStrip
@@ -107,7 +108,9 @@ def test_hover_payload_syncs_history_summary_and_worktree(qapp, monkeypatch, tmp
         "last_time": "2026-12-01 01:00:00",
         "worktree_path": str(repo),
     }
-    fake_history = SimpleNamespace(peek_session_record=lambda sid: record if sid == "s1" else None)
+    fake_history = SimpleNamespace(frontend_session_hover=lambda sid: record if sid == "s1" else None)
+    # 悬停不是完整会话读取入口。
+    fake_history.peek_session_record = lambda *_: pytest.fail("悬停不得读取完整记录")
     monkeypatch.setattr(dependencies, "shared_history", lambda: fake_history)
     monkeypatch.setattr(
         "plugins.storage_backend.utils.session_preview.format_relative_time",
@@ -199,7 +202,7 @@ def test_activity_avatar_and_hover_use_matching_session(qtbot, monkeypatch):
     host = SimpleNamespace(_activity_strip=strip, _windows=[win], _current_view_session_id=lambda: "live")
     monkeypatch.setattr(panel, "_resolve_tab_host", lambda: host)
     cached = {"live": "过期标题", "bg": "整理会议纪要"}
-    history = SimpleNamespace(peek_session_record=lambda sid: {"title": cached[sid]})
+    history = SimpleNamespace(frontend_session_hover=lambda sid: {"title": cached[sid]})
     monkeypatch.setattr(dependencies, "shared_history", lambda: history)
     for sid in cached:
         strip.apply(sid, ActivityRow(sid, ActivityState.RUNNING, "对话 01-01 13:42", "DriFox"))

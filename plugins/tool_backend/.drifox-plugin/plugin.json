@@ -69,6 +69,8 @@
       "tool.registry": "registry",
       "tool.sandbox_config": "sandbox_config",
       "tool.teams": "teams",
+      "tool.team_delivery": "team_delivery",
+      "tool.team_mail_inject": "team_mail_inject",
       "tool.templates": "templates",
       "tool.subscribe_reloads": "subscribe_reloads",
       "tool.capability_delivery": "capability_delivery",

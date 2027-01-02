@@ -15,7 +15,6 @@ per-window 的派生状态（如当前窗口选中的服务商、模型列表）
 指向当前激活对话窗口处理，保存后广播刷新所有窗口。
 """
 
-import copy
 from ... import window_registry
 from typing import List, Optional
 
@@ -704,41 +703,28 @@ class GlobalCardController:
         返回 (是否保存成功, 新 config_id)。配置冲突时弹窗并返回 False，
         调用方保持当前编辑态不关闭。
         """
-        saved_providers = copy.deepcopy(self.cfg.llm_saved_providers.value) or {}
-        from ...dependencies import provider_profiles
+        from ...dependencies import editor_settings
 
-        # 编辑时改 (API_URL, API_KEY) → config_id 换成新 hash，旧条目被删除。
-        # 旧 id 必须在 apply_provider_save 覆盖 provider_info["config_id"] 前捕获：
-        # 窗口 _current_provider_name 与全局 llm_selected_model 存的都是旧 id，
-        # 不迁移的话紧随其后的 _load_model_configs 会判定「当前选择已失效」，
-        # 回退到服务商列表第一项（用户看到模型选择被重置）。
-        old_config_id = "" if is_new else str(provider_info.get("config_id", "") or "")
-
-        try:
-            new_config_id = provider_profiles.apply_provider_save(saved_providers, provider_info, provider_name, is_new=is_new)
-        except provider_profiles.ProviderConfigCollision as exc:
+        result = editor_settings.save_provider(provider_name, provider_info, is_new=is_new)
+        if not result["ok"]:
             from ..common_dialogs import InfoDialog
 
-            existing = f"「{exc.existing_name}」" if exc.existing_name else "已有供应商"
-            _dialog = InfoDialog(
-                title="这个连接已添加",
-                content=f"{existing}已使用相同的服务地址和 API Key。\n\n"
-                "要添加模型，请返回列表编辑已有供应商。要新建连接，请换用其他服务地址或 API Key。",
-                confirm_text="知道了",
-                parent=self._tab_manager,
-            )
-            _dialog.exec_()
+            if result["reason"] == "locked":
+                title, content = "配置未解锁", "请先解锁 DriFox 服务商配置。"
+            else:
+                name = result.get("existing_name")
+                existing = f"「{name}」" if name else "已有供应商"
+                title = "这个连接已添加"
+                content = (f"{existing}已使用相同的服务地址和 API Key。\n\n"
+                           "要添加模型，请返回列表编辑已有供应商。要新建连接，请换用其他服务地址或 API Key。")
+            InfoDialog(title=title, content=content, confirm_text="知道了", parent=self._tab_manager).exec_()
             return False, ""
 
-        self.cfg.set(self.cfg.llm_saved_providers, saved_providers, save=True)
-
-        # 各窗口选中服务商随 config_id 迁移。
-        # 判据只能是旧 id → 新 id 的映射本身：apply_provider_save 落盘时按
-        # merge 语义新建了 dict，不能用 `saved_providers.get(new_config_id)
-        # is provider_info` 判身份（该判定在 merge 改造后恒为 False，迁移静默失效）。
-        if old_config_id and old_config_id != new_config_id and old_config_id not in saved_providers:
-            if self.cfg.llm_selected_model.value == old_config_id:
-                self.cfg.set(self.cfg.llm_selected_model, new_config_id, save=True)
+        new_config_id = result["config_id"]
+        old_config_id = result["migrated_from"]
+        # 表现层只应用模型域返回的 ID 迁移，不再自行决定删除/覆盖和默认选择写回。
+        provider_info.update(config_id=new_config_id, provider_name=provider_name)
+        if old_config_id:
             for win in self._all_windows():
                 try:
                     if getattr(win, "_current_provider_name", "") == old_config_id:

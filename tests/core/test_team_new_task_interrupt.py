@@ -14,7 +14,7 @@ def test_stop_releases_unanswered_mail_without_a_qt_window(fresh_tm):
         tm.join_team(sid, sid, run_id="run")
     mail = tm.send_task("leader", "leader", "build@build", "核对", from_run_id="run", to_run_id="run")
     assert tm.mark_mail_running(mail, "build")
-    plugin = import_module("plugins.system-team.services.delivery")
+    plugin = import_module("plugins.tool_backend.team.delivery")
     send = Mock()
     delivery = plugin.TeamDelivery(
         manager=lambda: tm, lookup=lambda sid: None, owned=lambda sid: True,

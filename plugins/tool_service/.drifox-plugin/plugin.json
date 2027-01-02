@@ -129,6 +129,8 @@
       "tool.subscribe_reloads",
       "tool.team_members",
       "tool.teams",
+      "tool.team_delivery",
+      "tool.team_mail_inject",
       "tool.template_manager",
       "tool.template_types",
       "tool.templates",

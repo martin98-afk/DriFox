@@ -18,6 +18,23 @@ configure(Path(__file__).resolve().parents[1])
 
 
 @pytest.fixture
+def isolated_ui_plugin_registry(monkeypatch):
+    """测试独占 registry；不能清空仍被 session 级 ui_app 持有的窗口及上下文。"""
+    from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+
+    with monkeypatch.context() as patch:
+        patch.setattr(UIPluginRegistry, "_instance", None)
+        registry = UIPluginRegistry.get_instance()
+        try:
+            yield registry
+        finally:
+            # 个别单测会主动 reset 后重建自身的单例；清理当前测试实例，
+            # monkeypatch 恢复外层 registry，而非把外层的 provider 一并销毁。
+            if current := UIPluginRegistry._instance:
+                current.reset()
+
+
+@pytest.fixture
 def output_config_schema(monkeypatch):
     import json
     from plugins.extension_host.contracts.plugin_config import parse_config_schema
@@ -34,6 +51,8 @@ def output_config_schema(monkeypatch):
 # fixture 首测试前才运行，届时线程已在 urlopen 阻塞（退出期竞态 0x8001010D）。
 # codebuddy._bootstrap 读该变量跳过线程启动。
 os.environ["DRIFOX_NO_CODEBUDDY_REFRESH"] = "1"
+# General tests must not start public provider announcement polling.
+os.environ["DRIFOX_NO_CODEX_RESET_FEED"] = "1"
 
 # ⚠️ 同理必须模块级（早于任何 Settings 单例构造）：把测试进程的 app_data_dir
 # 隔离到仓库内 .drifox-test/（已被 /.drifox*/ gitignore 覆盖），杜绝测试写入

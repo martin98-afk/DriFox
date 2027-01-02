@@ -26,6 +26,24 @@ def test_history_navigation_revision_uses_member_not_group_and_no_rpc():
     assert history.navigation_revision("missing") is None
 
 
+def test_history_hover_uses_only_sidebar_member_fields(monkeypatch):
+    from plugins.session_storage import connection as storage
+
+    monkeypatch.setattr(storage, "_request", Mock(side_effect=AssertionError("hover must never issue an RPC")))
+    history = _HistoryView.__new__(_HistoryView)
+    history._rows = [dict(team_merged=True, session_id="a", title="团队", members=[
+        dict(session_id="a", title="成员", project="P", preview="摘要", last_user_ts="1", last_time="2",
+             worktree_path="/repo", messages=[{"role": "user", "content": "sensitive long body"}]),
+    ])]
+    result = history.frontend_session_hover("a")
+    assert result == {"session_id": "a", "title": "成员", "project": "P", "worktree_path": "/repo",
+                      "preview": "摘要", "last_user_ts": "1", "last_time": "2"}
+    result["preview"] = "修改不回写"
+    assert history.frontend_session_hover("a")["preview"] == "摘要"
+    assert history.frontend_session_hover("missing") == {}
+    storage._request.assert_not_called()
+
+
 def test_existing_activity_watch_fans_out_without_rpc_and_survives_detach(monkeypatch):
     views = sessions.SessionViews()
     watch_close = Mock()

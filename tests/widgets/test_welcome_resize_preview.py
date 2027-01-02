@@ -28,10 +28,9 @@ def _qt_app():
 
 
 @pytest.fixture(autouse=True)
-def _cleanup_registry():
-    UIPluginRegistry.get_instance().reset()
-    yield
-    UIPluginRegistry.get_instance().reset()
+def _cleanup_registry(isolated_ui_plugin_registry):
+    """每个测试使用独立 registry，不破坏外层共享窗口。"""
+    return isolated_ui_plugin_registry
 
 
 def _hosted_welcome_card(app, width=900, height=700):

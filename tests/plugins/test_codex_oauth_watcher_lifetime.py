@@ -20,6 +20,7 @@ _NAME = "OpenAI Codex (OAuth)"
 
 @pytest.fixture
 def workers(monkeypatch):
+    monkeypatch.delenv("DRIFOX_NO_CODEX_RESET_FEED", raising=False)
     spawned = []
     start = threading.Thread.start
 
@@ -101,6 +102,7 @@ def test_rejected_definition_does_not_start_watcher(monkeypatch, workers):
 
 
 def test_disposal_during_request_cannot_publish_stale_results(monkeypatch):
+    monkeypatch.delenv("DRIFOX_NO_CODEX_RESET_FEED", raising=False)
     mod = _load()
 
     def reply(*args, **kwargs):

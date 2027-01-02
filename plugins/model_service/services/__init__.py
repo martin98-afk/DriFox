@@ -69,6 +69,7 @@ def register_system(services):
         services.provide("model_capabilities_api", operation("model.model_capabilities_api"))
         services.provide("model_catalog", operation("model.model_catalog"))
         services.provide("model_declarations", operation("model.model_declarations"))
+        services.provide("editor_settings", operation("model.editor_settings"))
         services.provide("model_discovery", operation("model.model_discovery"))
         services.provide("model_exchange_api", operation("model.model_exchange_api"))
         services.provide("model_meta", operation("model.model_meta"))

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""回归测试：门禁指纹 key 与卡片 _mcp_gate_key 必须同口径（含 stdio 命令回落）。
+"""回归测试：门禁指纹 key 与后端自动补连决策必须同口径（含 stdio 命令回落）。
 
 根因（2026-11-05 browser 插件连接风暴）：.mcp.json 声明 command=python3，
 _lifespan_stdio 在门禁之前先 _resolve_stdio_command 回落（python3→python）再算
@@ -9,7 +9,7 @@ _lifespan_stdio 在门禁之前先 _resolve_stdio_command 回落（python3→pyt
 2. 确认弹窗「允许启动」confirm_by_key 写入错位 key → 门禁校验永不命中，确认死路；
 3. 「本次拒绝」写错 key → 拒绝无效。
 
-修复：卡片 _mcp_gate_key 复刻同一回落后再算指纹。本组用例锁定：
+修复：自动补连决策统一使用后端 derive_gate_key。本组用例锁定：
 - 回落场景下守卫命中（真实 gate_server_launch 置位，非手工 add legacy key）；
 - 无回落场景同样命中；
 - 用卡片 key 确认后门禁放行（确认闭环）。
@@ -103,7 +103,11 @@ def test_fallback_scenario_guard_hits(tmp_path):
     assert verdict == "need_confirm"
     card = _make_card(servers=[srv])
     # 修复点：卡片 key 必须与门禁置位 key 同指纹（回落对齐）
-    assert is_pending_confirm_by_key(card._mcp_gate_key("browser")) is True
+    mgr = _FakeMgr([])
+    card._get_mcp_manager = lambda: mgr
+    card.refresh_connections()
+    assert not mgr._connect_calls
+    assert is_pending_confirm_by_key(mcp_lsp_safety.derive_gate_key("mcp", "browser", srv)) is True
 
 
 def test_no_fallback_guard_hits(tmp_path):
@@ -120,10 +124,14 @@ def test_no_fallback_guard_hits(tmp_path):
     verdict, _cmd = _gate_launch_like_lifespan(src, "echo", ["server.py"])
     assert verdict == "need_confirm"
     card = _make_card(servers=[srv])
-    assert is_pending_confirm_by_key(card._mcp_gate_key("browser")) is True
+    mgr = _FakeMgr([])
+    card._get_mcp_manager = lambda: mgr
+    card.refresh_connections()
+    assert not mgr._connect_calls
+    assert is_pending_confirm_by_key(mcp_lsp_safety.derive_gate_key("mcp", "browser", srv)) is True
 
 
-def test_confirm_via_card_key_unblocks_gate(tmp_path):
+def test_confirm_via_domain_key_unblocks_gate(tmp_path):
     """确认闭环：用卡片 key 提交 allow 后，门禁按实际执行命令校验放行。"""
     from plugins.foundation.utils.config import Settings
 
@@ -141,8 +149,7 @@ def test_confirm_via_card_key_unblocks_gate(tmp_path):
     try:
         verdict, cmd = _gate_launch_like_lifespan(src, "python3", ["mcp/server.py"])
         assert verdict == "need_confirm"
-        card = _make_card(servers=[srv])
-        key = card._mcp_gate_key("browser")
+        key = mcp_lsp_safety.derive_gate_key("mcp", "browser", srv)
         confirm_by_key(key, allow=True)
         # 门禁二次判定（_lifespan_stdio 同口径）→ proceed，确认不再死路
         verdict2, _ = _gate_launch_like_lifespan(src, "python3", ["mcp/server.py"])
@@ -151,7 +158,7 @@ def test_confirm_via_card_key_unblocks_gate(tmp_path):
         cfg.confirmed_plugin_servers.value = saved
 
 
-def test_deny_via_card_key_suppresses_refresh_but_allows_retry(tmp_path):
+def test_deny_via_domain_key_suppresses_refresh_but_allows_retry(tmp_path):
     """后台刷新跳过刚拒绝的配置，主动启动重新询问。"""
     src = _user_source(tmp_path)
     srv = {
@@ -166,7 +173,7 @@ def test_deny_via_card_key_suppresses_refresh_but_allows_retry(tmp_path):
         verdict, _ = _gate_launch_like_lifespan(src, "python3", ["mcp/server.py"])
         assert verdict == "need_confirm"
         card = _make_card(servers=[srv])
-        confirm_by_key(card._mcp_gate_key("browser"), allow=False)
+        confirm_by_key(mcp_lsp_safety.derive_gate_key("mcp", "browser", srv), allow=False)
         mgr = _FakeMgr([])
         card._get_mcp_manager = lambda: mgr
         card.refresh_connections()

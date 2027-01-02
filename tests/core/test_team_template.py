@@ -14,7 +14,7 @@
 
 设计说明：
 - 使用 tmp_path + monkeypatch 隔离文件操作，不污染真实项目目录
-- 每次测试前重置 TemplateManager 单例（_instance = None）避免残留
+- 每次测试临时替换 TemplateManager 单例，结束后恢复外层实例
 - 直接调用窗口和会话逻辑，结构约束沿窗口继承链定位实际源码
 """
 
@@ -65,7 +65,7 @@ def _load_subagent_tools():
 @pytest.fixture
 def fresh_template_mgr(monkeypatch, tmp_path):
     """每次返回指向 tmp_path 的全新 TemplateManager 实例。"""
-    TemplateManager._instance = None
+    monkeypatch.setattr(TemplateManager, "_instance", None)
     tm = TemplateManager.get_instance()
     # 重定向 user 目录到 tmp_path（save/load/delete 实际使用 _get_user_dir），
     # system 目录指向 tmp_path/system 子目录，避免真实系统模板干扰列表断言
@@ -417,7 +417,7 @@ class TestUserTemplatesWithoutPluginRegistration:
         # 重定向应用数据目录到 tmp_path
         monkeypatch.setattr(utils_mod, "get_app_data_dir", lambda: tmp_path)
 
-        TemplateManager._instance = None
+        monkeypatch.setattr(TemplateManager, "_instance", None)
         tm = TemplateManager.get_instance()
         user_dir = tm.user_dir
         assert user_dir is not None
@@ -443,7 +443,7 @@ class TestUserTemplatesWithoutPluginRegistration:
             encoding="utf-8",
         )
 
-        TemplateManager._instance = None
+        monkeypatch.setattr(TemplateManager, "_instance", None)
         tm = TemplateManager.get_instance()
         # 隔离系统/插件来源，只验证 user 来源
         monkeypatch.setattr(tm, "_get_plugin_template_dirs", lambda: [])
@@ -569,12 +569,12 @@ class TestBundledDefaultTemplate:
     注意：本测试不写入 tmp_path，直接读取项目内的示例。
     """
 
-    def test_default_team_template_loads(self):
+    def test_default_team_template_loads(self, monkeypatch):
         """默认模板必须可加载，且 schema_version 在支持列表中。"""
         from plugins.tool_backend.team.template_manager import TemplateManager as RealTM
 
         # 用真实单例（指向项目内目录）
-        RealTM._instance = None
+        monkeypatch.setattr(RealTM, "_instance", None)
         tm = RealTM.get_instance()
         if not tm.exists("default-team"):
             pytest.skip("默认模板未找到（可能未安装）")
@@ -610,7 +610,7 @@ class TestJoinTeamPreservesMailbox:
         from plugins.tool_backend.team import team_manager as tm_mod
 
         monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
-        tm_mod.TeamManager._instance = None
+        monkeypatch.setattr(tm_mod.TeamManager, "_instance", None)
         tm = tm_mod.TeamManager.get_instance()
 
         # 关键：设置 win_01 为活跃窗口（模拟主窗口的 set_active_window_ids）
@@ -650,7 +650,7 @@ class TestStaleCleanupSafety:
         from plugins.tool_backend.team import team_manager as tm_mod
 
         monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
-        tm_mod.TeamManager._instance = None
+        monkeypatch.setattr(tm_mod.TeamManager, "_instance", None)
         return tm_mod.TeamManager.get_instance()
 
     def test_never_wipes_when_active_set_unknown(self, tmp_path, monkeypatch):
@@ -752,6 +752,15 @@ class TestDescriptionActiveCount:
         templates = install_template(monkeypatch, "build", "review")
         win = team_window(monkeypatch, manager)
         win._team_run_id = "run-1"
+        from plugins.session_backend.services import team_templates
+        manager.is_team_member.return_value = True
+        manager.get_member_run_id.return_value = "run-1"
+        monkeypatch.setattr(team_templates, "teams", lambda: manager)
+        monkeypatch.setattr(team_templates, "templates", lambda: templates)
+        server = SimpleNamespace(get_current_session=lambda: SimpleNamespace(session_id="source"),
+                                 _ui_session_id="source", owns_session=lambda _: True, _ui_agent="build")
+        win.backend.team_template_action = lambda action, settled, **kw: settled(
+            team_templates.template_action(server, action, **kw), None)
         monkeypatch.setattr(method_module("_handle_team_save"), "_bottom_notice", Mock())
         OpenAIChatToolWindow._handle_team_save(win, "saved")
         manager.get_members.assert_called_once_with(run_id="run-1")
@@ -1390,7 +1399,7 @@ class TestHistorySessionRestoreRegistersTeamMember:
 
         monkeypatch.setattr(tm_mod.TeamManager, "get_instance", classmethod(_real_get_instance))
         monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path))
-        tm_mod.TeamManager._instance = None
+        monkeypatch.setattr(tm_mod.TeamManager, "_instance", None)
 
         import plugins.qt_frontend.main_widget as mw
 

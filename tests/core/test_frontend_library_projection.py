@@ -28,3 +28,26 @@ def test_project_directory_reads_once(monkeypatch):
     }
     storage.get_session_counts.assert_called_once_with()
     storage.project_workdir.list_all.assert_called_once_with()
+
+
+def test_export_projection_resolves_full_and_pending_messages_at_storage(monkeypatch):
+    from plugins.storage_backend import dependencies
+    from copy import deepcopy
+
+    full = [{"role": "user", "content": "question"}, {"role": "assistant", "content": "answer"}]
+    reader = Mock(return_value=deepcopy(full))
+    monkeypatch.setattr(dependencies, "active", lambda: SimpleNamespace(get_full_messages=reader))
+    history = HistoryManager.__new__(HistoryManager)
+    snapshot = {"session_id": "s", "title": "Export", "project": "p", "messages": full[:1]}
+    before = deepcopy(snapshot)
+    record = history.frontend_export_record(snapshot)
+    assert record["session_id"] == "s" and record["project"] == "p"
+    assert [m["content"] for m in record["messages"]] == ["question", "answer"]
+    assert snapshot == before
+    reader.assert_called_once_with("s")
+    # The durable record is behind the live stream. The live tail remains exportable.
+    snapshot["messages"] = [*full, {"role": "user", "content": "new question"}]
+    assert history.frontend_export_record(snapshot)["messages"][-1]["content"] == "new question"
+    reader.side_effect = OSError("temporary storage failure")
+    assert history.frontend_export_record(snapshot)["messages"][-1]["content"] == "new question"
+    assert history.frontend_export_record({"session_id": "", "messages": []}) == {}

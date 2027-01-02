@@ -1,0 +1,95 @@
+"""模型设置应用命令：仅返回当前操作 DTO，不回传凭据或整张覆盖表。"""
+
+from types import SimpleNamespace
+from copy import deepcopy
+
+from plugins.model_backend.core.modelmeta import editor_settings
+from plugins.model_backend.core.modelmeta.provider_profile import compute_provider_config_id
+
+
+def _cfg(monkeypatch, *, providers=None, selected="", overrides=None, locked=False):
+    cfg = SimpleNamespace(
+        llm_saved_providers=SimpleNamespace(value=providers or {}),
+        llm_selected_model=SimpleNamespace(value=selected),
+        llm_model_overrides=SimpleNamespace(value=overrides or {}),
+        secrets_locked=locked,
+    )
+    writes = []
+
+    def store(item, value, *, save=False):
+        assert save is True
+        item.value = value
+        writes.append(item)
+
+    cfg.set = store
+    monkeypatch.setattr(editor_settings, "base_settings", lambda: cfg)
+    return cfg, writes
+
+
+def test_provider_save_receipt_and_model_selection_migration(monkeypatch):
+    old = {"provider_name": "demo", "API_URL": "http://localhost:8123",
+           "API_KEY": "fixture-old", "模型名称": "model-a", "metadata": {"plugin": 1}}
+    old_id = compute_provider_config_id(old)
+    form = {**old, "config_id": old_id, "API_KEY": "fixture-new"}
+    form.pop("metadata")
+    before = deepcopy(form)
+    cfg, writes = _cfg(monkeypatch, providers={old_id: old}, selected=old_id)
+    result = editor_settings.save_provider("demo", form)
+    new_id = compute_provider_config_id(form)
+
+    assert result == {"ok": True, "config_id": new_id, "migrated_from": old_id}
+    assert cfg.llm_selected_model.value == new_id
+    assert cfg.llm_saved_providers.value == {new_id: {**old, **form, "config_id": new_id}}
+    assert writes == [cfg.llm_saved_providers, cfg.llm_selected_model]
+    assert form == before
+    assert "fixture-new" not in repr(result)
+
+
+def test_locked_and_collision_refuse_before_write(monkeypatch):
+    provider = {"name": "demo", "API_URL": "http://localhost:8123", "API_KEY": "fixture"}
+    cid = compute_provider_config_id(provider)
+    cfg, writes = _cfg(monkeypatch, providers={cid: provider}, locked=True)
+    assert editor_settings.save_provider("demo", provider, is_new=True) == {"ok": False, "reason": "locked"}
+    cfg.secrets_locked = False
+    assert editor_settings.save_provider("demo", provider, is_new=True) == {
+        "ok": False, "reason": "collision", "existing_name": "demo",
+    }
+    assert not writes
+
+
+def test_declaration_snapshot_update_only_target(monkeypatch):
+    cfg, writes = _cfg(monkeypatch, overrides={
+        "demo||x": {"协议入口": "responses", "temperature": 0.2},
+        "other||x": {"temperature": 0.4},
+    })
+    assert editor_settings.declaration_snapshot("demo", "x") == {
+        "declared": {}, "protocol": "transport:openai_responses",
+    }
+    editor_settings.save_declarations("demo", "x", {"声明_支持思考": True}, "")
+    assert editor_settings.declaration_snapshot("demo", "x") == {
+        "declared": {"声明_支持思考": True}, "protocol": "",
+    }
+    assert cfg.llm_model_overrides.value == {
+        "demo||x": {"声明_支持思考": True, "temperature": 0.2},
+        "other||x": {"temperature": 0.4},
+    }
+    assert writes == [cfg.llm_model_overrides]
+
+
+def test_model_editor_catalog_and_refresh_projection(monkeypatch):
+    monkeypatch.setattr(editor_settings, "constants", SimpleNamespace(
+        get_merged_provider_models=lambda: {"demo": ["gpt-4", "gpt-6", "gpt-6.1"]}))
+    assert editor_settings.initial_models(
+        "demo", [], "gpt-4", "gpt-4", is_new=True,
+    ) == ["gpt-6", "gpt-6.1"]
+    assert editor_settings.initial_models(
+        "demo", ["gpt-4", "gpt-6", "gpt-6.1"], "gpt-4", "", selected="gpt-4",
+    ) == ["gpt-4", "gpt-6", "gpt-6.1"]
+    assert editor_settings.switched_models("demo", "custom-id") == ["gpt-6", "gpt-6.1", "custom-id"]
+    assert editor_settings.initial_models("demo", [], "", "", custom=True) == []
+    result = editor_settings.merge_fetched_models(["gpt-4", "local-id"], ["gpt-6", "gpt-6.1"], "", [])
+    assert result["existing"] == ["local-id"]
+    assert result["fetched"] == ["gpt-6", "gpt-6.1"]
+    assert result["meta"]["status"] == "ok"
+    assert result["meta"]["ts"]
+    assert editor_settings.failed_fetch_status()["status"] == "unreachable"

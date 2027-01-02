@@ -63,6 +63,12 @@ def _file_changes(action, *args, **kwargs):
     return invoke(action, *args, **kwargs)
 
 
+def _team_mail_inject(*args, **kwargs):
+    from ..team.delivery import inject_pending
+
+    return inject_pending(*args, **kwargs)
+
+
 def register(services):
     publish_module = services.local_interfaces(register)
     services.provide("file_changes", _file_changes)
@@ -112,6 +118,8 @@ def register(services):
         "discover_and_merge",
         "get_credential",
         "set_credential",
+        "settings_reconnect_indices",
+        "settings_usage_snapshot",
     )
     publish_module(
         "mcp_lsp_safety",
@@ -189,6 +197,8 @@ def register(services):
         "session_team_meta",
         "set_session_team_meta",
     )
+    publish_module("team_delivery", "..team.delivery", "attach", "team_view", "management_view")
+    services.provide("team_mail_inject", _team_mail_inject)
     publish_module("template_manager", "..team.template_manager", "TemplateError", "TemplateManager")
     publish_module("template_types", "..team.template_schema", "Template", "TemplateAgent", "TemplateError")
     publish_module(

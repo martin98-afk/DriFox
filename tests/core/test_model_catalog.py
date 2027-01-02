@@ -96,3 +96,36 @@ def test_plugin_and_dynamic_lists_are_merged_per_provider(monkeypatch):
     assert a.default_model in a.models
     assert reg.get_merged_provider_models() == {"A": ["glm-5.2", "glm-5.3", "private/old"], "B": ["glm-4"]}
     assert catalog["A"][0] == "glm-4"
+
+
+def test_frontend_selection_projection_has_no_credentials_and_preserves_filters(monkeypatch):
+    from plugins.model_backend.core.modelmeta import selection
+
+    monkeypatch.setattr(selection, "constants", SimpleNamespace(get_merged_provider_models=lambda: {}))
+    configs = {"a": {"display_name": "Alpha", "provider_name": "A", "API_KEY": "secret-fixture",
+                     "API_URL": "https://example.invalid", "模型名称": "a-disabled",
+                     "模型列表": ["a-good", "a-disabled"], "模型关闭列表": ["a-disabled"]}}
+    before = deepcopy(configs)
+    view = selection.frontend_selector_projection(configs, "a", has_saved=True)
+    assert view == {"rows": [("Alpha", ["a-good"], True)], "aliases": {"Alpha": "a"},
+                    "providers": {"Alpha": "A"}, "current_display": "Alpha", "loading": False}
+    assert "secret-fixture" not in repr(view) and "example.invalid" not in repr(view)
+    assert [item["value"] for item in selection.frontend_model_options(configs)] == ["Alpha:a-good"]
+    assert configs == before
+
+
+def test_frontend_selection_authority_drift_pending_and_global():
+    from plugins.model_backend.core.modelmeta.selection import restore_frontend_selection
+
+    configs = {"new-a": {"provider_name": "A", "name": "first", "模型名称": "a1"},
+               "new-b": {"provider_name": "A", "name": "second", "模型名称": "b1"}}
+    old = {"provider_name": "A", "name": "second"}
+    assert restore_frontend_selection(configs, "old-b", "b-custom", old, anchored=True) == (
+        "new-b", "b-custom", "identity-drift")
+    assert restore_frontend_selection({}, "old-b", "b-custom", old, selected="new-a") == (
+        "old-b", "b-custom", "pending")
+    assert restore_frontend_selection(configs, "old-b", "b-custom", old, selected="new-a", force_global=True) == (
+        "new-a", "a1", "default")
+    # Ambiguity must not guess that either identity is the original config.
+    assert restore_frontend_selection(configs, "old-b", "b-custom", {"provider_name": "A"}, anchored=True) == (
+        "new-a", "a1", "default")

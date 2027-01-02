@@ -67,7 +67,7 @@ def test_team_load_creates_member_sessions(ui_app, qtbot, tmp_path, monkeypatch)
     _wait_idle_init(mw, qtbot)
 
     monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path / "teams"))
-    tm_mod.TeamManager.reset_instance()
+    monkeypatch.setattr(tm_mod.TeamManager, "_instance", None)
     tmgr = tm_mod.TeamManager.get_instance()
     monkeypatch.setattr(dialogs_mod, "ConfirmDialog", _FakeConfirmDialog)
 
@@ -186,7 +186,7 @@ def test_team_load_creates_member_sessions(ui_app, qtbot, tmp_path, monkeypatch)
         mails = tmgr.get_mailbox_mails(by_agent["plan"])
         assert any(m["id"] == mail_id and m["status"] == "running" for m in mails)
     finally:
-        # 清理：先停邮箱监听，全员离队 + 重置 TeamManager 单例，避免污染后续用例
+        # 清理：先停邮箱监听、全员离队；monkeypatch 恢复已打开窗口的 TeamManager 单例
         try:
             mw._stop_team_watcher()
         except Exception:
@@ -196,7 +196,6 @@ def test_team_load_creates_member_sessions(ui_app, qtbot, tmp_path, monkeypatch)
                 tmgr.leave_team(m.get("window_id", ""))
         except Exception:
             pass
-        tm_mod.TeamManager.reset_instance()
         ConversationService.get_instance()
 
 
@@ -212,7 +211,7 @@ def test_team_role_permissions_do_not_leak_to_normal_sessions(ui_app, qtbot, tmp
     _wait_idle_init(mw, qtbot)
 
     monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path / "teams"))
-    tm_mod.TeamManager.reset_instance()
+    monkeypatch.setattr(tm_mod.TeamManager, "_instance", None)
     tmgr = tm_mod.TeamManager.get_instance()
     monkeypatch.setattr(dialogs_mod, "ConfirmDialog", _FakeConfirmDialog)
 
@@ -295,7 +294,6 @@ def test_team_role_permissions_do_not_leak_to_normal_sessions(ui_app, qtbot, tmp
                 tmgr.leave_team(m.get("window_id", ""))
         except Exception:
             pass
-        tm_mod.TeamManager.reset_instance()
         from plugins.session_backend.core.conversation.service import ConversationService
 
         ConversationService.get_instance()
@@ -311,7 +309,7 @@ def test_team_switch_new_chat_click_member_and_archive_reset(ui_app, qtbot, tmp_
     _wait_idle_init(mw, qtbot)
 
     monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path / "teams"))
-    tm_mod.TeamManager.reset_instance()
+    monkeypatch.setattr(tm_mod.TeamManager, "_instance", None)
     tmgr = tm_mod.TeamManager.get_instance()
     monkeypatch.setattr(dialogs_mod, "ConfirmDialog", _FakeConfirmDialog)
 
@@ -377,7 +375,6 @@ def test_team_switch_new_chat_click_member_and_archive_reset(ui_app, qtbot, tmp_
                 tmgr.leave_team(m.get("window_id", ""))
         except Exception:
             pass
-        tm_mod.TeamManager.reset_instance()
         from plugins.session_backend.core.conversation.service import ConversationService
 
         ConversationService.get_instance()
@@ -396,7 +393,7 @@ def test_team_handoff_keeps_member_in_team(ui_app, qtbot, tmp_path, monkeypatch)
     _wait_idle_init(mw, qtbot)
 
     monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path / "teams"))
-    tm_mod.TeamManager.reset_instance()
+    monkeypatch.setattr(tm_mod.TeamManager, "_instance", None)
     tmgr = tm_mod.TeamManager.get_instance()
     monkeypatch.setattr(dialogs_mod, "ConfirmDialog", _FakeConfirmDialog)
 
@@ -461,7 +458,6 @@ def test_team_handoff_keeps_member_in_team(ui_app, qtbot, tmp_path, monkeypatch)
                 tmgr.leave_team(m.get("window_id", ""))
         except Exception:
             pass
-        tm_mod.TeamManager.reset_instance()
         from plugins.session_backend.core.conversation.service import ConversationService
 
         ConversationService.get_instance()
@@ -477,7 +473,7 @@ def test_team_restore_reuses_original_run_and_members(ui_app, qtbot, tmp_path, m
     _wait_idle_init(mw, qtbot)
 
     monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path / "teams"))
-    tm_mod.TeamManager.reset_instance()
+    monkeypatch.setattr(tm_mod.TeamManager, "_instance", None)
     tmgr = tm_mod.TeamManager.get_instance()
     monkeypatch.setattr(dialogs_mod, "ConfirmDialog", _FakeConfirmDialog)
 
@@ -539,7 +535,6 @@ def test_team_restore_reuses_original_run_and_members(ui_app, qtbot, tmp_path, m
                 tmgr.leave_team(m.get("window_id", ""))
         except Exception:
             pass
-        tm_mod.TeamManager.reset_instance()
         from plugins.session_backend.core.conversation.service import ConversationService
 
         ConversationService.get_instance()
@@ -560,7 +555,7 @@ def test_team_member_model_selection_isolated_and_persisted(ui_app, qtbot, tmp_p
     _wait_idle_init(mw, qtbot)
 
     monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path / "teams"))
-    tm_mod.TeamManager.reset_instance()
+    monkeypatch.setattr(tm_mod.TeamManager, "_instance", None)
     tmgr = tm_mod.TeamManager.get_instance()
     monkeypatch.setattr(dialogs_mod, "ConfirmDialog", _FakeConfirmDialog)
     agents = [SimpleNamespace(name=n, mode="all") for n in ("leader", "plan", "build", "review")]
@@ -615,7 +610,6 @@ def test_team_member_model_selection_isolated_and_persisted(ui_app, qtbot, tmp_p
                 tmgr.leave_team(m.get("window_id", ""))
         except Exception:
             pass
-        tm_mod.TeamManager.reset_instance()
         from plugins.session_backend.core.conversation.service import ConversationService
 
         ConversationService.get_instance()
@@ -639,7 +633,7 @@ def test_team_restore_keeps_member_model_over_stale_runner(ui_app, qtbot, tmp_pa
     _wait_idle_init(mw, qtbot)
 
     monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path / "teams"))
-    tm_mod.TeamManager.reset_instance()
+    monkeypatch.setattr(tm_mod.TeamManager, "_instance", None)
     tmgr = tm_mod.TeamManager.get_instance()
     monkeypatch.setattr(dialogs_mod, "ConfirmDialog", _FakeConfirmDialog)
     agents = [SimpleNamespace(name=n, mode="all") for n in ("leader", "plan", "build", "review")]
@@ -721,7 +715,6 @@ def test_team_restore_keeps_member_model_over_stale_runner(ui_app, qtbot, tmp_pa
                 tmgr.leave_team(m.get("window_id", ""))
         except Exception:
             pass
-        tm_mod.TeamManager.reset_instance()
         from plugins.session_backend.core.conversation.service import ConversationService
 
         ConversationService.get_instance()
@@ -743,7 +736,7 @@ def test_team_sync_active_keeps_db_members(ui_app, qtbot, tmp_path, monkeypatch)
     _wait_idle_init(mw, qtbot)
 
     monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path / "teams"))
-    tm_mod.TeamManager.reset_instance()
+    monkeypatch.setattr(tm_mod.TeamManager, "_instance", None)
     tmgr = tm_mod.TeamManager.get_instance()
     monkeypatch.setattr(dialogs_mod, "ConfirmDialog", _FakeConfirmDialog)
     agents = [SimpleNamespace(name=n, mode="all") for n in ("leader", "plan", "build", "review")]
@@ -793,7 +786,6 @@ def test_team_sync_active_keeps_db_members(ui_app, qtbot, tmp_path, monkeypatch)
                 tmgr.leave_team(m.get("window_id", ""))
         except Exception:
             pass
-        tm_mod.TeamManager.reset_instance()
         from plugins.session_backend.core.conversation.service import ConversationService
 
         ConversationService.get_instance()
@@ -815,7 +807,7 @@ def test_team_new_task_fallback_leader(ui_app, qtbot, tmp_path, monkeypatch):
     _wait_idle_init(mw, qtbot)
 
     monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path / "teams"))
-    tm_mod.TeamManager.reset_instance()
+    monkeypatch.setattr(tm_mod.TeamManager, "_instance", None)
     tmgr = tm_mod.TeamManager.get_instance()
     monkeypatch.setattr(dialogs_mod, "ConfirmDialog", _FakeConfirmDialog)
     agents = [SimpleNamespace(name=n, mode="all") for n in ("leader", "plan", "build", "review")]
@@ -863,7 +855,6 @@ def test_team_new_task_fallback_leader(ui_app, qtbot, tmp_path, monkeypatch):
                 tmgr.leave_team(m.get("window_id", ""))
         except Exception:
             pass
-        tm_mod.TeamManager.reset_instance()
         from plugins.session_backend.core.conversation.service import ConversationService
 
         ConversationService.get_instance()
@@ -879,7 +870,7 @@ def test_leave_member_keeps_team_view_and_reenter_does_not_restore_departed(ui_a
     host, mw = ui_app["tm"], ui_app["chat_window"]
     _wait_idle_init(mw, qtbot)
     monkeypatch.setattr(tm_mod.TeamManager, "_get_teams_dir", staticmethod(lambda: tmp_path / "teams"))
-    tm_mod.TeamManager.reset_instance()
+    monkeypatch.setattr(tm_mod.TeamManager, "_instance", None)
     manager = tm_mod.TeamManager.get_instance()
     roles = ("leader", "plan", "build", "review")
     monkeypatch.setattr(mw.backend.agent_manager, "list_agents", lambda *a, **k: [
@@ -945,4 +936,3 @@ def test_leave_member_keeps_team_view_and_reenter_does_not_restore_departed(ui_a
         mw._drop_session_workspace_states(ids)
         for sid in ids:
             mw.history_manager.delete_history_by_id(sid, missing_ok=True)
-        tm_mod.TeamManager.reset_instance()

@@ -4,7 +4,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from threading import Lock
 
-from ..toolkit.registry import ToolRegistry
+from ..toolkit.registry import DANGER_DANGEROUS, ToolRegistry
 
 
 @dataclass(frozen=True)
@@ -75,6 +75,45 @@ class Catalog:
 
     def group_map(self):
         return {key: [_view(item) for item in rows] for key, rows in ToolRegistry.get_instance().group_map().items()}
+
+    def control_snapshot(self):
+        """Permission settings projection; one revision, plain display data only.
+
+        Loading remains lazy until a settings consumer actually asks for it.
+        Neither implementation callbacks nor arbitrary registration metadata leave
+        the tool domain through this operation.
+        """
+        from ..toolkit import _ensure_plugin_tools_loaded
+
+        _ensure_plugin_tools_loaded()
+        version, entries = ToolRegistry.get_instance().versioned_entries()
+        groups = {}
+        for entry in entries:
+            groups.setdefault(entry.display_group, []).append(entry)
+
+        def rank(group):
+            title, rows = group
+            count = sum(row.danger == DANGER_DANGEROUS for row in rows)
+            return (0 if count else 1, -count, title)
+
+        result = []
+        for title, rows in sorted(groups.items(), key=rank):
+            ordered = sorted(rows, key=lambda row: row.danger != DANGER_DANGEROUS)
+            result.append({
+                "title": title,
+                "tools": [
+                    {
+                        "name": row.name,
+                        "title": row.display_cn_name or row.name,
+                        "description": row.description,
+                        "dangerous": row.danger == DANGER_DANGEROUS,
+                        "source": row.source,
+                        "root_kind": (row.metadata or {}).get("_plugin_root_kind", ""),
+                    }
+                    for row in ordered
+                ],
+            })
+        return {"version": version, "groups": result, "default_toggles": {row.name: True for row in entries}}
 
     def version(self, *args, **kwargs):
         return ToolRegistry.get_instance().version(*args, **kwargs)

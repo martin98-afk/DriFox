@@ -13,7 +13,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from ....dependencies import constants, provider_catalog, provider_models, provider_profiles
+from ....dependencies import constants, editor_settings, provider_catalog, provider_models, provider_profiles
 from ....qt.controls import BodyLabel, LineEdit, PrimaryPushButton
 from ....utils.appearance import get_font_family_css
 from ....utils.design_tokens import Colors, font_size_css
@@ -360,20 +360,10 @@ class ProviderEditCard(ProviderForm):
         # 保存链：models = get_models()、关闭 = get_disabled_models()；
         # 「模型名称」由 plan 自动维护（见 provider_save_plan，P1-9）
         current_model = self.provider_info.get("模型名称", template.get("模型名称", ""))
-        saved_models = self.provider_info.get("模型列表", [])
-        initial_models: list = list(saved_models) if isinstance(saved_models, list) else []
-        if not initial_models:
-            # 无存档列表 → 取词典（插件声明 + models.dev），与旧 combo 行为一致
-            merged_provider_models = constants.get_merged_provider_models()
-            key = self._provider_def_name()
-            if key in merged_provider_models:
-                initial_models = list(merged_provider_models[key])
-            elif not self.is_new and template.get("模型名称"):
-                initial_models = [template["模型名称"]]
-        if current_model and current_model not in initial_models:
-            initial_models.append(current_model)
-        initial_models = provider_profiles.recent_models(
-            initial_models, self.provider_info.get("模型名称"), self.provider_info.get("模型关闭列表")
+        initial_models = editor_settings.initial_models(
+            self._provider_def_name(), self.provider_info.get("模型列表"), current_model,
+            template.get("模型名称"), is_new=self.is_new, selected=self.provider_info.get("模型名称"),
+            disabled=self.provider_info.get("模型关闭列表"),
         )
 
         # ── 节二：模型 ──
@@ -542,15 +532,7 @@ class ProviderEditCard(ProviderForm):
             else:
                 self.apiUrlCombo.setCurrentText(preset_url)
 
-            merged_provider_models = constants.get_merged_provider_models()
-            # 切服务商 → 主列表重建为该服务商词典，候选区跟随刷新。
-            # （旧实现是刷 combo 下拉；现在是「主列表 + 候选区」双区模型。
-            #   P1-9：「模型名称」由保存链自动维护，编辑器不再持有默认模型。）
-            models = list(merged_provider_models.get(name, []))
-            default_model = template.get("模型名称", "")
-            if default_model and default_model not in models:
-                models.append(default_model)
-            self.modelListEditor.set_models(provider_profiles.recent_models(models))
+            self.modelListEditor.set_models(editor_settings.switched_models(name, template.get("模型名称", "")))
         # 候选区跟随当前服务商（词典 ∪ 已拉取 ∪ 残留，排除主列表已有的）
         # provider 用 ProviderDef.name：词典 key 与能力查询同源，传 config_id 查不到
         try:
@@ -662,25 +644,15 @@ class ProviderEditCard(ProviderForm):
         """获取成功后直接合入主列表，保留已有模型和开关状态。"""
         if self._disposed:
             return
-        fetched = [str(m) for m in (models or []) if m]
         existing = self.modelListEditor.get_models()
-        keep = set(
-            provider_profiles.recent_models(
-                existing + fetched, self.provider_info.get("模型名称"), self.modelListEditor.get_disabled_models()
-            )
+        result = editor_settings.merge_fetched_models(
+            existing, models, self.provider_info.get("模型名称"), self.modelListEditor.get_disabled_models()
         )
-        if any(m not in keep for m in existing):
-            self.modelListEditor.set_models([m for m in existing if m in keep])
-        self._fetched_models = [m for m in fetched if m in keep]
-
-        # 拉取结果直接并入主列表头部（新模型默认启用）——不再走候选区逐个加回；
-        # 不想要的模型用行内开关关闭即可（opencode 同款流程，用户反馈候选区太绕）
+        if result["existing"] != existing:
+            self.modelListEditor.set_models(result["existing"])
+        self._fetched_models = result["fetched"]
         added = self.modelListEditor.add_models(self._fetched_models)
-
-        # 波7 状态元数据：在列表合并完成之后写（与刷新服务同键）
-        from ....dependencies import model_discovery
-
-        self._fetch_meta = {"ts": model_discovery.now_ts_str(), "status": model_discovery.STATUS_OK}
+        self._fetch_meta = result["meta"]
 
         if not self._fetched_models:
             self._notify("info", "未获取到模型", "接口返回为空，请检查供应商配置", 3000)
@@ -705,9 +677,7 @@ class ProviderEditCard(ProviderForm):
         if self._disposed:
             return
         # 失败状态同样随保存携带（供列表行状态点显示红/灰点）
-        from ....dependencies import model_discovery
-
-        self._fetch_meta = {"ts": model_discovery.now_ts_str(), "status": model_discovery.STATUS_UNREACHABLE}
+        self._fetch_meta = editor_settings.failed_fetch_status()
         self._notify("error", "失败", reason[:150] if reason else "获取模型列表失败，请检查配置", 5000)
 
     def _on_manage_models(self):

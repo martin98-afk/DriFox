@@ -120,3 +120,23 @@ class TestRefreshConnections:
             from plugins.tool_backend.execution import mcp_lsp_safety
 
             mcp_lsp_safety._PENDING_CONFIRM.discard("mcp:browser:browser")
+
+
+def test_settings_usage_is_counts_only_and_global_off_never_reads_schemas(monkeypatch):
+    from plugins.tool_backend import dependencies as tool_dependencies
+    from plugins.tool_backend.toolkit import mcp_tools
+    from plugins.qt_frontend.dependencies import mcp
+    from unittest.mock import Mock
+
+    schema_query = Mock(return_value={"one": [{"function": {"name": "probe", "description": "fixture"}}], "empty": []})
+    manager = SimpleNamespace(get_tool_schemas_by_server=schema_query)
+    monkeypatch.setattr(mcp_tools.MCPClientManager, "get_instance", lambda: manager)
+    count = Mock(return_value=7)
+    monkeypatch.setattr(tool_dependencies, "base_tokens", SimpleNamespace(estimate_tokens=count))
+    servers = [{"name": "one", "enabled": True}, {"name": "off", "enabled": False}]
+    assert mcp.settings_usage_snapshot(servers, False) == {"enabled": 1, "total": 2, "tokens": 0, "by_server": {}}
+    schema_query.assert_not_called()
+    count.assert_not_called()
+    assert mcp.settings_usage_snapshot(servers, True) == {"enabled": 1, "total": 2, "tokens": 7, "by_server": {"one": 7}}
+    schema_query.assert_called_once_with()  # default excludes ephemeral schemas
+    count.assert_called_once()

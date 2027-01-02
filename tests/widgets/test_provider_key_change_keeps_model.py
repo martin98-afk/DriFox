@@ -96,6 +96,10 @@ def cc(_qapp, monkeypatch):
 
     controller = GlobalCardController(QWidget(), MagicMock())
     controller._close_edit_card = lambda card_id: None
+    # 配置由模型设置域读取，不再由卡片传入配置对象。
+    from plugins.model_backend.core.modelmeta import editor_settings
+
+    monkeypatch.setattr(editor_settings, "base_settings", lambda: controller.cfg)
     return controller
 
 

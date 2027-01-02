@@ -178,6 +178,15 @@ def _desktop(restore):
             assert len(rows) == 1
             rows[0]["title"] = "不应回写"
             assert history.get_session_header("keep")["title"] == "用户改名"
+            # 已订阅的真实 Worker 投影可直接用于悬停；不可再次读取正文或 RPC。
+            assert dispatch.wait_for(lambda: history.frontend_session_hover("keep").get("title") == "用户改名", 8000)
+            from plugins.session_storage import connection as storage_connection
+            from unittest.mock import patch
+
+            with patch.object(storage_connection, "_request", side_effect=AssertionError("hover triggered RPC")):
+                hover = history.frontend_session_hover("keep")
+                assert hover["project"] == "新项目" and hover["title"] == "用户改名"
+                assert "messages" not in hover
             # 窗口只拿到展示副本。即使改写同长度正文，绑定仍取后端保留的记录。
             prepared = history.prepare_session_open("keep")
             prepared["messages"][0]["content"] = "界面改写"
@@ -236,6 +245,53 @@ def _desktop(restore):
         data["input"] = engine.get_input_history()[0]["text"]
         data["notes"] = plugin.query("SELECT text FROM plugin_phase2_notes")
         data["messages"] = history.get_session_messages("keep")
+        export = history.frontend_export_record({
+            "session_id": "keep", "title": "用户改名", "project": "新项目", "messages": [],
+        })
+        assert export["session_id"] == "keep" and export["messages"][0]["content"] == "最新内容"
+        newer = history.frontend_export_record({
+            "session_id": "keep", "title": "用户改名", "project": "新项目",
+            "messages": [dict(role="user", content="最新内容"), dict(role="assistant", content="尚未落盘")],
+        })
+        assert newer["messages"][-1]["content"] == "尚未落盘"
+        assert history.get_session_messages("keep") == data["messages"]
+        # Template catalog is delivered asynchronously over the real Worker connection.
+        template_receipts = []
+        clients[0].team_template_action("list", lambda result, error: template_receipts.append((result, error)))
+        assert dispatch.wait_for(lambda: bool(template_receipts), 8000)
+        catalog, error = template_receipts[0]
+        assert error is None and isinstance(catalog.get("rows"), list)
+        if catalog["rows"]:
+            # Preview must use the backend catalog and agent validation.
+            template_receipts.clear()
+            clients[0].team_template_action("preview", lambda result, error: template_receipts.append((result, error)),
+                                            name=catalog["rows"][0]["name"])
+            assert dispatch.wait_for(lambda: bool(template_receipts), 8000)
+            preview, error = template_receipts[0]
+            assert error is None and isinstance(preview.get("roles"), list)
+        # A stale view must not write a template into another session.
+        template_receipts.clear()
+        clients[0].team_template_action("save", lambda result, error: template_receipts.append((result, error)),
+                                        sid="stale-session", name="should-not-be-saved")
+        assert dispatch.wait_for(lambda: bool(template_receipts), 8000)
+        assert template_receipts[0][0] is None and template_receipts[0][1] is not None
+        # Save and delete a real user template through the same asynchronous path.
+        selected = clients[0].get_current_session()
+        if selected is None:
+            selected = clients[0].create_session(trigger_hook=False)
+        clients[0].set_current_session(selected)
+        clients[0].set_current_agent("build")
+        template_receipts.clear()
+        clients[0].team_template_action("save", lambda result, error: template_receipts.append((result, error)),
+                                        sid=selected.session_id, name="qa-worker-template")
+        assert dispatch.wait_for(lambda: bool(template_receipts), 8000)
+        saved, error = template_receipts[0]
+        assert error is None and saved.get("roles") and Path(saved["path"]).is_file(), (saved, error)
+        template_receipts.clear()
+        clients[0].team_template_action("delete", lambda result, error: template_receipts.append((result, error)),
+                                        name="qa-worker-template")
+        assert dispatch.wait_for(lambda: bool(template_receipts), 8000)
+        assert template_receipts[0] == ({"deleted": True}, None) and not Path(saved["path"]).exists()
         data["archived"] = history.get_archived_session_count()
         assert "models" in token_usage_stats.load_daily_usage()
         assert SessionStore._instance is None and HistoryManager._instance is None

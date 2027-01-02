@@ -46,6 +46,62 @@ def provider_models(config: dict, cid: str) -> list[str]:
     return models
 
 
+def restore_frontend_selection(
+    configs: dict, old_provider: str, old_model: str, old_info: dict,
+    *, selected: str = "", anchor: str = "", anchored: bool = False, force_global: bool = False,
+) -> tuple[str, str, str]:
+    """Resolve a window's selection from an immutable configuration snapshot.
+
+    Return provider id, model name and a diagnostic reason; no UI or settings writes.
+    Config identity drift must never silently select another window's model.
+    """
+    if old_provider and old_provider in configs and not force_global:
+        return old_provider, old_model or configs[old_provider].get("模型名称", ""), "preserve"
+    if old_provider and not force_global and not configs:
+        return old_provider, old_model, "pending"
+    if not force_global:
+        pname = str(old_info.get("provider_name", "") or "")
+        if pname:
+            candidates = [cid for cid, info in configs.items() if str(info.get("provider_name", "") or "") == pname]
+            name = str(old_info.get("name", "") or "")
+            if name and len(candidates) > 1:
+                named = [cid for cid in candidates if str(configs.get(cid, {}).get("name", "") or "") == name]
+                if named:
+                    candidates = named
+            if len(candidates) == 1:
+                cid = candidates[0]
+                return cid, old_model or configs[cid].get("模型名称", ""), "identity-drift"
+    saved = selected if force_global else ("" if anchored else anchor)
+    cid = saved if saved and saved in configs else provider_profile.chat_fallback_candidate(configs)
+    return cid, configs.get(cid, {}).get("模型名称", "") if cid else "", "default"
+
+
+def frontend_model_options(configs: dict) -> list[dict]:
+    """Command-picker projection, including capability notes and unique display names."""
+    options = []
+    for cid, config in configs.items():
+        display = config.get("display_name", config.get("provider_name", cid))
+        provider = config.get("provider_name", "")
+        for model in provider_models(config, cid):
+            caps = model_capabilities.get_model_capabilities(model, provider)
+            options.append({"value": f"{display}:{model}", "description": (caps.get("note", "") or "").strip()})
+    return sorted(options, key=lambda x: x["value"])
+
+
+def frontend_selector_projection(configs: dict, current: str, *, has_saved: bool = False) -> dict:
+    """Produce a single presentation snapshot; never enumerate suppliers while loading."""
+    from .selector_data import build_selector_provider_data
+
+    merged = constants.get_merged_provider_models() if configs else {}
+    rows, aliases, providers = build_selector_provider_data(configs, current, merged)
+    info = configs.get(current, {})
+    return {
+        "rows": rows, "aliases": aliases, "providers": providers,
+        "current_display": (info.get("display_name") or info.get("provider_name") or current) if info else "",
+        "loading": bool(not configs and has_saved),
+    }
+
+
 def _model_overrides(overrides: dict, provider: str, model: str) -> dict:
     if not model:
         return {}

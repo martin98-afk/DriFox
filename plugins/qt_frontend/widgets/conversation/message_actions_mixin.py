@@ -55,12 +55,12 @@ class MessageActionsMixin(ConversationHost):
             return
 
         record = self._load_session_export_record(session)
-        if not record.get("messages"):
+        if not record or not record.get("messages"):
             from ...qt.info_bar import InfoBar, InfoBarPosition
 
             InfoBar.warning(
                 title="",
-                content="当前会话无消息，无法分享",
+                content="暂时无法读取会话，请稍后重试" if record is None else "当前会话无消息，无法分享",
                 duration=2000,
                 position=InfoBarPosition.TOP_RIGHT,
                 parent=self.window(),
@@ -80,74 +80,25 @@ class MessageActionsMixin(ConversationHost):
         self._share_card_content.show()
         self._share_card_content.setFocus(Qt.PopupFocusReason)
 
-    def _load_session_export_record(self, session) -> dict:
-        """读取最新消息并构建分享记录，供打开分享卡及实际导出时共用。"""
-
-        messages = self._load_full_messages_for_export(session) or engine_messages.consolidate_messages(
-            session.messages
-        )
-        return self._build_session_export(session, messages) if messages else {}
-
-    def _load_full_messages_for_export(self, session) -> list:
-        """导出用全量消息：从存储合并 extras；不可用/落后于内存时返回 []（回退内存）。
-
-        DB 全量条数 >= 内存条数才采用（流式中最新一轮尚未落盘的场景回退内存）。
-        """
-        try:
-            sid = getattr(session, "session_id", "")
-            if not sid:
-                return []
-            from ...dependencies import session_queries
-
-            storage = session_queries()
-            fn = getattr(storage, "get_full_messages", None)
-            if not callable(fn):
-                return []
-            msgs = fn(sid) or []
-            mem = getattr(session, "messages", None) or []
-            if len(msgs) >= len(mem):
-                return engine_messages.consolidate_messages(msgs)
-        except Exception:
-            logger.warning("[Share] 全量消息读取失败，回退内存消息", exc_info=True)
-        return []
-
-    def _build_session_export(self, session, merged_messages: list) -> dict:
-        """构建与归档（archive）一致的完整 session 记录字典，供分享导出（JSON/HTML）使用。
-
-        与 history_manager.build_export_record 产出相同的字段结构，
-        因此分享的 JSON 即为「归档生成的完整 JSON」，而非仅消息列表。
-        """
-        if self.history_manager is not None:
-            try:
-                return self.history_manager.build_export_record(
-                    merged_messages=merged_messages,
-                    title=session.name or "",
-                    session_id=session.session_id,
-                    compaction_state=session.compaction_state,
-                    compaction_cache=session.compaction_cache,
-                    system_prompt=session.system_prompt,
-                    project=session.originating_project or "默认项目",
-                    worktree_path=(session.metadata or {}).get("worktree_path", ""),
-                )
-            except Exception:
-                pass
-        # 兜底：history_manager 不可用时构造基础记录
-        return {
-            "session_id": getattr(session, "session_id", ""),
-            "title": getattr(session, "name", "") or "",
-            "project": getattr(session, "originating_project", "") or "默认项目",
-            "last_time": getattr(session, "last_updated", ""),
-            "messages": merged_messages,
-            "message_count": len(merged_messages),
-            "compaction_state": getattr(session, "compaction_state", {}) or {},
-            "compaction_cache": getattr(session, "compaction_cache", {}) or {},
-            "system_prompt": getattr(session, "system_prompt", "") or "",
-            "user_edited_title": getattr(session, "user_edited_title", False),
-            "context_usage": getattr(session, "context_usage", 0) or 0,
+    def _load_session_export_record(self, session) -> dict | None:
+        """Share/export consumes the authority's archive-compatible projection."""
+        if self.history_manager is None:
+            return None
+        snapshot = {
+            "session_id": session.session_id,
+            "title": session.name or "",
+            "messages": session.messages,
+            "project": session.originating_project or "默认项目",
+            "compaction_state": session.compaction_state,
+            "compaction_cache": session.compaction_cache,
+            "system_prompt": session.system_prompt,
+            "worktree_path": (session.metadata or {}).get("worktree_path", ""),
         }
-
-        # for card in self.findChildren(MessageCard):
-        #     card._scroll_position_changed(value)
+        try:
+            return self.history_manager.frontend_export_record(snapshot)
+        except Exception:
+            logger.warning("[Share] 后端分享快照读取失败", exc_info=True)
+            return None
 
     def _truncate_session_from_user_round(self, round_index: int, card: MessageCard = None) -> bool:
         """

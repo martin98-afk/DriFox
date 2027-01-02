@@ -75,6 +75,48 @@ class MCPState:
     AUTH_EXPIRED = "auth_expired"
 
 
+def settings_reconnect_indices(servers: list[dict], statuses: list[dict], global_on: bool) -> list[int]:
+    """Select existing configured rows eligible for automatic reconnect.
+
+    This is read-only and never starts a server, approves a launch or clears a
+    denial. The actual launch still goes through its existing authorization gate.
+    Returning row indices keeps the caller's single configuration snapshot intact.
+    """
+    from ..execution import mcp_lsp_safety
+
+    if not global_on:
+        return []
+    connected = {row["name"] for row in statuses if row.get("connected")}
+    selected = []
+    for index, server in enumerate(servers):
+        name = server.get("name", "")
+        if not server.get("enabled", True) or name in connected:
+            continue
+        key = mcp_lsp_safety.derive_gate_key("mcp", name, server) if server.get("command") else ""
+        if mcp_lsp_safety.is_pending_confirm_by_key(key) or mcp_lsp_safety.is_session_denied(key):
+            continue
+        selected.append(index)
+    return selected
+
+
+def settings_usage_snapshot(servers: list[dict], global_on: bool) -> dict:
+    """Only return aggregate counts for the settings pane, not tool schemas.
+
+    Disabled global MCP avoids reading live schemas; the regular schema query
+    excludes ephemeral connections, preserving existing token estimation semantics.
+    """
+    counts = {}
+    if global_on:
+        from ..dependencies import base_tokens
+
+        manager = MCPClientManager.get_instance()
+        for name, schemas in manager.get_tool_schemas_by_server().items():
+            if schemas:
+                counts[name] = base_tokens.estimate_tokens(json.dumps(schemas, ensure_ascii=False))
+    return {"enabled": sum(1 for server in servers if server.get("enabled", True)),
+            "total": len(servers), "tokens": sum(counts.values()), "by_server": counts}
+
+
 def _extract_real_error(exc: Exception) -> Exception:
     """
     从嵌套的 ExceptionGroup/BaseExceptionGroup 中提取最底层的真实错误。

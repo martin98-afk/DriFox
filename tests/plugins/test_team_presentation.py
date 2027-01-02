@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from drifox_zero.testing import PluginTestRuntime
 
 p = import_module("plugins.system-team.services.presentation")
-delivery = import_module("plugins.system-team.services.delivery")
+delivery = import_module("plugins.tool_backend.team.delivery")
 
 
 def raw(sid="leader"):
@@ -88,3 +88,12 @@ def test_declared_zero_projector_service_is_local_data_only():
         api = runtime["system-team:presentation"]
         assert api("describe")["id"] == "team.members"
         assert api("project", snapshot=raw(), session_id="leader") == p.project(raw(), "leader")
+
+
+def test_backend_projection_matches_legacy_optional_ui_on_origin_and_member_snapshots():
+    from plugins.tool_backend.team.presentation import project
+
+    for sid in ("leader", "origin", "unrelated", ""):
+        snapshot = raw(sid)
+        snapshot["runs"]["closed"] = dict(members=[], origin="origin", info={"reply": "receipt"})
+        assert project(snapshot, sid) == p.project(snapshot, sid)

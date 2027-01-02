@@ -57,7 +57,6 @@ def _make_load_stub(provider, model, valid, saved=None, selected="", anchor=None
     inst.cfg = _FakeCfg(saved if saved is not None else _SAVED, selected)
     inst._update_model_selector_btn = lambda: None
     inst._refresh_context_usage_indicator = lambda: None
-    inst._resolve_drifted_provider_config = OpenAIChatToolWindow._resolve_drifted_provider_config.__get__(inst)
     inst._load_model_configs = OpenAIChatToolWindow._load_model_configs.__get__(inst)
     return inst
 

@@ -94,6 +94,24 @@ def test_backend_has_no_qt_imports_or_named_frontend_services():
     assert violations == []
 
 
+def test_qt_frontend_runtime_links_cannot_grow_implicitly():
+    """Legacy link ledger is a ratchet, not a declaration of final clean architecture.
+
+    New public frontend-domain contracts require an explicit, reviewed ledger change.
+    Remove retired entries with their callers so the boundary only narrows over time.
+    """
+    path = ROOT / "plugins/qt_frontend/dependencies.py"
+    tree = ast.parse(path.read_bytes(), filename=str(path))
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Name) and node.func.id == "link"]
+    assert all(len(node.args) == 1 and isinstance(node.args[0], ast.Constant)
+               and isinstance(node.args[0].value, str) for node in calls)
+    actual = {node.args[0].value for node in calls}
+    expected = set((ROOT / "tests/fixtures/qt_frontend_runtime_links.txt").read_text().splitlines())
+    assert actual == expected, {"new": sorted(actual - expected), "retired": sorted(expected - actual)}
+    assert "service.model_service:selector_data" not in expected
+
+
 def test_excerpt_uses_the_open_session_and_never_exposes_internal_messages():
     from plugins.session_backend.capabilities.session import Frontend
 

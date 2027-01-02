@@ -135,6 +135,7 @@
     "service.tool_service:invocations",
     "service.tool_service:registry",
     "service.tool_service:results",
+    "service.tool_service:team_mail_inject",
     "service.tool_service:teams",
     "service.tool_service:tool_call_parser"
   ],
@@ -154,6 +155,7 @@
       "model.model_adapter_registry": "model_adapter_registry",
       "model.model_catalog": "model_catalog",
       "model.model_declarations": "model_declarations",
+      "model.editor_settings": "editor_settings",
       "model.model_discovery": "model_discovery",
       "model.model_meta": "model_meta",
       "model.model_metadata": "model_metadata",

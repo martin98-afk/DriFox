@@ -47,6 +47,8 @@ def _tweet(tid, kind, text="Reset lands before 1pm PST today", at="2026-12-26T03
 
 @pytest.fixture()
 def env(monkeypatch, tmp_path):
+    # Explicitly exercise only the stubbed feed.
+    monkeypatch.delenv("DRIFOX_NO_CODEX_RESET_FEED", raising=False)
     mod = _load()
     sent = []
     monkeypatch.setattr(mod, "_notify_desktop", lambda title, message: sent.append((title, message)) or True)
@@ -172,3 +174,13 @@ def test_feed_network_error_uses_original_client(env, monkeypatch):
     monkeypatch.setattr(env, "_usage", lambda: env._test_fake)
     env._check_tibo_reset()
     assert json.loads(env._test_state_file.read_text(encoding="utf-8"))["seen"] == ["1"]
+
+
+def test_general_offline_tests_do_not_start_or_fetch_feed(monkeypatch):
+    monkeypatch.setenv("DRIFOX_NO_CODEX_RESET_FEED", "1")
+    mod = _load()
+    monkeypatch.setattr(mod, "_tibo_acquire_check_slot", lambda: pytest.fail("offline feed lock"))
+    monkeypatch.setattr(mod, "_shared", lambda: pytest.fail("offline feed request"))
+    mod._start_tibo_watcher()
+    mod._check_tibo_reset()
+    assert not mod._tibo_watcher_started

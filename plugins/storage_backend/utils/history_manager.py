@@ -1060,6 +1060,39 @@ class HistoryManager:
     def build_export_record(self, **kwargs):
         return self._build_session_record(**kwargs)
 
+    def frontend_export_record(self, snapshot: dict) -> dict:
+        """Produce the archive-compatible share record in storage authority.
+
+        The caller supplies its live projection so an unsaved streaming tail cannot
+        be replaced with older persisted data. Never modify storage in this path.
+        """
+        sid = str(snapshot.get("session_id") or "")
+        live = snapshot.get("messages") or []
+        messages = []
+        if sid:
+            try:
+                from ..dependencies import active
+
+                read = getattr(active(), "get_full_messages", None)
+                persisted = (read(sid) or []) if callable(read) else []
+                if len(persisted) >= len(live):
+                    messages = engine_messages.consolidate_messages(persisted)
+            except Exception:
+                logger.warning("[Share] 全量消息读取失败，回退内存消息", exc_info=True)
+        messages = messages or engine_messages.consolidate_messages(live)
+        if not messages:
+            return {}
+        return self.build_export_record(
+            merged_messages=messages,
+            title=snapshot.get("title") or "",
+            session_id=sid,
+            compaction_state=snapshot.get("compaction_state"),
+            compaction_cache=snapshot.get("compaction_cache"),
+            system_prompt=snapshot.get("system_prompt") or "",
+            project=snapshot.get("project") or "默认项目",
+            worktree_path=snapshot.get("worktree_path") or "",
+        )
+
     def _build_session_record(
         self,
         merged_messages: List[Dict],
@@ -2935,6 +2968,16 @@ class HistoryManager:
         """读取内存索引，可含完整消息；缺失时不补读正文。"""
         return self._cached_record(session_id)[0]
 
+    def frontend_session_hover(self, session_id: str) -> dict:
+        """当前内存索引的悬停投影；不要读取、传输或保留完整会话正文。"""
+        record = self.peek_session_record(session_id)
+        if not record:
+            return {}
+        return {
+            key: record.get(key) or ""
+            for key in ("session_id", "title", "project", "worktree_path", "preview", "last_user_ts", "last_time")
+        }
+
     def prepare_branch_save(self, messages: list):
         from contextlib import nullcontext
 
@@ -2985,11 +3028,27 @@ class HistoryManager:
         record, complete = self._cached_record(session_id)
         return record["messages"] if complete else None
 
+    def _read_session_open_record(self, session_id: str):
+        """统一后端快照入口；兼容只提供 get 的存储，不返回释放后的空正文。"""
+        record = self.get_session_by_session_id(session_id, cache_messages=False)
+        if record is None or (not record.get("messages") and record.get("_messages_released")):
+            # 真空会话是合法记录；只在缺失或轻量占位时回到基础存储契约。
+            store = self._session_store
+            if store is not None and history_storage.ready(store):
+                fallback = store.get(session_id)
+                if fallback is not None:
+                    if not history_storage.complete(fallback, session_id):
+                        raise OSError("存储返回的会话编号或正文不完整，请稍后重试")
+                    return copy.deepcopy(fallback)
+            if record and record.get("_messages_released"):
+                return None
+        return record
+
     def prepare_session_open(self, session_id: str):
         """后台读一次。只暂存最近一次打开的原始记录，界面拿到独立副本。"""
         with self._history_lock:
             epoch = self._cache_epoch
-        record = self.get_session_by_session_id(session_id, cache_messages=False)
+        record = self._read_session_open_record(session_id)
         if not record:
             return record
         ticket = uuid.uuid4().hex
@@ -3015,7 +3074,7 @@ class HistoryManager:
                 self._prepared_open = None
                 if pending[2] == self._cache_epoch and session_id not in self._streaming_ids:
                     return pending[3]
-        return self.get_session_by_session_id(session_id, cache_messages=False)
+        return self._read_session_open_record(session_id)
 
     def get_session_by_session_id(self, session_id: str, *, cache_messages: bool = True) -> Optional[Dict]:
         """内存优先读取记录。打开聊天时由调用方持有从磁盘读取的正文，列表可继续只持有元数据。"""

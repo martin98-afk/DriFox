@@ -82,14 +82,12 @@ def start(backend, sid, name, roles, model, *, link_origin=False):
 
 
 def leave(backend, sid, expected, *, disband=False, dirty=False, worktree_path=""):
-    from importlib import import_module
-    from ..dependencies import base_settings, teams, templates
+    from ..dependencies import base_settings, team_delivery, teams, templates
     from .session_actions import persist
 
     current = _current(backend, sid)
     manager = teams()
-    delivery = import_module("plugins.system-team.services.delivery")
-    latest = delivery.management_view(manager, backend._service_instance(), sid, backend.team_delivery_failures(), templates)
+    latest = team_delivery.management_view(manager, backend._service_instance(), sid, backend.team_delivery_failures(), templates)
     run = expected.get("run_id")
     if not run or any(latest.get(key) != expected.get(key) for key in ("run_id", "members", "leader")):
         raise ValueError("团队成员已变化，请重新确认。")

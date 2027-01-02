@@ -492,6 +492,10 @@ class Client:
 
     def command(self, name, *args, **kwargs):
         backend = self.backend
+        if name == "team_template_action":
+            from .team_templates import template_action
+
+            return template_action(backend, *args, **kwargs)
         if name == "start_team_navigation":
             from .team_navigation import start
 
@@ -1096,22 +1100,16 @@ class Client:
             manager = teams()
             return (manager.get_member_run_id(sid) or "") if manager.is_team_member(sid) else None
         if name == "team_management_snapshot":
-            from importlib import import_module
-
-            from ..dependencies import teams, templates
+            from ..dependencies import team_delivery, teams, templates
 
             sid, = args
-            plugin = import_module("plugins.system-team.services.delivery")
-            return plugin.management_view(teams(), backend._service_instance(), sid,
+            return team_delivery.management_view(teams(), backend._service_instance(), sid,
                                           backend.team_delivery_failures(), templates)
         if name == "team_view_snapshot":
-            from importlib import import_module
-
-            from ..dependencies import teams
+            from ..dependencies import team_delivery, teams
 
             sid, = args
-            plugin = import_module("plugins.system-team.services.delivery")
-            return plugin.team_view(teams(), backend._service_instance(), sid, backend.team_delivery_failures())
+            return team_delivery.team_view(teams(), backend._service_instance(), sid, backend.team_delivery_failures())
         if name == "owned":
             return frozenset(backend._owned_session_ids) | backend._session_runners.keys()
         if name == "project":

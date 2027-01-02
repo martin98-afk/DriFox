@@ -362,97 +362,18 @@ class TeamConversationMixin(ConversationHost):
     # ── 团队模板（save / load / list / delete）────────
 
     def _handle_team_save(self, name: str):
-        """保存当前团队成员的 agent 角色列表为命名模板到 user-custom 插件（会话化）。
-
-        团队会话：取当前 run 的 TeamManager 成员角色（去重）；非团队会话：
-        取当前会话绑定的 agent（若有）。
-        """
-        from ...dependencies import templates as _templates_service
-        from ...dependencies import tools_template_types
-
-        tm_mgr = self._get_team_manager()
-        source_run = getattr(self, "_team_run_id", "") or ""
-        if not source_run:
-            sid = _mw_team_current_session_id(self)
-            if sid:
-                try:
-                    if tm_mgr.is_team_member(sid):
-                        source_run = tm_mgr.get_member_run_id(sid) or ""
-                except Exception:
-                    source_run = ""
-        seen: set = set()
-        agent_names: List[str] = []
-        active_count = 0
-        if source_run:
-            try:
-                for m in tm_mgr.get_members(run_id=source_run) or []:
-                    agent = str(m.get("agent_name") or "").strip()
-                    if not agent:
-                        continue
-                    active_count += 1
-                    if agent in seen:
-                        continue
-                    seen.add(agent)
-                    agent_names.append(agent)
-            except Exception:
-                pass
-        if not agent_names:
-            try:
-                cur_agent = str(getattr(self, "_current_agent", "") or "").strip()
-            except Exception:
-                cur_agent = ""
-            if cur_agent:
-                agent_names.append(cur_agent)
-                active_count = 1
-
-        if not agent_names:
-            _bottom_notice(
-                self,
-                InfoBar.warning,
-                "无法保存",
-                "当前团队成员为空。请先 /team --load=<模板> 或 /team --join=<agent>",
-                duration=4000,
-            )
-            return
-        # 角色描述复用：若当前团队已加载过模板（/team --load），该模板 agents 中
-        # 带有的角色描述可直接复用到保存的模板；手动加入的成员无描述则保持旧格式（兼容）
-        # 🛡️ M1'：按当前 run_id 读模板，避免多团队并存下顶层 template 单槽
-        # 覆盖导致角色描述取错（/team --save 时混进其他团队的描述）。
-        role_descs = {}
-        try:
-            _tm_mgr = self._get_team_manager()
-            _tpl_run_id = source_run or _tm_mgr.get_team_run_id()
-            _tpl = _tm_mgr.get_template_for_run_id(_tpl_run_id)
-            for item in (_tpl or {}).get("agents") or []:
-                if isinstance(item, dict) and item.get("agent_name"):
-                    desc = str(item.get("description") or "").strip()
-                    if desc:
-                        role_descs[item["agent_name"]] = desc
-        except Exception:
-            role_descs = {}
-        template = tools_template_types.Template(
-            schema_version=1,
-            template_name=name,
-            description=f"由 {active_count} 个活跃窗口保存（去重 {len(agent_names)} 个角色）",
-            agents=[
-                tools_template_types.TemplateAgent(agent_name=a, description=role_descs.get(a, "")) for a in agent_names
-            ],
-        )
-
-        try:
-            tm = _templates_service()
-            path = tm.save(template)
-            _bottom_notice(
-                self,
-                InfoBar.success,
-                "模板已保存",
-                f"  名称: {name}\n  角色: {', '.join(agent_names)}\n  路径: {path}",
-                duration=5000,
-            )
-        except tools_template_types.TemplateError as e:
-            _bottom_notice(self, InfoBar.error, "保存失败", str(e), duration=5000)
-        except Exception as e:  # noqa: BLE001
-            _bottom_notice(self, InfoBar.error, "保存失败", f"未预期错误: {e}", duration=5000)
+        """提交存储端模板命令，界面只展示完成回执。"""
+        def ready(result, error):
+            if self.__dict__.get("_is_destroyed", False):
+                return
+            if error is not None or not isinstance(result, dict):
+                _bottom_notice(self, InfoBar.error, "保存失败", str(error or "无效回执"), duration=5000)
+            elif result.get("empty"):
+                _bottom_notice(self, InfoBar.warning, "无法保存", "当前团队成员为空。请先 /team --load=<模板> 或 /team --join=<agent>", duration=4000)
+            else:
+                _bottom_notice(self, InfoBar.success, "模板已保存",
+                               f"  名称: {result['name']}\n  角色: {', '.join(result['roles'])}\n  路径: {result['path']}", duration=5000)
+        self.backend.team_template_action("save", ready, sid=_mw_team_current_session_id(self), name=name)
 
     def _handle_team_load(self, name: str, *, confirmed_roles: tuple[str, ...] | None = None):
         """命令入口自行确认。团队面板已展示成员，须核对确认时的角色，避免模板热更新后误建。"""
@@ -1167,89 +1088,45 @@ class TeamConversationMixin(ConversationHost):
         )
 
     def _handle_team_templates(self):
-        """列出所有已保存模板。"""
-        from ...dependencies import templates as _templates_service
-
-        try:
-            tm = _templates_service()
-            templates = tm.list_templates()
-        except Exception as e:  # noqa: BLE001
-            _bottom_notice(self, InfoBar.error, "列出失败", f"读取模板目录失败: {e}", duration=5000)
-            return
-
-        if not templates:
-            user_dir = tm.user_dir
-            dir_hint = str(user_dir) if user_dir else "user-custom 插件"
-            _bottom_notice(
-                self,
-                InfoBar.info,
-                "无模板",
-                f"当前没有模板。\n保存: /team --save=<name>\n保存目录: {dir_hint}",
-                duration=5000,
-            )
-            return
-
-        source_labels = {
-            tm.SOURCE_USER: "\U0001f464 用户",
-            tm.SOURCE_PLUGIN: "\U0001f4e6 插件",
-            tm.SOURCE_SYSTEM: "\U00002699 系统",
-        }
-        groups: Dict[str, List] = {}
-        for t in templates:
-            src = t.get("source", tm.SOURCE_SYSTEM)
-            groups.setdefault(src, []).append(t)
-
-        lines = ["加载  /team --load=名称"]
-        for src_key in [tm.SOURCE_USER, tm.SOURCE_PLUGIN, tm.SOURCE_SYSTEM]:
-            group = groups.get(src_key)
-            if not group:
-                continue
-            label = source_labels.get(src_key, src_key)
-            lines.append(f"  \u2500\u2500 {label} \u2500\u2500")
-            for t in group:
-                desc = t.get("description") or "(无描述)"
-                agents = ", ".join(t.get("agent_names", []))
-                lines.append(f"    \u2022 {t['name']} \u2014 {t['agent_count']} 个角色 [{agents}]")
-                lines.append(f"      {desc}")
-        lines.append("\n保存  /team --save=名称\n删除  /team --delete=名称")
-        _bottom_notice(self, InfoBar.info, f"团队模板 ({len(templates)})", "\n".join(lines), duration=10000)
+        """列出后端提供的模板目录。"""
+        def ready(result, error):
+            if self.__dict__.get("_is_destroyed", False):
+                return
+            if error is not None or not isinstance(result, dict):
+                _bottom_notice(self, InfoBar.error, "列出失败", str(error or "无效回执"), duration=5000)
+                return
+            rows = result["rows"]
+            if not rows:
+                _bottom_notice(self, InfoBar.info, "无模板", f"当前没有模板。\n保存: /team --save=<name>\n保存目录: {result['directory']}", duration=5000)
+                return
+            source_labels = {"user": "👤 用户", "plugin": "📦 插件", "system": "⚙ 系统"}
+            lines = ["加载  /team --load=名称"]
+            for source, label in source_labels.items():
+                group = [t for t in rows if t.get("source", "system") == source]
+                if group:
+                    lines.append(f"  ── {label} ──")
+                    for row in group:
+                        lines.append(f"    • {row['name']} — {row['agent_count']} 个角色 [{', '.join(row.get('agent_names', []))}]")
+                        lines.append(f"      {row.get('description') or '(无描述)'}")
+            lines.append("\n保存  /team --save=名称\n删除  /team --delete=名称")
+            _bottom_notice(self, InfoBar.info, f"团队模板 ({len(rows)})", "\n".join(lines), duration=10000)
+        self.backend.team_template_action("list", ready)
 
     def _handle_team_delete(self, name: str):
-        """删除模板文件。"""
-        from ...dependencies import template_manager
-        from ...dependencies import templates as _templates_service
-
-        try:
-            tm = _templates_service()
-            deleted = tm.delete(name)
-        except template_manager.TemplateError as e:
-            _bottom_notice(self, InfoBar.error, "删除失败", str(e), duration=5000)
-            return
-        except Exception as e:  # noqa: BLE001
-            _bottom_notice(self, InfoBar.error, "删除失败", f"未预期错误: {e}", duration=5000)
-            return
-
-        if deleted:
-            _bottom_notice(self, InfoBar.success, "模板已删除", f"  名称: {name}", duration=3000)
-        else:
-            # 检查模板是否存在于其他来源（系统/插件），给出更具体的提示
-            source = tm.get_source(name)
-            if source:
-                source_labels = {
-                    tm.SOURCE_SYSTEM: "系统内置",
-                    tm.SOURCE_PLUGIN: "插件提供",
-                    tm.SOURCE_USER: "用户自定义",
-                }
-                src_label = source_labels.get(source, source)
-                _bottom_notice(
-                    self,
-                    InfoBar.warning,
-                    "只读模板",
-                    f"模板「{name}」来自 {src_label}，只读不可删除。\n仅用户保存的模板（来源: user）可删除。",
-                    duration=5000,
-                )
+        """后端执行删除及来源校验，避免 UI 持有模板管理器。"""
+        def ready(result, error):
+            if self.__dict__.get("_is_destroyed", False):
+                return
+            if error is not None or not isinstance(result, dict):
+                _bottom_notice(self, InfoBar.error, "删除失败", str(error or "无效回执"), duration=5000)
+            elif result.get("deleted"):
+                _bottom_notice(self, InfoBar.success, "模板已删除", f"  名称: {name}", duration=3000)
+            elif source := result.get("source"):
+                label = {"system": "系统内置", "plugin": "插件提供", "user": "用户自定义"}.get(source, source)
+                _bottom_notice(self, InfoBar.warning, "只读模板", f"模板「{name}」来自 {label}，只读不可删除。\n仅用户保存的模板（来源: user）可删除。", duration=5000)
             else:
                 _bottom_notice(self, InfoBar.warning, "模板不存在", f"  名称: {name}", duration=3000)
+        self.backend.team_template_action("delete", ready, name=name)
 
     # ── 邮箱监听与任务处理 ───────────────────────────
 

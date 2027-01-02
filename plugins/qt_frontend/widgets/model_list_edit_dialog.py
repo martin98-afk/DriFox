@@ -907,14 +907,14 @@ class ModelListEditorWidget(QWidget):
     def _tooltip_for(self, name: str) -> str:
         """行 tooltip：能力短语 + 上下文生效层（防把兜底值当真实数据）"""
         try:
-            from ..dependencies import model_declarations
+            from ..dependencies import editor_settings
             from .capability_badges import build_capability_tooltip
 
             parts = []
             text = build_capability_tooltip(self._caps_for(name))
             if text:
                 parts.append(text)
-            label = model_declarations.describe_source((self._sources_cache.get(name) or {}).get("context_limit"))
+            label = editor_settings.source_label((self._sources_cache.get(name) or {}).get("context_limit"))
             if label:
                 parts.append(f"上下文来源: {label}")
             return "\n".join(parts)
@@ -924,22 +924,14 @@ class ModelListEditorWidget(QWidget):
     def _on_row_edit_caps(self, name: str):
         """打开能力声明弹窗；保存后写 ModelOverrides 并只刷新对应行"""
         try:
-            from ..dependencies import model_declarations
-            from ..dependencies import base_settings
+            from ..dependencies import editor_settings
             from .model_capability_edit_dialog import ModelCapabilityEditDialog
 
             dialog = ModelCapabilityEditDialog(name, self._provider_name, parent=self.window())
             dialog.exec_()
             if not dialog.saved:
                 return
-            # ⚠ set 是实例方法：Settings.set(item, value) 会把 item 当 self 直接抛
-            # AttributeError（被兜底 except 吞成「保存没反应」），必须走单例实例
-            settings = base_settings()
-            overrides = dict(settings.llm_model_overrides.value or {})
-            updated = model_declarations.apply_declarations(overrides, self._provider_name, name, dialog.declared)
-            # 接口入口（模型级协议路由）与六键同条目落盘；空值 = 删键 = 自动
-            updated = model_declarations.apply_protocol_entry(updated, self._provider_name, name, dialog.protocol_entry)
-            settings.set(settings.llm_model_overrides, updated, save=True)
+            editor_settings.save_declarations(self._provider_name, name, dialog.declared, dialog.protocol_entry)
             self._caps_cache.pop(name, None)
             self._sources_cache.pop(name, None)
             self._price_rows.clear()

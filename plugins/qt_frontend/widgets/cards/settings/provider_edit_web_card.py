@@ -11,7 +11,7 @@ import weakref
 from loguru import logger
 from PyQt5.QtWidgets import QVBoxLayout
 
-from ....dependencies import constants, model_metadata, provider_catalog, provider_profiles
+from ....dependencies import constants, editor_settings, model_metadata, provider_catalog, provider_profiles
 from ....utils.provider_ui_meta import get_auth_type, get_preset_urls
 from ...capability_badges import effort_values_of
 from .provider_display import provider_icon_uri
@@ -143,20 +143,11 @@ class ProviderEditWebCard(ProviderForm):
 
         self._template = template or {}
         current_model = self.provider_info.get("模型名称", self._template.get("模型名称", ""))
-        saved_models = self.provider_info.get("模型列表", [])
-        models = list(saved_models) if isinstance(saved_models, list) else []
-        if not models and self._provider_type != _CUSTOM_PROVIDER:
-            merged = constants.get_merged_provider_models()
-            key = self._provider_type
-            if key in merged:
-                models = list(merged[key])
-            elif not self.is_new and self._template.get("模型名称"):
-                models = [self._template["模型名称"]]
-        if current_model and current_model not in models:
-            models.append(current_model)
         self._disabled = set(str(m) for m in (self.provider_info.get("模型关闭列表") or []))
-        self._models = provider_profiles.recent_models(
-            [str(m) for m in models if m], self.provider_info.get("模型名称"), self._disabled
+        self._models = editor_settings.initial_models(
+            self._provider_type, self.provider_info.get("模型列表"), current_model, self._template.get("模型名称"),
+            is_new=self.is_new, custom=self._provider_type == _CUSTOM_PROVIDER,
+            selected=self.provider_info.get("模型名称"), disabled=list(self._disabled),
         )
 
         self._form = {
@@ -482,12 +473,7 @@ class ProviderEditWebCard(ProviderForm):
         self._form["config_name"] = name
         self._form["capability"] = self._provider_capability()
         self._form["extra"] = {f.key: str(self.provider_info.get(f.key, "") or "") for f in self._extra_fields_of(name)}
-        merged = [] if custom else constants.get_merged_provider_models().get(name, []) or []
-        models = list(merged)
-        default_model = template.get("模型名称", "")
-        if default_model and default_model not in models:
-            models.append(default_model)
-        self._models = provider_profiles.recent_models([str(m) for m in models if m])
+        self._models = editor_settings.switched_models(name, template.get("模型名称", ""), custom=custom)
         self._disabled = set()
         self._caps_cache.clear()
         self._section.set_schema(self._schema())
@@ -588,21 +574,13 @@ class ProviderEditWebCard(ProviderForm):
     def _edit_caps(self, name: str) -> None:
         """能力声明编辑：沿用 Qt 弹窗，保存后只刷新该行 meta"""
         try:
-            from ....dependencies import model_declarations
-            from ....dependencies import base_settings
             from ...model_capability_edit_dialog import ModelCapabilityEditDialog
 
             dialog = ModelCapabilityEditDialog(name, self._provider_def_name(), parent=self.window())
             dialog.exec_()
             if not dialog.saved:
                 return
-            settings = base_settings()
-            overrides = dict(settings.llm_model_overrides.value or {})
-            updated = model_declarations.apply_declarations(overrides, self._provider_def_name(), name, dialog.declared)
-            updated = model_declarations.apply_protocol_entry(
-                updated, self._provider_def_name(), name, dialog.protocol_entry
-            )
-            settings.set(settings.llm_model_overrides, updated, save=True)
+            editor_settings.save_declarations(self._provider_def_name(), name, dialog.declared, dialog.protocol_entry)
             self._caps_cache.pop(name, None)
             self._refresh_models_js(update_candidates=False)
         except Exception as e:  # noqa: BLE001
@@ -638,15 +616,12 @@ class ProviderEditWebCard(ProviderForm):
     def _on_fetch_success(self, models: list) -> None:
         if self._disposed:
             return
-        fetched = [str(m) for m in (models or []) if m]
-        keep = set(
-            provider_profiles.recent_models(self._models + fetched, self.provider_info.get("模型名称"), self._disabled)
+        result = editor_settings.merge_fetched_models(
+            self._models, models, self.provider_info.get("模型名称"), list(self._disabled)
         )
-        self._models[:] = [m for m in self._models if m in keep]
-        self._fetched_models = [m for m in fetched if m in keep]
-        from ....dependencies import model_discovery
-
-        self._fetch_meta = {"ts": model_discovery.now_ts_str(), "status": model_discovery.STATUS_OK}
+        self._models[:] = result["existing"]
+        self._fetched_models = result["fetched"]
+        self._fetch_meta = result["meta"]
         added = len(self._prepend_models(self._fetched_models))
         self._refresh_models_js()
         detail = f"新增 {added} 个，已置顶" if added else "列表中已有全部模型"
@@ -657,9 +632,7 @@ class ProviderEditWebCard(ProviderForm):
     def _on_fetch_failed(self, reason: str = "") -> None:
         if self._disposed:
             return
-        from ....dependencies import model_discovery
-
-        self._fetch_meta = {"ts": model_discovery.now_ts_str(), "status": model_discovery.STATUS_UNREACHABLE}
+        self._fetch_meta = editor_settings.failed_fetch_status()
         detail = reason[:150] if reason else "请检查供应商配置后重试"
         self._section.call_js("__setStatus", "pe:fetch_result", f"获取失败，{detail}")
 

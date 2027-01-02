@@ -9,7 +9,7 @@ from typing import Callable, Dict, List, Optional
 from loguru import logger
 from PyQt5.QtCore import Qt, QTimer
 
-from ...dependencies import constants, engine_messages, model_metadata, provider_profiles
+from ...dependencies import engine_messages, model_metadata, provider_profiles
 from ...qt.info_bar import InfoBar, InfoBarPosition
 from ...utils import memory_governor
 from ...utils.appearance import get_icon
@@ -24,32 +24,6 @@ from .window_host import ConversationHost
 
 
 class ModelSelectionMixin(ConversationHost):
-    def _resolve_drifted_provider_config(self, old_info: dict) -> str:
-        """旧 config_id 消失时，按服务商身份在新配置里找回对应条目 id。
-
-        config_id 由 (API_URL, API_KEY) hash 生成，改 KEY 必换 id；密钥解锁后的
-        配置迁移、云同步重写条目同样会换 id，而窗口仍握着旧 id。直接走
-        「失效 → 回退列表第一项」会让用户看到模型被重置。这里用旧快照的
-        provider_name 做唯一匹配（同名多条时再用配置名 name 收窄）；多匹配
-        视为不明确，返回空串交给既有回退链。
-        """
-        if not old_info:
-            return ""
-        pname = str(old_info.get("provider_name", "") or "")
-        if not pname:
-            return ""
-        candidates = [
-            cid for cid, info in self._valid_configs.items() if str(info.get("provider_name", "") or "") == pname
-        ]
-        name = str(old_info.get("name", "") or "")
-        if name and len(candidates) > 1:
-            named = [cid for cid in candidates if str(self._valid_configs.get(cid, {}).get("name", "") or "") == name]
-            if named:
-                candidates = named
-        if len(candidates) != 1:
-            return ""
-        return candidates[0]
-
     def _resolve_service_provider(self, name: str) -> Optional[str]:
         from ...dependencies import model_selection
 
@@ -310,17 +284,9 @@ class ModelSelectionMixin(ConversationHost):
         供命令卡片枚举值模式显示当前模型描述。
         """
 
-        options = []
-        for config_id, config in self._valid_configs.items():
-            # 用 display_name 给用户看，避免 UUID 出现
-            display = config.get("display_name", config.get("provider_name", config_id))
-            models = self._get_model_list_for_provider(config_id)
-            provider = config.get("provider_name", "")
-            for model in models:
-                caps = model_metadata.get_model_capabilities(model, provider)
-                note = (caps.get("note", "") or "").strip()
-                options.append({"value": f"{display}:{model}", "description": note})
-        return sorted(options, key=lambda x: x["value"])
+        from ...dependencies import model_selection
+
+        return model_selection.frontend_model_options(self._valid_configs)
 
     def _get_selectable_agent_names(self) -> list:
         """可作为子智能体/智能体命令取用的 agent 选项列表（带描述）
@@ -469,31 +435,17 @@ class ModelSelectionMixin(ConversationHost):
         # 兜底：延迟构建未完成（800ms 未到 / P2 懒加载 pending / 构建失败）时
         # 立即构建内容，避免 _model_selector_card_content 为 None 崩溃
         self._ensure_model_selector_card_content()
-        from ...dependencies import selector_data
+        from ...dependencies import model_selection
 
-        # 启动早期实例配置仍在等待供应商，读取合并目录会在主线程等待插件扫描。
-        # 配置到达后 _load_model_configs 会主动刷新已打开的浮层。
-        loading = not self._valid_configs and bool(self.cfg.llm_saved_providers.value)
-        merged_provider_models = constants.get_merged_provider_models() if self._valid_configs else {}
-        provider_models_data, self._display_to_config_id, self._display_to_provider_name = (
-            selector_data.build_selector_provider_data(
-                self._valid_configs, self._current_provider_name, merged_provider_models
-            )
+        projection = model_selection.frontend_selector_projection(
+            self._valid_configs, self._current_provider_name,
+            has_saved=bool(self.cfg.llm_saved_providers.value),
         )
-        # display_name → provider_name 映射（model_selector 找 icon 用）与 rows 同源产出，口径一致
-
-        # 找当前选中服务商的 display_name（与 selector 同口径 or 链：display_name → provider_name → current 本身）
-        current_display = ""
-        if self._current_provider_name in self._valid_configs:
-            config = self._valid_configs[self._current_provider_name]
-            current_display = config.get("display_name") or config.get("provider_name") or self._current_provider_name
-
+        self._display_to_config_id = projection["aliases"]
+        self._display_to_provider_name = projection["providers"]
         self._model_selector_card_content.set_providers_data(
-            provider_models_data,
-            current_display,
-            self._current_model_name or "",
-            self._display_to_provider_name,
-            loading=loading,
+            projection["rows"], projection["current_display"], self._current_model_name or "",
+            projection["providers"], loading=projection["loading"],
         )
 
     # ──────────────────────────────────────────────
@@ -1447,63 +1399,15 @@ class ModelSelectionMixin(ConversationHost):
 
         self._valid_configs.update(model_selection.provider_configs(self.cfg.llm_saved_providers.value or {}))
 
-        # 恢复或设置当前选中的服务商和模型
-        # 优先级：窗口自身选择 > 全局默认 > 列表第一个
-        # 关键修复：多窗口场景下，不应让全局配置覆盖窗口自己的选择
-        if old_provider and old_provider in self._valid_configs and not force_global:
-            # 优先保持当前窗口已有的选择（多窗口独立）
-            self._current_provider_name = old_provider
-            # 模型名缺失时用该服务商当前配置补全（一次性）。否则窗口会长期
-            # 以空模型名运行，请求时回落到全局「模型名称」——其他标签页改
-            # 模型时，本窗口实际使用的模型跟着变（团队窗口串味路径）。
-            self._current_model_name = old_model or self._valid_configs.get(old_provider, {}).get("模型名称", "")
-        else:
-            # 当前选择无效：可能是服务商被删除，也可能是 config_id 漂移
-            # 已锚定的窗口不再跟随全局 SelectedModel（实时值 = 最近一次在任意
-            # 标签页选中的模型）；首次解析用建窗时刻快照；force_global（云端
-            # 同步）仍按实时全局，与既有语义一致。
-            if force_global:
-                saved_model = self.cfg.llm_selected_model.value
-            elif getattr(self, "_model_selection_anchored", False):
-                saved_model = ""
-            else:
-                saved_model = str(getattr(self, "_model_selection_anchor", ("", {}))[0] or "")
-            drifted = "" if force_global else self._resolve_drifted_provider_config(old_provider_info)
-            keep_old_selection = False
-            if old_provider and not force_global and not self._valid_configs:
-                # 配置视图尚未就绪（窗口初始化期收到其他标签页的配置广播）：
-                # 保留本窗口已确定的选择，绝不回退到全局 SelectedModel ——
-                # 那是「其他标签页最后使用的模型」，回退会把本窗口串成别人的
-                # 选择，且此后因 old_provider 恢复有效而永久固化。
-                self._current_provider_name = old_provider
-                self._current_model_name = old_model
-                keep_old_selection = True
-            elif drifted:
-                # id 漂移治愈：改 API_KEY（hash id 变）、密钥解锁后的配置迁移、云同步
-                # 重写条目都会换 id，但服务商还是同一个 → 跟随新 id 并保留原模型，
-                # 否则整窗回退到列表第一项（用户看到“模型被重置”）。
-                self._current_provider_name = drifted
-                logger.info(
-                    f"[_load_model_configs] config_id 漂移治愈: {old_provider!r} → {drifted!r}"
-                    f"（provider={old_provider_info.get('provider_name', '')!r}, model={old_model!r}）"
-                )
-            elif saved_model and saved_model in self._valid_configs:
-                self._current_provider_name = saved_model
-            else:
-                self._current_provider_name = provider_profiles.chat_fallback_candidate(self._valid_configs)
-
-            # 回退时从配置中获取默认模型名称
-            if keep_old_selection:
-                pass
-            elif self._current_provider_name:
-                if drifted:
-                    # 漂移治愈：保留用户原模型；旧模型名为空时用配置默认值
-                    self._current_model_name = old_model or self._valid_configs.get(drifted, {}).get("模型名称", "")
-                else:
-                    provider_config = self._valid_configs.get(self._current_provider_name, {})
-                    self._current_model_name = provider_config.get("模型名称", "")
-            else:
-                self._current_model_name = ""
+        self._current_provider_name, self._current_model_name, reason = model_selection.restore_frontend_selection(
+            self._valid_configs, old_provider, old_model, old_provider_info,
+            selected=self.cfg.llm_selected_model.value,
+            anchor=str(self.__dict__.get("_model_selection_anchor", ("", {}))[0] or ""),
+            anchored=self.__dict__.get("_model_selection_anchored", False),
+            force_global=force_global,
+        )
+        if reason == "identity-drift":
+            logger.info(f"[_load_model_configs] config_id 漂移治愈: {old_provider!r} → {self._current_provider_name!r}")
 
         # 诊断：重载改写选择的唯一出口。正常保留路径 old == new，只有回退/
         # 漂移治愈/全局跟随会变化；复发时据此定位是哪个窗口、哪条路径。

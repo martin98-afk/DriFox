@@ -1068,10 +1068,9 @@ def main(*, runtime, instance="Drifox"):
     # ── 模型刷新服务：退出前停表（后台线程为 daemon，不阻塞退出）──
     def _teardown_model_refresh():
         try:
-            from .dependencies import model_discovery
+            from .dependencies import model_refresh
 
-            if model_discovery.ModelRefreshService._instance is not None:
-                model_discovery.ModelRefreshService._instance.stop()
+            model_refresh(stop_if_started=True)
         except Exception:
             logger.warning("[M2] 退出时停止模型刷新服务失败", exc_info=True)
 

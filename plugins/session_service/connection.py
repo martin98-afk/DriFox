@@ -429,7 +429,7 @@ class SessionViews:
                 "activate_history", "is_session_pinned", "team_view_snapshot", "team_management_snapshot",
                 "workspace_team_scope", "create_session", "select", "session_todos", "sync_startup_workdir",
                 "apply_shared_project",
-                "start_team_navigation", "leave_team_navigation",
+                "start_team_navigation", "leave_team_navigation", "team_template_action",
             )
 
             def complete(reply):
@@ -613,7 +613,7 @@ class SessionViews:
         if name == "submit_startup_workdir":
             settled, *payload = args
             return self._request("command", token, "sync_startup_workdir", payload, kwargs, settled=settled)
-        if name in ("start_team_navigation", "leave_team_navigation"):
+        if name in ("start_team_navigation", "leave_team_navigation", "team_template_action"):
             settled, *payload = args
             return self._request("command", token, name, payload, kwargs, settled=settled)
         if name in ("submit_create_session", "submit_select_session"):

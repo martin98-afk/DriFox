@@ -289,6 +289,22 @@ class TestTeamCommands:
         for level in ("info", "warning", "error", "success"):
             monkeypatch.setattr(InfoBar, level, getattr(window.notice, level))
         monkeypatch.setattr(dependencies, "templates", window.templates)
+        from plugins.session_backend.services import team_templates
+        manager = window._get_team_manager.return_value
+        manager.is_team_member.return_value = True
+        manager.get_member_run_id.return_value = "run"
+        server = SimpleNamespace(get_current_session=lambda: SimpleNamespace(session_id="member"),
+                                 _ui_session_id="member", owns_session=lambda _: True, _ui_agent="worker")
+        monkeypatch.setattr(team_templates, "teams", lambda: manager)
+        monkeypatch.setattr(team_templates, "templates", window.templates)
+        def template_command(action, settled, sid="", name=""):
+            try:
+                result = team_templates.template_action(server, action, sid, name)
+            except Exception as error:
+                settled(None, error)
+            else:
+                settled(result, None)
+        window.backend.team_template_action.side_effect = template_command
         return window
 
     def test_handle_team_join_uses_info_bar_for_errors(self, host):
@@ -503,18 +519,25 @@ class TestMockedInit:
     def window(self, qapp, monkeypatch):
         from PyQt5.QtCore import QCoreApplication, QEvent
 
-        monkeypatch.setattr(window_registry, "window_instances", [])
+        # Do not hide already-live windows: the team manager uses the same
+        # registry to allocate unique window IDs. A session-scoped UI fixture
+        # may already own win_01 when this smoke test runs.
+        previous = tuple(window_registry.alive_window_instances())
         monkeypatch.setattr(OpenAIChatToolWindow, "_global_auto_update_checked", True)
         window = OpenAIChatToolWindow(MagicMock())
+        window._test_existing_windows = previous
         try:
             yield window
         finally:
             window.close()
             window.deleteLater()
             QCoreApplication.sendPostedEvents(window, QEvent.Type.DeferredDelete)
+            assert all(existing in window_registry.alive_window_instances() for existing in previous)
 
     def test_init_does_not_crash_with_full_mocks(self, window):
-        assert window_registry.alive_window_instances() == [window]
+        existing = window._test_existing_windows
+        assert window_registry.alive_window_instances() == [*existing, window]
+        assert all(previous._window_id != window._window_id for previous in existing)
         assert not window._is_destroyed
 
     def test_instances_list_is_a_class_variable(self):
