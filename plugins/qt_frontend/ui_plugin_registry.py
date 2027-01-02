@@ -6815,8 +6815,9 @@ class UIPluginRegistry:
         的 tab 集合没有变化（``_welcome_card_tabs_stale()`` 为假）时，不销毁
         整张卡 / 不重建 QWebEngineView——仅当当前 mode 属于变更插件时调用
         ``_rerender_welcome_card()`` 就地换 body（返回 False 则回退整卡重建）。
-        避免「一个插件热重载 → 其他欢迎卡片跟着整卡刷新」。tab 集合真的变了
-        （新增/移除 tab / label 变更）才走重建。
+        tab 集合/文案变了则先尝试 ``_sync_welcome_card_tabs()`` 就地重建 tab 栏
+        （不销毁卡片；插件热重载 unload 阶段的短暂缺席不再触发整卡闪烁），
+        仅当窗口不支持就地同步或同步失败才走 invalidate + 重建兜底。
 
         🛡️ DEBUG 日志（2026-08-23 bug fix）：原 except: pass 完全静默，
         invalidate 后重建链任何一环崩溃（QWebEngineView 初始化 / Settings 单例
@@ -6831,6 +6832,7 @@ class UIPluginRegistry:
         skipped_unchanged = 0
         invalidated = 0
         rerendered = 0
+        resynced = 0
         rescheduled = 0
         for mw in list(self._window_main_widgets.values()):
             try:
@@ -6889,6 +6891,18 @@ class UIPluginRegistry:
                         continue
                     # _rerender_welcome_card 返回 False（异常/无有效卡片）→ 回退整卡重建
                     stale = True
+                if stale:
+                    # tab 集合/文案变了：先尝试就地同步 tab 栏（不销毁整卡）。
+                    # 插件热重载/更新走 unload→install→load，unload 一卸载插件 tab
+                    # 就短暂缺席；直接 invalidate + 重建会让欢迎卡片肉眼闪一下。
+                    sync_tabs = getattr(mw, "_sync_welcome_card_tabs", None)
+                    if callable(sync_tabs):
+                        try:
+                            if bool(sync_tabs()):
+                                resynced += 1
+                                continue
+                        except Exception:
+                            pass
                 mw._invalidate_welcome_card()
                 invalidated += 1
                 if getattr(mw, "_displayed_session_id", None) is None:
@@ -6909,7 +6923,7 @@ class UIPluginRegistry:
             f"[UIPluginRegistry] _refresh_welcome_cards: total={total} "
             f"skipped_no_method={skipped_no_method} skipped_no_cache={skipped_no_cache} "
             f"skipped_unchanged={skipped_unchanged} invalidated={invalidated} "
-            f"rerendered={rerendered} rescheduled={rescheduled}"
+            f"rerendered={rerendered} resynced={resynced} rescheduled={rescheduled}"
         )
 
     def _remove_widget_from_container(self, window_id: str, card_id: str, widget) -> None:

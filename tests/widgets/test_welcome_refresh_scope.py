@@ -154,6 +154,66 @@ def test_rerender_failure_falls_back_to_invalidate(reg):
     mw._schedule_initial_welcome.assert_called_once_with()
 
 
+def test_changed_tabs_sync_in_place_without_invalidate(reg):
+    """tab 集合变化（热重载 unload 阶段）优先就地同步 tab 栏，不销毁整卡。"""
+    card = SimpleNamespace(_welcome_mode="token-usage")
+    mw = _window(card, stale=True)
+    mw._sync_welcome_card_tabs = Mock(return_value=True)
+    reg._window_main_widgets = {"w1": mw}
+
+    reg._refresh_welcome_cards({"token-usage"})
+
+    mw._sync_welcome_card_tabs.assert_called_once_with()
+    mw._invalidate_welcome_card.assert_not_called()
+    mw._schedule_initial_welcome.assert_not_called()
+
+
+class _FakeWelcomeWindow:
+    _rerender_welcome_card = WelcomeMixin._rerender_welcome_card
+    _sync_welcome_card_tabs = WelcomeMixin._sync_welcome_card_tabs
+    _welcome_card_tabs_stale = WelcomeMixin._welcome_card_tabs_stale
+
+    def __init__(self, card):
+        self._window_id = "w1"
+        self._welcome_card_cache = {"w1": card}
+
+    @staticmethod
+    def _initial_welcome_mode():
+        return "sessions"
+
+
+def test_sync_welcome_card_tabs_updates_label(reg, qtbot):
+    card = MessageCard("welcome", animate_entry=False)
+    qtbot.addWidget(card)
+    win = _FakeWelcomeWindow(card)
+    assert win._welcome_card_tabs_stale() is False
+
+    reg.register_welcome_tab(
+        plugin_name="token-usage",
+        mode_key="token-usage",
+        label="用量统计",
+        render_func=lambda ctx: "<div></div>",
+    )
+    assert win._welcome_card_tabs_stale() is True
+    assert win._sync_welcome_card_tabs() is True
+    assert card._welcome_tab_labels[-1] == "用量统计"
+    assert win._welcome_card_tabs_stale() is False
+
+
+def test_sync_welcome_card_tabs_falls_back_when_current_tab_unloaded(reg, qtbot):
+    card = MessageCard("welcome", animate_entry=False)
+    qtbot.addWidget(card)
+    win = _FakeWelcomeWindow(card)
+    card._welcome_mode = "token-usage"
+    reg._welcome_tabs.pop("token-usage", None)  # 模拟插件卸载摘掉 tab
+    assert win._welcome_card_tabs_stale() is True
+
+    assert win._sync_welcome_card_tabs() is True
+
+    assert card._welcome_tab_ids == ["sessions"]
+    assert card._welcome_mode == "sessions"
+
+
 def test_rerender_welcome_card_returns_bool(qtbot):
     """真实 _rerender_welcome_card：成功 True；set_welcome_mode 抛异常 False。"""
     card = MessageCard("welcome", animate_entry=False)

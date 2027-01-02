@@ -229,6 +229,8 @@ class TestWelcomeRefreshDebounce:
         mw._welcome_card_cache = {"w1": MagicMock()}
         mw._displayed_session_id = None
         mw._schedule_initial_welcome = MagicMock()
+        # MagicMock 会自动生成任意属性：显式声明「就地同步失败」→ 走 invalidate 兜底
+        mw._sync_welcome_card_tabs = MagicMock(return_value=False)
         reg._window_main_widgets = {"w1": mw}
 
         reg._refresh_welcome_cards()

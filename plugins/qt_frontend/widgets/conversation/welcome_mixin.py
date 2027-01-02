@@ -705,6 +705,43 @@ class WelcomeMixin(ConversationHost):
             logger.warning(f"[_rerender_welcome_card] re-render failed: {e}")
             return False
 
+    def _sync_welcome_card_tabs(self) -> bool:
+        """页签集合/文案变化时就地同步缓存欢迎卡片（不销毁整卡、不重建 QWebEngineView）
+
+        场景：插件热重载/安装更新走「unload → install → load」——unload 一卸载
+        插件 tab 就短暂缺席（或热重载改了 label），判定陈旧直接 invalidate 整卡
+        → 稍后重建，欢迎卡片肉眼闪一下。这里改为原地重建 tab 栏：
+        当前 mode 仍在 → 重渲染 body；当前 mode 的 tab 被卸载 → 切到初始/首个可用
+        mode。返回 False 表示无有效卡片 / 卡片不支持重建，调用方回退整卡失效。
+
+        Returns:
+            True = 已就地同步；False = 无卡片/失败，回退整卡重建。
+        """
+        card = self._welcome_card_cache.get(self._window_id)
+        if card is None or not MessageBatchMixin._qt_widget_alive(card):
+            return False
+        rebuild = getattr(card, "_rebuild_welcome_tab_buttons", None)
+        if not callable(rebuild):
+            return False
+        try:
+            mode = str(getattr(card, "_welcome_mode", "") or "")
+            rebuild(current_mode=mode or None)
+            ids = [str(k) for k in (getattr(card, "_welcome_tab_ids", None) or [])]
+            if mode and mode in ids:
+                return self._rerender_welcome_card()
+            # 当前 tab 被卸载：回退到初始 mode（仍注册）或首个可用 tab
+            try:
+                fallback = str(self._initial_welcome_mode() or "")
+            except Exception:
+                fallback = ""
+            if fallback not in ids:
+                fallback = ids[0] if ids else "sessions"
+            card.set_welcome_mode(fallback)
+            return True
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[_sync_welcome_card_tabs] sync failed: {e}")
+            return False
+
     def _invalidate_welcome_card(self):
         """显式失效欢迎卡片缓存（pop + delete widget）
 
