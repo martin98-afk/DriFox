@@ -26,8 +26,8 @@ from drifox_zero.sdk import (
     PrimaryPushButton,
     WebView,
     get_font_family_css,
-    install_fast_wheel,
     get_icon,
+    install_fast_wheel,
     is_light_theme,
     qcolor_from_token,
     scale_font_size,
@@ -195,8 +195,7 @@ _FAILED_STATUSES = frozenset({"error", "failed", "cancelled", "stalled", "timeou
 _FAILED_RESULT_PREFIXES = ("执行出错:", "执行失败:", "SubAgent execution error:")
 # 与主会话 chat_area_module.install_chat_scrolling 对齐：相邻两格重叠推进，首帧立即响应。
 _SESSION_WHEEL_SMOOTH_MS = 160
-_SESSION_STICK_BOTTOM_TOLERANCE_PX = 48
-_SESSION_STICK_RECENTRE_PX = 32
+_SESSION_STICK_RECOVER_PX = 32
 _LOG_EVENT_TYPES = frozenset(
     {"progress", "thinking", "ai_response", "tool_call", "tool_result", "tool_error", "finish"}
 )
@@ -321,12 +320,12 @@ class SubAgentSessionCard(BaseSettingsCard):
         # 懒创建：构造不建 WebView（隐藏互斥后硬释放，renderer 是进程级开销）
         self._web_view: Optional[WebView] = None
         self._message_card = None
-        # 贴底跟随状态：只由真实用户滚动输入改判，不靠固定距离容差猜测意图。
-        self._stick_to_bottom_follow = True
-        self._user_scroll_hold_until = 0.0
-        self._last_input_near_bottom = True
+        # 贴底跟随状态：只由「真实用户输入窗口内的 valueChanged」改判，程序置底不会改变它。
+        # away 状态机照搬主会话 scroll_follow_mixin，彻底防「被判离底后又误判回来拽底」。
+        self._away_from_bottom = False
+        self._dragging_bar = False
+        self._user_scroll_input_until = 0.0
         self._pending_follow_new_gen = 0
-        self._auto_scroll_handles: set = set()
 
         self._setup_ui()
         self._setup_session_scroll()
@@ -335,68 +334,75 @@ class SubAgentSessionCard(BaseSettingsCard):
     def chat_scroll_area(self):
         """暴露给内嵌 MessageCard / CodeWebViewer 定位外层滚动容器。
 
-        内嵌正文的宿主属性名固定找 ``_parent.chat_scroll_area``。不暴露此别名时，
-        发生在正文上的滚轮无法交给本卡已装接管器的滚动区，只能冒泡被 Qt 原始
-        ``wheelEvent`` 一格一格瞬移或落进 Servo 内层裁剪框。
+        内嵌正文的归属裁决固定沿 ``_parent.chat_scroll_area`` 找外层。不暴露此别名时，
+        正文上的滚轮无法交给本卡已装接管器的滚动区，只能冒泡被 Qt 原始 ``wheelEvent``
+        一格一格瞬移或落进 Servo 内层裁剪框。
         """
         return self.scroll_area
 
     def _setup_session_scroll(self) -> None:
         """把 SystemCardFrame 默认的瞬跳滚轮调整为主会话平滑曲线，并接上输入感知。"""
-        tuning = importlib.import_module(install_fast_wheel.__module__)
         area = self.scroll_area
         bar = area.verticalScrollBar()
-        install_fast_wheel(area)  # 幂等；确保 _FastWheelFilter 装在 viewport 上
+        tuning = self._scroll_tuning_module()
+        install_fast_wheel(area)  # 幂等；确保 _FastWheelFilter 装在外层 viewport 上
         flt = area.__dict__.get(getattr(tuning, "_INSTALLED_ATTR", "_drifox_fast_wheel_filter"), None)
         if flt is not None:
             flt._smooth_ms = _SESSION_WHEEL_SMOOTH_MS
             flt._immediate_frame = True
         hook = getattr(tuning, "set_wheel_input_hook", None)
         if callable(hook):
-            hook(area, self._on_wheel_input, with_event=True)
+            # 同时覆盖 viewport 过滤器路径与 viewer / MessageCard 转交 scroll_wheel_to 路径。
+            hook(area, self._mark_user_scroll_input)
         bar.actionTriggered.connect(self._on_scrollbar_action_triggered)
+        bar.sliderPressed.connect(self._on_slider_pressed)
+        bar.sliderReleased.connect(self._on_slider_released)
+        bar.valueChanged.connect(self._on_bar_value_changed)
 
-    def _on_wheel_input(self, event) -> None:
-        delta = event.pixelDelta().y() if not event.pixelDelta().isNull() else event.angleDelta().y()
-        if not delta:
-            return
-        self._note_user_scroll_intent(delta=delta, hold_ms=450)
+    def _mark_user_scroll_input(self) -> None:
+        """登记一次真实滚轮输入，为该窗口内发生的 valueChanged 盖上「用户意图」标记。"""
+        self._user_scroll_input_until = time.monotonic() + 0.6
 
-    def _on_scrollbar_action_triggered(self, action) -> None:
-        from PyQt5.QtWidgets import QAbstractSlider
+    def _on_slider_pressed(self) -> None:
+        self._dragging_bar = True
+        self._user_scroll_input_until = time.monotonic() + 0.6
 
-        # programatic setValue 不触发 actionTriggered，这里只收用户点轨道 / 翻页动作。
-        if action in (
-            QAbstractSlider.SliderSingleStepSub,
-            QAbstractSlider.SliderPageStepSub,
-            QAbstractSlider.SliderToMinimum,
-        ):
-            delta = 1
-        else:
-            delta = -1
-        self._note_user_scroll_intent(delta=delta, hold_ms=300)
+    def _on_slider_released(self) -> None:
+        self._dragging_bar = False
+        self._user_scroll_input_until = time.monotonic() + 0.6
+        self._on_bar_value_changed(self.scroll_area.verticalScrollBar().value())
 
-    def _note_user_scroll_intent(self, *, delta: float, hold_ms: int) -> None:
-        """按真实滚动方向（up = delta > 0）更新贴底跟随标志并刷新输入保护窗口。"""
-        self._user_scroll_hold_until = time.monotonic() + max(0, hold_ms) / 1000.0
-        bar = self.scroll_area.verticalScrollBar()
-        self._last_input_near_bottom = (bar.maximum() - bar.value()) <= _SESSION_STICK_BOTTOM_TOLERANCE_PX
-        if delta > 0:
-            # 上滚意图：正发生在底部容差内（正在从贴底起步离开），同样需要取消跟随。
-            self._stick_to_bottom_follow = False
-            self._invalidate_pending_follow_scroll()
-        elif self._last_input_near_bottom:
-            self._stick_to_bottom_follow = True
+    def _on_scrollbar_action_triggered(self, _action: int) -> None:
+        # 程序 setValue 不触发 actionTriggered，保留这条可覆盖键盘翻页 / 点滑槽等输入。
+        self._user_scroll_input_until = time.monotonic() + 0.6
+
+    def _on_bar_value_changed(self, value: int) -> None:
+        try:
+            recent_user_input = time.monotonic() < self._user_scroll_input_until or self._dragging_bar
+            # away 判据既看用户窗口内的落点，也在「程序滚底落底」时落底自愈（与老主会话一致）。
+            bar = self.scroll_area.verticalScrollBar()
+            if bar.maximum() - value <= _SESSION_STICK_RECOVER_PX:
+                self._away_from_bottom = False
+            elif recent_user_input:
+                self._away_from_bottom = True
+                self._invalidate_pending_follow_scroll()
+        except RuntimeError:
+            pass
 
     def _invalidate_pending_follow_scroll(self) -> None:
         self._pending_follow_new_gen += 1
 
-    def _wants_follow_bottom(self) -> bool:
-        if not self._stick_to_bottom_follow:
+    def _can_scroll_with_latest(self) -> bool:
+        """轮询更新完成后，是否允许把视口拉到底部。"""
+        if self._dragging_bar or self._away_from_bottom:
             return False
-        if time.monotonic() < self._user_scroll_hold_until and not self._last_input_near_bottom:
-            # 正在滚轮输入窗口内、且最近输入起点不在底部（例如下滚途中路过底部容差）→ 不抢动画
-            return False
+        try:
+            bar = self.scroll_area.verticalScrollBar()
+            # 即便标志尚未置 away（比如还没离开容差带），只要正处于用户滚轮推进中就不抢
+            if bar.value() < bar.maximum() and time.monotonic() < self._user_scroll_input_until:
+                return False
+        except RuntimeError:
+            pass
         return True
 
     def _setup_ui(self):
@@ -953,9 +959,9 @@ class SubAgentSessionCard(BaseSettingsCard):
 
     def _reset_session_scroll_on_load(self) -> None:
         """重新加载任务时取消旧滚轮余量与旧排队贴底，恢复到开头/新跟随态。"""
-        self._stick_to_bottom_follow = True
-        self._user_scroll_hold_until = 0.0
-        self._last_input_near_bottom = True
+        self._away_from_bottom = False
+        self._dragging_bar = False
+        self._user_scroll_input_until = 0.0
         self._invalidate_pending_follow_scroll()
         try:
             bar = self.scroll_area.verticalScrollBar()
@@ -992,9 +998,9 @@ class SubAgentSessionCard(BaseSettingsCard):
     def clear(self):
         """清除内容，停止轮询，释放 WebEngine 页面与临时文件"""
         self._stop_polling()
-        self._stick_to_bottom_follow = True
-        self._user_scroll_hold_until = 0.0
-        self._last_input_near_bottom = True
+        self._away_from_bottom = False
+        self._dragging_bar = False
+        self._user_scroll_input_until = 0.0
         self._invalidate_pending_follow_scroll()
         self._log_cursor = None
         self._task_id = ""
@@ -1132,7 +1138,7 @@ class SubAgentSessionCard(BaseSettingsCard):
                     self._render_logs()
                     if status not in _ACTIVE_STATUSES and not self._has_active_turn():
                         self._stop_polling()
-                    elif self._wants_follow_bottom():
+                    elif self._can_scroll_with_latest():
                         self._auto_scroll_latest()
                     return True
                 return False
@@ -1191,9 +1197,12 @@ class SubAgentSessionCard(BaseSettingsCard):
         # 更新摘要栏
         self._update_summary_bar()
 
-        # 只有仍处于贴底跟随（而非刚上滚浏览或仍在滚轮滑动窗口内）才自动贴底
-        if (has_new_logs or just_finished) and self._wants_follow_bottom() and near_bottom:
-            self._auto_scroll_latest()
+        # 是否贴底跟随统一由 _away_from_bottom（用户意图状态机）与输入窗口裁决，
+        # 不再叠加旧的固定 120px 几何容差（平滑过渡推进途中会瞬时远离终点，
+        # 导致转动中的常规跟随反而被取消）。
+        if has_new_logs or just_finished:
+            if self._can_scroll_with_latest():
+                self._auto_scroll_latest()
 
         # 如果任务完成，停止轮询
         if status not in _ACTIVE_STATUSES and not self._has_active_turn():
@@ -1211,7 +1220,7 @@ class SubAgentSessionCard(BaseSettingsCard):
         gen = self._pending_follow_new_gen
 
         def _scroll() -> None:
-            if gen != self._pending_follow_new_gen or not self._wants_follow_bottom():
+            if gen != self._pending_follow_new_gen or not self._can_scroll_with_latest():
                 return
             try:
                 bar = self.scroll_area.verticalScrollBar()

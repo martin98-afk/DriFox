@@ -787,39 +787,57 @@ def test_running_poll_does_not_yank_reader_who_scrolled_up(card, monkeypatch):
 
     bar.setValue(2000)
     scroll_wheel_to(area, _wheel_event(angle=120))  # 向上滚（angleDelta.y > 0）
-    assert card._stick_to_bottom_follow is False
-    user_pos = bar.value()
-    bar.setMaximum(2600)  # 期间上方正文长高把 maximum 推高
-    pending_cb()  # 执行那个 100ms 前已排队的贴底任务
-    assert bar.value() == user_pos
+    user_way_up = bar.value() - 150
+    bar.setValue(user_way_up)
+    pending_cb()  # 若延迟回调被作废，bar.value 不会被搬到 bar.maximum()
+    assert bar.value() == user_way_up
+    assert card._away_from_bottom is True
 
-    # 用户保持在阅读位置，连续两次轮询新日志均不推拽动
+    # 用户保持在阅读位置，连续两次轮询新日志均不推拽动（即便离底尚不足 120px）
     logs2 = [*new_logs, {"type": "ai_response", "content": "追加2"}]
     queued.clear()
     card._check_and_update(logs2, {"status": "running"}, "running")
-    # 位置离底 600px > 120 容差 → 本来就不该排贴底
     assert not queued
-    bar.setValue(bar.maximum() - 40)  # 即便位置还在 120px 容差带内，派生跟随标志 blocked 也不能排
+    bar.setValue(bar.maximum() - 40)
     card._check_and_update([*logs2, {"type": "ai_response", "content": "追加3"}], {"status": "running"}, "running")
     assert not queued
+    assert card._away_from_bottom is True
 
-    # 用户向下滚回底部附近 → 取消 _stick_to_bottom_follow=False 并恢复跟随
-    bar.setValue(bar.maximum() - 20)
-    scroll_wheel_to(area, _wheel_event(angle=-120))  # 向下滚（angleDelta.y < 0）
-    assert card._stick_to_bottom_follow is True
-    # hold 窗口内再发一次从底部向下滚的输入，模拟落底一格
-    bar.setValue(bar.maximum() - 10)
-    scroll_wheel_to(area, _wheel_event(angle=-120))
-    bar.setValue(bar.maximum() - 180)
+    # 等输入保护窗结束并主动滚回贴底，恢复跟随
+    card._user_scroll_input_until = 0.0
+    bar.setValue(bar.maximum())  # 真正落底（余量 ≤ 32px）→ 自动恢复 _away_from_bottom=False
+    assert card._away_from_bottom is False
+    bar.setMaximum(bar.maximum() + 120)
     queued.clear()
     card._check_and_update([*logs2, {"type": "ai_response", "content": "追加4"}], {"status": "running"}, "running")
-    if queued:
-        queued.pop(0)()
-        assert bar.value() == bar.maximum()
-    else:
-        # 近距离容差内本身也属于平底，不会连拽；手动调一次贴底任务须立即执行
-        card._auto_scroll_latest()
-        queued.pop(0)()
-        assert bar.value() == bar.maximum()
+    queued.pop(0)()
+    assert bar.value() == bar.maximum()
 
+    flt._stop_animation()
+
+
+def test_dragging_scrollbar_blocks_auto_follow_until_release(card, monkeypatch):
+    """拖动滚动条滑块期间即便仍记录在底部附近，也不能把滑块位置拽回 maximum。"""
+    from PyQt5.QtCore import QTimer
+    from plugins.qt_frontend.utils.scroll_tuning import _INSTALLED_ATTR
+
+    logs = [{"type": "ai_response", "content": "初始"}]
+    card.load("t-drag", "coder", logs, {"status": "running"}, None)
+    monkeypatch.setattr(card, "_sync_message_card", lambda: None)
+
+    queued = []
+    monkeypatch.setattr(QTimer, "singleShot", staticmethod(lambda ms, cb: queued.append(cb) if ms == 100 else None))
+
+    bar = card.scroll_area.verticalScrollBar()
+    flt = card.scroll_area.__dict__[_INSTALLED_ATTR]
+    flt._stop_animation()
+
+    bar.setRange(0, 3000)
+    bar.setValue(3000)
+    bar.sliderPressed.emit()
+    bar.setValue(2500)
+    # 即便调用方传入了 near_bottom=True，拖拽拦截优先级更高，也不得发起自动贴底
+    card._apply_update([*logs, {"type": "ai_response", "content": "运行中新输出"}], {"status": "running"}, "running", True)
+    assert not queued  # sliderPressed 后 away=True + dragging_bar=True 不排队
+    bar.sliderReleased.emit()
     flt._stop_animation()
