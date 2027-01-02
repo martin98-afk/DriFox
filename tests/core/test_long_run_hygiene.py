@@ -4,7 +4,7 @@
 三件各自可验：
 1. logging_setup.py 的 all.log / mem_diag.log 两路 sink 带 retention="7 days"
    （对齐分系统日志；目录总量判定线 ≤50MB，dev 基线 13.7MB）
-2. provider_setting_card._remove_provider 删除配置后调 UsageService.invalidate
+2. provider_setting_card._remove_provider 经后端删除命令调用 UsageService.invalidate
    （_active_plan_keys/_active_balance_keys 残留轮询退出）
 3. 能力管理热重载不访问未构造的 Hooks 和 MCP 控件
 """
@@ -46,19 +46,21 @@ def test_log_retention_judgement_line_comment():
 
 
 def test_remove_provider_invalidates_usage_service():
-    """条 2：删除路径 _remove_provider 必须调 invalidate（AST + 行为两路）"""
-    src = _read("plugins/qt_frontend/widgets/cards/settings/provider_setting_card.py")
-    tree = ast.parse(src)
-    method = None
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == "_remove_provider":
-            method = node
-            break
-    assert method is not None, "_remove_provider 未找到"
-    text = ast.unparse(method)
-    assert "provider_usage.invalidate" in text, (
-        "删除配置后必须失效 UsageService 活跃轮询 key（残留轮询）"
-    )
+    """条 2：删除命令必须从 Qt 经业务域触发 UsageService 的失效清理。"""
+    def method_calls(path, name):
+        tree = ast.parse(_read(path))
+        method = next((node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == name), None)
+        assert method is not None, f"{name} 未找到"
+        return {ast.unparse(node.func) for node in ast.walk(method) if isinstance(node, ast.Call)}
+
+    ui = method_calls("plugins/qt_frontend/widgets/cards/settings/provider_setting_card.py", "_remove_provider")
+    assert "editor_settings.remove_provider_v1" in ui
+    backend = method_calls("plugins/model_backend/core/modelmeta/editor_settings.py", "remove_provider_v1")
+    assert "removed_provider.cleanup_removed" in backend
+    cleanup = method_calls("plugins/foundation/services/provider_usage.py", "cleanup_removed")
+    assert "invalidate" in cleanup, "删除配置后必须失效 UsageService 活跃轮询 key（残留轮询）"
+    invalidate = method_calls("plugins/foundation/services/provider_usage.py", "invalidate")
+    assert "UsageService.get_instance().invalidate" in invalidate
 
 
 def test_usage_invalidate_clears_active_keys():

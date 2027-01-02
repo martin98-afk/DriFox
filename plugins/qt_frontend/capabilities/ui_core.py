@@ -1669,15 +1669,10 @@ def _plugin_entries(host: Any):
             「位置」聚合全部 UI 扩展点、布局服务挂载（如聊天区浮层/桌面覆盖）
             与显式 UI 命令。插件扩展用它补全没有标准入口的界面改造/UI 插件。
             """
-            from ..dependencies import plugin_catalog
+            from ..dependencies import ui_settings
             from ..plugin_places import collect_catalog
 
-            try:
-                pm = plugin_catalog
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"[plugin.entries] 插件清单不可用：{exc}")
-                pm = None
-            return collect_catalog(pm)
+            return collect_catalog(ui_settings)
 
         def _run_ui_command(name: str) -> bool:
             """执行插件显式登记的 UI 命令（如 /orion），用于无独立入口的界面改造插件。"""
@@ -1686,9 +1681,17 @@ def _plugin_entries(host: Any):
             try:
                 from ..ui_plugin_registry import UIPluginRegistry
 
-                owners = {item["name"] for item in catalog()["plugins"] if name in item["layout_commands"]}
-                spec = UIPluginRegistry.get_instance().get_ui_commands().get(name)
-                if not isinstance(spec, tuple) or len(spec) < 3 or spec[2] not in owners:
+                from ..dependencies import ui_settings
+                from ..plugin_places import collect_plugin_places
+
+                registry = UIPluginRegistry.get_instance()
+                spec = registry.get_ui_commands().get(name)
+                if not isinstance(spec, tuple) or len(spec) < 3:
+                    return False
+                places = collect_plugin_places(registry).get(spec[2], [])
+                if not ui_settings.layout_allowed_v1(spec[2], name, places):
+                    return False
+                if registry.get_ui_commands().get(name) is not spec:
                     return False
                 handler = spec[1]
                 if not callable(handler):
@@ -1714,10 +1717,10 @@ def _plugin_entries(host: Any):
         def icon_path(plugin_name: str) -> str:
             """插件当前主题图标路径（与 TabPanel 侧栏同源解析）"""
             try:
-                from ..dependencies import plugin_catalog
+                from ..dependencies import ui_settings
                 from ..qt.config import isDarkTheme
 
-                icon_config = plugin_catalog.icon_paths(plugin_name)
+                icon_config = ui_settings.icon_paths(plugin_name)
                 if not icon_config:
                     return ""
                 return str(icon_config.get("dark" if isDarkTheme() else "light") or "")

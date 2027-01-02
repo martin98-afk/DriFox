@@ -315,17 +315,22 @@ def test_startup_crash_banner_and_mute_button(qtbot, tmp_path, cfg):
     assert not any(b.isVisible() for b in parent.findChildren(InfoBar))
 
 
-def test_unsupported_options_and_cancel_are_not_saved(cfg, monkeypatch):
+def test_unsupported_options_and_cancel_are_not_saved(cfg, monkeypatch, qtbot):
     card = LLMSettingsCard.__new__(LLMSettingsCard)
+    from PyQt5.QtWidgets import QFrame
+    from plugins.foundation.utils import desktop_process
+
+    QFrame.__init__(card)
+    qtbot.addWidget(card)
     card.cfg = cfg
     card.commonWebSection = Mock()
     card.window = lambda: None
     monkeypatch.setattr(InfoBar, "error", Mock())
-    monkeypatch.setattr(llm_settings_card, "sys", SimpleNamespace(platform="unsupported"))
+    monkeypatch.setattr(desktop_process, "sys", SimpleNamespace(platform="unsupported"))
     for key in ("auto_start", "lock_screen_remote"):
         card._write_common_value(key, "true")
         card.commonWebSection.push_value.assert_called_with(key, False)
-    monkeypatch.setattr(llm_settings_card, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(desktop_process, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr("plugins.foundation.utils.startup_manager.get_registered_command", lambda: None)
     monkeypatch.setattr("plugins.foundation.utils.startup_manager.build_startup_command", lambda: "drifox")
     from plugins.foundation.utils.startup_manager import AutoStartCancelled
@@ -333,6 +338,7 @@ def test_unsupported_options_and_cancel_are_not_saved(cfg, monkeypatch):
     request = Mock(side_effect=AutoStartCancelled())
     monkeypatch.setattr("plugins.foundation.utils.startup_manager.request_auto_start_update", request)
     card._write_common_value("auto_start", "true")
+    qtbot.waitUntil(lambda: not desktop_process._login_pending.locked())
     request.assert_called_once_with(True)
     assert not cfg.auto_start.value
     card._on_lock_remote_toggled = Mock(side_effect=RuntimeError("power request failed"))
@@ -341,20 +347,27 @@ def test_unsupported_options_and_cancel_are_not_saved(cfg, monkeypatch):
     assert not cfg.file.exists()
     request.side_effect = None
     card._write_common_value("auto_start", "true")
+    qtbot.waitUntil(lambda: not desktop_process._login_pending.locked())
     assert not cfg.auto_start.value  # helper 返回但注册表没有变化
     monkeypatch.setattr("plugins.foundation.utils.startup_manager.get_registered_command", Mock(side_effect=[None, "drifox"]))
     card._write_common_value("auto_start", "true")
+    qtbot.waitUntil(lambda: not desktop_process._login_pending.locked())
     assert cfg.auto_start.value and json.loads(cfg.file.read_bytes())["General"]["AutoStart"]
 
 
 @pytest.mark.parametrize("platform", ["linux", "darwin"])
-def test_login_and_remote_round_trip_in_common_settings(cfg, tmp_path, monkeypatch, platform):
+def test_login_and_remote_round_trip_in_common_settings(cfg, tmp_path, monkeypatch, platform, qtbot):
     from pathlib import Path
 
     from plugins.foundation.utils import startup_manager as startup
     from plugins.integrations.system import lock_screen_remote
 
     card = LLMSettingsCard.__new__(LLMSettingsCard)
+    from PyQt5.QtWidgets import QFrame
+    from plugins.foundation.utils import desktop_process
+
+    QFrame.__init__(card)
+    qtbot.addWidget(card)
     card.cfg = cfg
     card.commonWebSection = Mock()
     card.window = lambda: None
@@ -370,6 +383,7 @@ def test_login_and_remote_round_trip_in_common_settings(cfg, tmp_path, monkeypat
     for enabled in (True, False):
         for key in ("auto_start", "lock_screen_remote"):
             card._write_common_value(key, str(enabled).lower())
+            qtbot.waitUntil(lambda: not desktop_process._login_pending.locked())
             assert card._common_values()[key] is enabled
         assert startup._login_path().exists() is enabled
         data = json.loads(cfg.file.read_bytes())
@@ -542,24 +556,31 @@ def test_workspace_change_and_reset_use_effective_path(monkeypatch, cfg, tmp_pat
     card = LLMSettingsCard.__new__(LLMSettingsCard)
     card.cfg = cfg
     card.window = lambda: None
-    chat = OpenAIChatToolWindow.__new__(OpenAIChatToolWindow)
-    chat.cfg = cfg
+    from pathlib import Path
+
+    from plugins.session_backend.services.clients import _activation_workspace
+
+    def effective_root():
+        return Path(card._common_values()["workspaces_dir"])
+
     select = Mock(return_value=str(tmp_path))
     monkeypatch.setattr(QFileDialog, "getExistingDirectory", select)
     monkeypatch.setattr(InfoBar, "success", Mock())
     monkeypatch.setenv("DRIFOX_DATA_DIR", str(tmp_path / "isolated"))
     card._pick_workspaces_dir()
     select.assert_not_called()
-    assert chat._default_workspaces_dir() == (tmp_path / "isolated" / "workspaces").resolve()
+    assert effective_root() == (tmp_path / "isolated" / "workspaces").resolve()
 
     monkeypatch.delenv("DRIFOX_DATA_DIR")
     monkeypatch.setattr("plugins.foundation.utils.app_state.set", Mock())
-    default = chat._default_workspaces_dir()
+    default = effective_root()
     card._pick_workspaces_dir()
-    assert chat._default_workspaces_dir() == tmp_path
-    assert card._common_values()["workspaces_dir"] == str(tmp_path)
+    assert effective_root() == tmp_path
+    backend = SimpleNamespace(memory_manager=None, current_project="other")
+    location, _, _ = _activation_workspace(backend, {"project": "demo"}, "")
+    assert Path(location) == tmp_path / "demo" and Path(location).is_dir()
     card._reset_workspaces_dir()
-    assert chat._default_workspaces_dir() == default
+    assert effective_root() == default
     assert json.loads(cfg.file.read_bytes())["General"]["DefaultWorkspacesDir"] == ""
 
 

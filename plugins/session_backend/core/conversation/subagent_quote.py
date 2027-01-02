@@ -203,7 +203,7 @@ def extract_quote_meta(msg: Any) -> Optional[Dict[str, Any]]:
     }
 
 
-def public_delivery(message: dict) -> dict | None:
+def public_delivery(message: dict, *, queued: bool = False) -> dict | None:
     """为实时通知和重连快照提供相同的回信数据，不转发模型指令或内部钩子。"""
     if message.get("_hook_event") not in QUOTE_HOOK_EVENTS and not message.get("_subagent_mail"):
         return None
@@ -213,9 +213,16 @@ def public_delivery(message: dict) -> dict | None:
     delivery_id = str(message.get("_delivery_id") or meta.get("event_id") or "")
     delivery = {"delivery_id": delivery_id, "mail": meta}
     envelope = message.get("_subagent_mail")
-    if isinstance(envelope, dict) and envelope.get("pending"):
+    if queued or (isinstance(envelope, dict) and envelope.get("pending")):
         delivery["pending"] = True
-    return delivery
+        placement = "pending"
+    elif meta.get("starts_reply"):
+        placement = "start"
+    elif meta.get("reply_group"):
+        placement = "group"
+    else:
+        placement = "inline"
+    return {**delivery, "version": 1, "placement": placement}
 
 
 def make_quote_projection(meta: Dict[str, Any], msg: Dict[str, Any]) -> Dict[str, Any]:

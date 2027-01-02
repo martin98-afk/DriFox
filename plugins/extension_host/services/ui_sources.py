@@ -6,6 +6,12 @@ from pathlib import Path
 from . import _manager
 
 
+def review_trial(**request):
+    from .studio import review_trial as review
+
+    return review(**request)
+
+
 def trial_files(project, name, version=""):
     from . import studio
 

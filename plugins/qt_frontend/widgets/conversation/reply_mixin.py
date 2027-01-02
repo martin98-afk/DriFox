@@ -87,6 +87,13 @@ def _submit_queue_entry(self, entry):
             settled(result)
 
 
+def _queue_view(entries, sid, *, message_id=None):
+    from ...dependencies import window_actions
+
+    positions = window_actions.queue_view_v1(entries, sid, message_id=message_id)["positions"]
+    return [entries[i] for i in positions]
+
+
 def _visible_queue_entry(window, msg_id):
     # 排队卡片的信号可能在切页后才送达，不能从后台会话取走条目再插到前台。
     sid = getattr(window, "_current_session_id", "") or ""
@@ -96,9 +103,10 @@ def _visible_queue_entry(window, msg_id):
         if not current or (sid and current != sid):
             return None
         sid = current
-    return next(
-        (e for e in window._pending_message_queue if e["id"] == msg_id and (e.get("session_id") or "") == sid), None
-    )
+    if not msg_id:
+        return None
+    matches = _queue_view(window._pending_message_queue, sid, message_id=msg_id)
+    return matches[0] if matches else None
 
 
 def resolve_busy_behavior(behavior: str, inverse: bool) -> str:
@@ -1800,7 +1808,7 @@ class ReplyMixin(ConversationHost):
             if manager is None:
                 return list(self._pending_message_queue)
             sid = getattr(manager.get_current_session(), "session_id", "")
-        return [e for e in self._pending_message_queue if str(e.get("session_id") or "") == sid]
+        return _queue_view(self._pending_message_queue, sid)
 
     def _refresh_queue_card(self):
         """按队列状态刷新排队卡片内容与显隐
@@ -1872,19 +1880,17 @@ class ReplyMixin(ConversationHost):
         if getattr(self, "_is_destroyed", False):
             return
         cur_sid = str(getattr(self, "_current_session_id", "") or "")
-        idx = next(
-            (i for i, e in enumerate(self._pending_message_queue) if str(e.get("session_id") or "") == cur_sid),
-            None,
-        )
-        if idx is None:
-            return
+        from ...dependencies import window_actions
         # 🛡️ 用 worker 真实状态判定（而非可能滞后的 _is_streaming）：worker 已退出时
         # 必须续发，否则排队消息永远等不到下一次调度
         if self._worker_actually_busy():
             return
-        entry = self._pending_message_queue.pop(idx)
-        self._refresh_queue_card()
-        self._continue_from_entry(entry)
+        taken = window_actions.take_draft_v1(
+            self._pending_message_queue, cur_sid, self._current_session_id, background=False
+        )
+        if taken:
+            self._refresh_queue_card()
+            self._continue_from_entry(taken["entry"])
 
     def _on_session_run_finished(self, sid: str, seq: int) -> None:
         """仅成功结束的请求可以续发。旧轮次、停止、确认错误和移除活动行均不续发。"""
@@ -1925,15 +1931,12 @@ class ReplyMixin(ConversationHost):
         if not sid or getattr(self, "_is_destroyed", False):
             return False
         current_sid = str(getattr(self, "_current_session_id", "") or "")
-        if sid == current_sid:
+        from ...dependencies import window_actions
+
+        taken = window_actions.take_draft_v1(self._pending_message_queue, sid, current_sid, background=True)
+        if not taken:
             return False
-        idx = next(
-            (i for i, e in enumerate(self._pending_message_queue) if str(e.get("session_id") or "") == sid),
-            None,
-        )
-        if idx is None:
-            return False
-        entry = self._pending_message_queue.pop(idx)
+        idx, entry = taken["index"], taken["entry"]
         if not current_sid:  # 未指定当前会话时，队列卡显示所有会话的条目。
             self._refresh_queue_card()
         text = str(entry.get("text") or "")
@@ -2185,9 +2188,9 @@ class ReplyMixin(ConversationHost):
     def _clear_pending_message_queue(self):
         """清空当前会话的排队消息（[并发] 其它会话的排队保留，由其后台上流结束续发）。"""
         cur_sid = str(getattr(self, "_current_session_id", "") or "")
-        self._pending_message_queue = [
-            e for e in self._pending_message_queue if str(e.get("session_id") or "") != cur_sid
-        ]
+        from ...dependencies import window_actions
+
+        window_actions.discard_drafts_v1(self._pending_message_queue, cur_sid)
         # 已撤回插话登记同为会话级内存态：旧会话登记残留会在跨会话同文本
         # + stash 迟到时序下误吞新会话本应回填的插话
         self._interject_withdrawn_texts = set()

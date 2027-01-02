@@ -1017,6 +1017,7 @@ class GlobalCardController:
         data = {} if server_data is None else {**server_data, "name": name}
         form = self._mcp_edit_popup = MCPEditCard(server_data=data, parent=shell)
         form.saved.connect(self._on_mcp_edit_saved)
+        form.saveFinished.connect(lambda event: self._finish_mcp_edit(form, event))
         form.closed.connect(self._on_mcp_edit_closed)
         form.modeChanged.connect(self._refresh_mcp_mode_buttons)
         shell.content_layout.addWidget(form)
@@ -1054,7 +1055,7 @@ class GlobalCardController:
 
     def _on_mcp_edit_saved(self, server_data: dict):
         """MCP 编辑保存回调（全局 PluginManager 落盘 + 刷新全局列表）"""
-        from ...dependencies import mcp_sources
+        from ...dependencies import mcp_settings
 
         form = self._mcp_edit_popup
         if form is None:
@@ -1065,17 +1066,27 @@ class GlobalCardController:
             form._show_error(field, "MCP 列表已关闭，请重新打开后保存")
             return
 
+        if not form.isEnabled():
+            return
+        form.setEnabled(False)
         try:
-            error = mcp_sources.save_editor(form._original_name, form._server_data.get("_source"), server_data)
-        except Exception as exc:
-            logger.warning(f"[GlobalCard] MCP 配置保存失败 ({type(exc).__name__})")
-            error = "未能保存 MCP 配置，请检查文件格式和写入权限"
+            mcp_settings.submit_editor_v1(
+                form._original_name, form._server_data.get("_source"), server_data, form.saveFinished.emit
+            )
+        except Exception:
+            self._finish_mcp_edit(form, {"error": "未能保存 MCP 配置，请检查文件格式和写入权限"})
+
+    def _finish_mcp_edit(self, form, event):
         if self._mcp_edit_popup is not form:
             return
-        if error:
-            form._show_error(field, error)
+        form.setEnabled(True)
+        if error := event["error"]:
+            form._show_error(form.jsonEdit if form._json_mode else form.nameEdit, error)
             return
         self._close_edit_card("mcp_edit")
+        mcp_card = getattr(self._ability_owner(), "mcpListCard", None)
+        if mcp_card is None:
+            return
         mcp_card._refresh()
         QTimer.singleShot(500, mcp_card.refresh_connections)
 

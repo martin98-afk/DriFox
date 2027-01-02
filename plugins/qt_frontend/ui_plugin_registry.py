@@ -6975,9 +6975,9 @@ class UIPluginRegistry:
 
         # 注入插件图标路径（供卡片在头部/标题等位置展示）
         try:
-            from .dependencies import plugin_catalog
+            from .dependencies import ui_settings
 
-            icon_info = plugin_catalog.icon_paths(card_info.plugin_name)
+            icon_info = ui_settings.icon_paths(card_info.plugin_name)
             if icon_info:
                 ctx["plugin_icon"] = icon_info
         except Exception:

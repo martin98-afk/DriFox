@@ -688,8 +688,7 @@ class _PluginDetailView(QWidget):
         self._search_cards = {}
         if entry.custom_cards:
             return self._build_custom_cards_page(entry)
-        schema = ui_settings.schema_for(entry.info.name)
-        if schema is None:
+        if not entry.has_schema:
             return _EmptyHint(
                 "此插件没有可配置项",
                 "插件可在 manifest 的 config_schema 里声明字段，宿主会自动生成配置表单。",
@@ -1221,13 +1220,29 @@ class PluginSettingsPage(QWidget):
             self._monitor_button.setFocus()
 
     def _retry_plugin(self, name: str) -> None:
-        from ....dependencies import ui_control
+        from PyQt5 import sip
 
-        try:
-            ui_control.retry_plugin(name)
-        except Exception as exc:
-            logger.warning(f"[PluginSettingsPage] 重试 {name} 失败: {exc}")
-        self.reload()
+        entry = next((row for row in self._entries if row.info.name == name), None)
+        if entry is None:
+            return
+        generation = entry.info.generation
+        pending = self.__dict__.setdefault("_pending_retries", set())
+        if generation in pending:
+            return
+        pending.add(generation)
+
+        def run():
+            try:
+                if not sip.isdeleted(self):
+                    ui_settings.retry_failed_v1(name, generation)
+            except Exception as exc:
+                logger.warning(f"[PluginSettingsPage] 重试 {name} 失败: {exc}")
+            finally:
+                pending.discard(generation)
+            if not sip.isdeleted(self):
+                self.reload()
+
+        QTimer.singleShot(0, run)
 
     def reload(self, force: bool = False, *, preferred_plugin: str = "") -> None:
         """重建条目与列表（插件装卸 / 热重载 / 设置页打开时调用）"""

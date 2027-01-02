@@ -64,6 +64,28 @@ def _public_state(row):
     }.get(getattr(state, "value", state), "")
 
 
+def _activity_item_v1(sid, row):
+    """活动栏快照和增量共用同一投影。空行表示移除，拒绝串会话或未知状态。"""
+    if type(sid) is not str or not sid:
+        return None
+    if row is None:
+        return {"version": 1, "session_id": sid, "removed": True}
+    row = _row(row)
+    if getattr(row, "session_id", None) != sid or not (indicator := _public_state(row)):
+        return None
+    return {
+        "version": 1,
+        "removed": False,
+        "session_id": sid,
+        "state": str(row.state),
+        "indicator": indicator,
+        "retain_unread": indicator in ("streaming", "question"),
+        "title": row.title if isinstance(getattr(row, "title", None), str) else "",
+        "project": row.project if isinstance(getattr(row, "project", None), str) else "",
+        "seq": row.seq if type(getattr(row, "seq", None)) is int else 0,
+    }
+
+
 def _public_states():
     return {
         row.session_id: state
@@ -171,6 +193,8 @@ def _close_activity(sid, discard, stop_visible):
 
 
 def activity(name):
+    if name == "item_v1":
+        return _activity_item_v1
     if name == "contains":
         return _contains_activity
     if name == "close_activity":
@@ -557,6 +581,7 @@ class SessionViews:
                 "apply_shared_project",
                 "start_team_navigation", "leave_team_navigation", "team_template_action",
                 "composer_history", "cleanup_subagent_history",
+                "team_inbox_v1", "team_activity_v1", "team_retry_v1",
             )
 
             def complete(reply):
@@ -716,6 +741,7 @@ class SessionViews:
             settled, sid = args
             return self._request("state", token, "is_session_pinned", (sid,), {}, settled=settled)
         async_reads = {
+            "query_team_inbox": "team_inbox_v1",
             "query_team_view": "team_view_snapshot",
             "query_team_management": "team_management_snapshot",
             "query_workspace_team_scope": "workspace_team_scope",
@@ -746,7 +772,8 @@ class SessionViews:
         if name == "submit_startup_workdir":
             settled, *payload = args
             return self._request("command", token, "sync_startup_workdir", payload, kwargs, settled=settled)
-        if name in ("start_team_navigation", "leave_team_navigation", "team_template_action"):
+        if name in ("start_team_navigation", "leave_team_navigation", "team_template_action",
+                    "team_activity_v1", "team_retry_v1"):
             settled, *payload = args
             return self._request("command", token, name, payload, kwargs, settled=settled)
         if name in ("submit_create_session", "submit_select_session"):

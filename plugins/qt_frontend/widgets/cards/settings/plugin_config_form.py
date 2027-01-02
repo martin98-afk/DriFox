@@ -149,7 +149,10 @@ _forms = WeakSet()
 def refresh_config_field(plugin, field, value):
     """同步已打开表单的单个控件，不重填其他编辑中的字段。"""
     for form in tuple(_forms):
-        if sip.isdeleted(form) or form._plugin_name != plugin or field not in form._form_fields:
+        if sip.isdeleted(form) or form._plugin_name != plugin:
+            continue
+        current = next((row for row in form._form_fields if row.key == field.key), None)
+        if not current or not ui_settings.matches_local_field(plugin, form._generation, current.revision, field):
             continue
         control = form._rows.get(field.key)
         if control is None or (field.type == "text" and control.isModified()):
@@ -185,9 +188,12 @@ class PluginConfigForm(QWidget):
         layout.setSpacing(0)  # 字段块间距由 _add_field_row 显式控制
         self._layout = layout
 
-        schema = ui_settings.schema_for(plugin_name)
-        self._form_schema = schema
-        self._form_fields = schema.form_fields if schema else []
+        from types import SimpleNamespace
+
+        description = ui_settings.form_description_v1(plugin_name) or {}
+        self._generation = description.get("generation")
+        self._title = description.get("title", "")
+        self._form_fields = [SimpleNamespace(**row) for row in description.get("fields", ())]
         for f in self._form_fields:
             self._build_field(f)
         self.echo()
@@ -303,9 +309,12 @@ class PluginConfigForm(QWidget):
             btn = PrimaryPushButton(f.placeholder or f.label, self)
             from .plugin_config_card import ToolActionDialog
 
-            btn.clicked.connect(
-                lambda: ToolActionDialog.open_for(self, self._plugin_name, f.label, f.action, config_card=self)
-            )
+            def open_action():
+                action = ui_settings.local_form_action(self._plugin_name, self._generation, f.key, f.revision)
+                if action is not None:
+                    ToolActionDialog.open_for(self, self._plugin_name, f.label, action, config_card=self)
+
+            btn.clicked.connect(open_action)
             self._add_field_row(f, btn)
         elif f.type == "textarea":
             edit = _PlainEdit(self)
@@ -400,10 +409,11 @@ class PluginConfigForm(QWidget):
 
     def echo(self) -> None:
         """整张表单共享当前配置快照，避免逐字段读盘和重复查找 schema。"""
-        schema = ui_settings.schema_for(self._plugin_name)
-        if not self._rows or schema is None or schema is not self._form_schema or schema.form_fields != self._form_fields:
+        if not self._rows:
             return
-        values = ui_settings.form_values(self._plugin_name, expected_schema=self._form_schema)
+        values = ui_settings.local_form_values_v1(
+            self._plugin_name, self._generation, [field.revision for field in self._form_fields]
+        )
         self._echoing = True
         try:
             for field in self._form_fields:
@@ -454,16 +464,17 @@ class PluginConfigForm(QWidget):
         elif target_field.type in ("select", "model"):
             value = control.currentData()
         elif target_field.type == "number":
-            value = str(control.value())
+            value = control.value()
         else:
             text = control.toPlainText() if target_field.type == "textarea" else control.text()
             # 先比较实际显示的原文。未编辑就失焦时，保留外部改动和原有空白。
             if text == self._echoed.get(key, ""):
                 return
-            value = text.strip()
-        saved, actual = ui_settings.save_form_field(
-            self._plugin_name, key, value, expected_field=target_field, expected_schema=self._form_schema,
+            value = text
+        response = ui_settings.save_local_control_v1(
+            self._plugin_name, self._generation, key, target_field.revision, value
         )
+        saved, actual = response["saved"], response["actual"]
         if not saved and actual is None:
             return
         # 包括开关在内，写入失败或环境变量覆盖时恢复实际生效值。
@@ -487,9 +498,7 @@ class PluginConfigForm(QWidget):
         kw = (keyword or "").strip().lower()
         if not kw:
             return True
-        schema = ui_settings.schema_for(self._plugin_name)
-        haystack = [self._plugin_name, schema.title if schema else ""]
-        if schema is not None:
-            for f in schema.form_fields:
-                haystack.extend((f.label, f.key, f.description, f.collapsed_group))
+        haystack = [self._plugin_name, self._title]
+        for f in self._form_fields:
+            haystack.extend((f.label, f.key, f.description, f.collapsed_group))
         return any(kw in str(text).lower() for text in haystack if text)

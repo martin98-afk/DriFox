@@ -9844,9 +9844,9 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         except Exception:
             pass
         try:
-            from ..dependencies import ui_control
+            from ..dependencies import desktop_runtime
 
-            ui_control.stop()
+            desktop_runtime.stop()
         except Exception:
             pass
         # ★ 关闭清理缺口（审计 #3 P1-1）：LSP 子进程 /

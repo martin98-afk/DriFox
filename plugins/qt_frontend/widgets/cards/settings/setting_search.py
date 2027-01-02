@@ -110,10 +110,7 @@ class SettingsIndex:
             if schema:
                 # 表单通常有大量同路径字段。共享路径前缀，只处理一次分组与插件名。
                 prefixes = {}
-                pipeline = []
                 for field in schema.form_fields:
-                    if isinstance(field.pipeline, dict):
-                        pipeline.append(field)
                     if field.key in custom_keys:
                         continue
                     group = field.collapsed_group
@@ -131,8 +128,10 @@ class SettingsIndex:
                     item = Setting("plugins", (*prefix, label_text), field.key, name, "", "config")
                     key = field.key.casefold()
                     self._entries.append((item, title, field.key if key == field.key else key, terms))
-                if pipeline and not getattr(info, "load_blocked", False):
-                    self._add_thresholds(name, label, pipeline)
+                for row in getattr(schema, "thresholds", ()):
+                    group = f"{label} · {row['group']}" if row["group"] else label
+                    path = ("模型与对话", "上下文", "预算触发", group, row["title"])
+                    self._add(Setting("context", path, f"{name}::{row['key']}"), rows=self._thresholds)
             if info.manifest.get("capabilities"):
                 self._add(Setting("plugins", (*base, "权限"), plugin=name, section="perms"))
             self._add(Setting("plugins", (*base, "关于"), plugin=name, section="about"))
@@ -154,26 +153,6 @@ class SettingsIndex:
             self._add(Setting(tab, path), info.plugin_name)
             for key, parts, keywords in _items(info):
                 self._add(Setting(tab, (*path, *parts), key), *keywords)
-
-    def _add_thresholds(self, name, label, fields):
-        from ....dependencies import plugin_catalog
-
-        try:
-            if not plugin_catalog.is_enabled(name):
-                return
-        except Exception:
-            return
-        # 与工作台一致：阈值统一按百分比展示，独立单位选择只在插件表单中出现。
-        units = {str(field.pipeline.get("unit_field") or "") for field in fields}
-        groups = {str(field.pipeline.get("group") or name) for field in fields}
-        for field in fields:
-            if field.pipeline.get("role") == "plain" and field.key in units:
-                continue
-            group = field.pipeline.get("group") or name
-            group_label = label if len(groups) == 1 else f"{label} · {group}"
-            path = ("模型与对话", "上下文", "预算触发", group_label)
-            item = Setting("context", (*path, field.label or field.key), f"{name}::{field.key}")
-            self._add(item, rows=self._thresholds)
 
     def _add(self, item, *aliases, rows=None):
         target = self._entries if rows is None else rows

@@ -83,11 +83,39 @@ def interrupt(expected, current, owns):
     return False
 
 
+def queue_view_v1(entries, sid, *, message_id=None):
+    """同步内存投影，只返回同一快照的位置，不复制正文、附件或配置。"""
+    positions = [
+        i for i, entry in enumerate(entries)
+        if (entry.get("session_id") or "") == sid
+        and (message_id is None or entry.get("id") == message_id)
+    ] if type(sid) is str else []
+    return {"version": 1, "session_id": sid, "positions": positions}
+
+
+def take_draft_v1(entries, sid, current, *, background):
+    """仅消费目标会话的未提交草稿。回执仍在途或失败待编辑时不越过或重发。"""
+    if not sid or background != (sid != current):
+        return None
+    positions = queue_view_v1(entries, sid)["positions"]
+    if not positions or any(entries[i].get("state") for i in positions):
+        return None
+    index = positions[0]
+    return {"version": 1, "index": index, "entry": entries.pop(index)}
+
+
+def discard_drafts_v1(entries, sid):
+    positions = queue_view_v1(entries, sid)["positions"]
+    for index in reversed(positions):
+        del entries[index]
+    return {"version": 1, "removed": len(positions)}
+
+
 def followup(sid, current, entries, *, streaming, running):
     """仅未交给服务的草稿才由前端继续。已经排队、失败待编辑、等待首条回执均不重发。"""
     if not sid:
         return ""
-    own = [entry for entry in entries if entry.get("session_id") == sid]
+    own = [entries[i] for i in queue_view_v1(entries, sid)["positions"]]
     if not own:
         return "notify" if current == sid and not streaming else ""
     if any(entry.get("state") for entry in own) or running(sid):
@@ -122,6 +150,9 @@ def busy_route(behavior, hook, request_id, *, worker_busy, submitting, running):
 
 def resolve(name):
     return {
+        "queue_view_v1": queue_view_v1,
+        "take_draft_v1": take_draft_v1,
+        "discard_drafts_v1": discard_drafts_v1,
         "busy_route": busy_route,
         "followup": followup, "finished": finished, "receipt": receipt,
         "subscribe": subscribe, "pending": pending, "dispatch": dispatch,

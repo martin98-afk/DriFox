@@ -26,7 +26,7 @@ from PyQt5.QtWidgets import QWidget
 
 from drifox_zero.capabilities import catalog
 from .loaders.webview_imports import bind_ui_webview_imports, compile_ui_entry
-from .dependencies import ui_control, ui_sources
+from .dependencies import ui_sources
 from .ui_plugin_registry import UIPluginRegistry
 from .dependencies import base_paths
 
@@ -892,7 +892,7 @@ class UITrial:
             )
 
         reviewed = details()
-        commit = ui_control.review_trial(
+        commit = ui_sources.review_trial(
             project=self.folder.name,
             name=self.plugin,
             version=revision.root.parent.name,

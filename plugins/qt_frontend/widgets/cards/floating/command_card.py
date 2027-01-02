@@ -34,7 +34,7 @@ from ....utils.scroll_tuning import install_fast_wheel
 from ....utils.theme_manager import is_light_theme
 from ....utils.theme_style import apply_theme_qss
 from ....utils.appearance import get_font_family_css, get_icon
-from ....dependencies import base_resources
+from ....dependencies import ui_settings
 from ..card_container import CardContainer
 from .command_skills import browse_skills, command_catalog, plugin_icon, skill_search_terms
 from .completion_panel import CompletionPanel
@@ -1632,10 +1632,10 @@ class CommandCard(CompletionPanel):
             cursor_pos: 光标位置（供自动检测 --model= 值选择模式用）
         """
         use_type = selected_type or self._current_selected_type or ""
-        skill = base_resources.get_skill_by_name(cmd_name) if use_type == "skill" else None
+        skill = ui_settings.skill_detail_v1(cmd_name, self._cache_workdir) if use_type == "skill" else None
         cmd = None if skill else command_parser.detail(cmd_name, use_type)
         if not cmd and not skill:
-            skill = base_resources.get_skill_by_name(cmd_name)
+            skill = ui_settings.skill_detail_v1(cmd_name, self._cache_workdir)
 
         if not cmd and not skill:
             return
@@ -1674,19 +1674,9 @@ class CommandCard(CompletionPanel):
         # ── 技能动态生成 --enable/--disable 参数（互斥） ──
         skill_params = None
         if skill:
-            from ....dependencies import base_settings
-
-            cfg = base_settings()
-            enabled_skills = cfg.llm_enabled_skills.value or []
-            is_enabled = skill.get("name") in enabled_skills
-            if is_enabled:
-                skill_params = [
-                    command_parser.CommandParameter(name="--disable", description="禁用技能（从系统提示词中移除）")
-                ]
-            else:
-                skill_params = [
-                    command_parser.CommandParameter(name="--enable", description="启用技能（添加到系统提示词）")
-                ]
+            option = skill["option"]
+            text = "禁用技能（从系统提示词中移除）" if option == "--disable" else "启用技能（添加到系统提示词）"
+            skill_params = [command_parser.CommandParameter(name=option, description=text)]
 
         has_params = bool(cmd and cmd.parameters) or bool(skill_params)
         self._detail_has_params = has_params
@@ -2281,8 +2271,7 @@ class CommandCard(CompletionPanel):
 
         commands = builtin_commands.command_directory()
 
-        skills = base_resources.get_local_skills(project_dir=_cur_wd or None)
-        self._all_items = command_catalog(commands, skills, UIPluginRegistry.get_instance())
+        self._all_items = command_catalog(commands, UIPluginRegistry.get_instance(), project_dir=_cur_wd)
 
         builtin_commands.label_catalog(self._all_items)
 

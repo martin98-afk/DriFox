@@ -5,6 +5,7 @@ from drifox_zero.application import link
 activity_api = link("service.context_service:activity_api")
 base_configuration = link("service.foundation:configuration")
 base_paths = link("service.foundation:paths")
+removed_provider = link("service.foundation:removed_provider")
 base_settings = link("service.foundation:settings")
 base_tokens = link("service.foundation:tokens")
 bind_imports = link("service.extension_host:bind_imports")

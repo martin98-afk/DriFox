@@ -349,7 +349,9 @@ def test_import_protects_local_archives_and_existing_files(ui_app, qtbot, tmp_pa
     for path in files:
         path.write_bytes(b"keep")
     monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *args: ([str(p) for p in files], ""))
-    monkeypatch.setattr(chat, "_default_workspaces_dir", lambda: tmp_path / "workspace")
+    from plugins.foundation.utils import app_paths
+
+    monkeypatch.setattr(app_paths, "get_default_workspaces_dir", lambda override="": tmp_path / "workspace")
     monkeypatch.setattr(
         chat.history_manager,
         "import_project_archive",

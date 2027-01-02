@@ -251,14 +251,17 @@ def test_load_history_session_keeps_temp_and_exits_temp_scope():
     assert calls == [("kick", "s0"), ("temp_scope", False)]
 
 
-def test_temp_scope_exit_keeps_dir_when_temp_sessions_kept(monkeypatch):
+def test_temp_scope_exit_keeps_dir_when_temp_sessions_kept(monkeypatch, tmp_path):
     """退出临时态时还有保留的临时会话 → 不删临时目录；没有保留才删。"""
-    import shutil
+    from pathlib import Path
+
+    from plugins.foundation.utils import temporary_pages
 
     import plugins.qt_frontend.main_widget as mw
 
-    removed = []
-    monkeypatch.setattr(shutil, "rmtree", lambda path, **kw: removed.append(path))
+    monkeypatch.setattr(temporary_pages.app_paths, "get_app_data_dir", lambda: tmp_path)
+    directory = Path(temporary_pages.open_page("win_kept_test"))
+    assert directory == tmp_path / "tmp-sessions" / "win_kept_test"
     widget = SimpleNamespace(
         _is_temp_scope=True,
         session_manager=SimpleNamespace(get_current_session=lambda: None),
@@ -269,15 +272,15 @@ def test_temp_scope_exit_keeps_dir_when_temp_sessions_kept(monkeypatch):
         _place_branch_widget=lambda: None,
         _refresh_project_branch_style=lambda: None,
         _sync_dialog_title=lambda: None,
-        _window_id="w1",
+        _window_id="win_kept_test",
     )
     mw.OpenAIChatToolWindow.set_temp_scope(widget, False)
-    assert removed == []
+    assert directory.is_dir()
 
     widget._is_temp_scope = True
     widget._temp_sessions = {}
     mw.OpenAIChatToolWindow.set_temp_scope(widget, False)
-    assert len(removed) == 1
+    assert not directory.exists()
 
 
 def test_temp_session_messages_never_released():

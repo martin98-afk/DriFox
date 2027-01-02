@@ -154,6 +154,7 @@ def test_busy_mail_waits_for_model_boundary_even_if_session_is_reopened():
     assert b.deliver_internal_message(body, event_id="e1", hook_event=hk, expected_session_id="s1", subagent_mail=mail)
     event = b._service.publish.call_args.args[2]["payload"]
     assert event["pending"]
+    assert event["version"] == 1 and event["placement"] == "pending"
     assert sess.messages[-1]["_subagent_mail"]["pending"]
     assert not any(m.get("_subagent_quote") for batch in group_messages_for_display(sess.messages) for m in batch)
     consumed = q.get_nowait()

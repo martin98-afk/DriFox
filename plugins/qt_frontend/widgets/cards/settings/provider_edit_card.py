@@ -13,7 +13,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from ....dependencies import constants, editor_settings, provider_catalog
+from ....dependencies import constants, editor_settings
 from ....qt.controls import BodyLabel, LineEdit, PrimaryPushButton
 from ....utils.appearance import get_font_family_css
 from ....utils.design_tokens import Colors, font_size_css
@@ -133,6 +133,7 @@ class ProviderEditCard(ProviderForm):
 
         # 连接配置区域
         # 服务商名称行
+        choices = editor_settings.provider_choices_v1()
         template_url = ""
         if self.is_new:
             name_row = QHBoxLayout()
@@ -144,7 +145,7 @@ class ProviderEditCard(ProviderForm):
             self.nameCombo = SearchableEditableComboBox()
             self._searchable_combos.append(self.nameCombo)
             self.nameCombo.setMaxVisibleItems(10)
-            for provider_name in provider_catalog.names():
+            for provider_name in choices["names"]:
                 icon = get_provider_icon(provider_name)
                 self.nameCombo.addItem(provider_name, icon=icon)
             self.nameCombo.setDisabled(False)
@@ -282,7 +283,7 @@ class ProviderEditCard(ProviderForm):
 
         # 能力类型行（仅自定义服务商可见；预置服务商的类型由插件 ProviderDef 锁定）。
         # 候选 = chat 内置 + 注册表动态收集（开放枚举：插件新声明的能力自动入列）
-        cap_types = ["chat"] + provider_catalog.capability_types()
+        cap_types = choices["capabilities"]
         cap_row = QHBoxLayout()
         cap_label = BodyLabel("能力类型:")
         cap_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)

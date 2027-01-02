@@ -2,7 +2,7 @@
 
 from loguru import logger
 
-from ....dependencies import editor_settings, provider_catalog
+from ....dependencies import editor_settings
 
 # 服务商列表分组顺序（首个命中判据即归该组）
 _GROUP_ORDER = ("OAuth", "Coding Plan", "本地", "API")
@@ -25,7 +25,7 @@ _CAPABILITY_LABELS = {
 def capability_sections_for_wall() -> list:
     """按注册表次序返回已声明的非聊天能力及其显示名。"""
     try:
-        types = provider_catalog.capability_types()
+        types = editor_settings.provider_choices_v1()["capabilities"][1:]
     except Exception as e:
         logger.warning(f"capability_sections_for_wall 异常，能力组降级为空: {e}")
         return []

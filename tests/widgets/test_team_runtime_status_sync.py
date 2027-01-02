@@ -56,7 +56,19 @@ def _make_stub(window_id):
     """
     from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
+    from plugins.session_backend.services.team_inbox import activity
+
+    worker = SimpleNamespace(
+        _ui_session_id=window_id,
+        owns_session=lambda sid: sid == window_id,
+        get_current_session=lambda: SimpleNamespace(session_id=window_id),
+    )
+
+    def submit(sid, run, state, done):
+        done(activity(worker, sid, run, state), None)
+
     stub = SimpleNamespace(
+        backend=SimpleNamespace(submit_team_activity=submit),
         _window_id=window_id,
         _ai_state="idle",
         ai_state_changed=MagicMock(),

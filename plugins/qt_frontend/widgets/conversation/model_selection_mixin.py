@@ -314,9 +314,9 @@ class ModelSelectionMixin(ConversationHost):
         供命令卡片枚举值模式显示当前插件描述。
         """
         try:
-            from ...dependencies import plugin_catalog
+            from ...dependencies import ui_settings
 
-            return plugin_catalog.command_options()
+            return ui_settings.command_options_v1()
         except Exception:
             return []
 
@@ -628,12 +628,7 @@ class ModelSelectionMixin(ConversationHost):
             # 启动早期配置晚于会话显示就绪：暂存待 _load_model_configs 补恢复
             self._pending_model_restore = (model_name, provider_hint, config_id)
             return
-        target = None
-        valid = self._valid_configs or {}
-        if config_id and config_id in valid and self._model_belongs_to_provider(model_name, config_id):
-            target = (config_id, model_name)
-        else:
-            target = self._resolve_history_model_target(model_name, provider_hint, config_id)
+        target = self._resolve_history_model_target(model_name, provider_hint, config_id)
         if not target:
             return
         if target == (self._current_provider_name, self._current_model_name):
@@ -643,54 +638,53 @@ class ModelSelectionMixin(ConversationHost):
         self._update_model_selector_btn()
         self._refresh_context_usage_indicator()
 
+    def _message_target(self, messages=None, *, clicked=None):
+        """Project identities only. No account fields or message bodies cross this query."""
+        def identities(items):
+            return [
+                {key: msg[key] for key in ("role", "model_name", "config_id", "provider_name") if key in msg}
+                for msg in items if isinstance(msg, dict) and msg.get("model_name")
+            ]
+
+        configs = {
+            cid: {key: info[key] for key in ("provider_name", "display_name", "模型名称", "模型列表") if key in info}
+            for cid, info in (self._valid_configs or {}).items()
+        }
+        aliases = _mw_attr(self, "_display_to_config_id", {})
+        # The common path needs neither a session lookup nor a full history projection.
+        tail = identities(messages[-8:]) if messages else []
+        result = model_selection.message_target_v1(configs, aliases, tail, clicked=clicked, partial=True)
+        if result["state"] != "need_history":
+            return result
+        manager = _mw_attr(self, "session_manager")
+        session = manager.get_current_session() if manager else None
+        active = getattr(session, "messages", None)
+        current = None
+        if clicked is not None:
+            messages = active
+            current = {"config_id": self._current_provider_name, "model_name": self._current_model_name}
+        meta = getattr(session, "metadata", None) if messages is active else None
+        saved = meta.get("model") if isinstance(meta, dict) else None
+        return model_selection.message_target_v1(
+            configs, aliases, identities(messages or []),
+            {key: saved.get(key) for key in ("config_id", "model_name")} if isinstance(saved, dict) else None,
+            clicked=clicked, current=current,
+        )
+
     def _follow_session_model(self, messages) -> None:
-        """加载历史会话后跟随该会话最后使用的模型。
-
-        来源：倒序扫 assistant 消息，取第一条带 model_name 的（与团队恢复
-        `_apply_model_selection_to_window` 同源口径）。解析到可用服务商配置
-        后切到该模型；解析不到（模型已被删除 / 服务商已移除）时保持当前
-        窗口选择不动。
-
-        只改窗口实例态，不走 `_on_model_selected_from_popup` —— 后者会
-        save=True 把全局默认模型也改成历史模型，污染新窗口的默认选择。
-
-        窗口初始化早期 `_valid_configs` 尚未加载（启动恢复会话早于延迟
-        1500ms 的 `_load_model_configs`），此时暂存待补，由
-        `_load_model_configs` 末尾补应用。
-        """
+        """Restore only the window selection. Never write the global default."""
         if not isinstance(messages, list) or not messages:
             return
-        model_name = ""
-        provider_hint = ""
-        config_id = ""
-        for msg in reversed(messages):
-            if not isinstance(msg, dict) or msg.get("role") != "assistant":
-                continue
-            if msg.get("model_name"):
-                model_name = str(msg["model_name"])
-                provider_hint = str(msg.get("provider_name") or "")
-                config_id = str(msg.get("config_id") or "")
-                break
-        if not model_name:
+        result = self._message_target(messages)
+        if result["state"] == "pending":
+            self._pending_model_restore = (result["model_name"], result["provider_name"], result["config_id"])
             return
-        if not self._valid_configs:
-            self._pending_model_restore = (model_name, provider_hint, config_id)
+        if result["state"] != "resolved":
             return
-        target = self._resolve_history_model_target(model_name, provider_hint, config_id)
-        if not target:
-            # 同模型名多供应商（历史消息缺 config_id）：按会话记录消歧，
-            # 不用窗口当前（此刻窗口可能还是上一个会话的模型）
-            target_cid = self._disambiguate_model_provider(
-                model_name, self._providers_for_model_name(model_name), allow_window_current=False
-            )
-            if target_cid:
-                target = (target_cid, model_name)
-        if not target:
-            return
+        target = result["config_id"], result["model_name"]
         if target == (self._current_provider_name, self._current_model_name):
-            return  # 已经是该模型，不重复刷新（余额/套餐/圆环刷新的副作用不必要）
+            return
         self._current_provider_name, self._current_model_name = target
-        # 已恢复会话的模型，后续延迟恢复以此为准。
         self._user_manually_selected_model = True
         self._update_model_selector_btn()
         self._refresh_context_usage_indicator()
@@ -786,55 +780,14 @@ class ModelSelectionMixin(ConversationHost):
 
         return model_selection.model_belongs(self._valid_configs, model_name, config_id)
 
-    def _providers_for_model_name(self, model_name: str) -> list:
-        """列出 _valid_configs 中模型归属成立的 config_id（「模型名称」或模型列表命中）。"""
-        return model_selection.matching_providers(self._valid_configs, model_name)
-
-    def _disambiguate_model_provider(
-        self, model_name: str, candidates: list, *, allow_window_current: bool = True
-    ) -> str:
-        """同模型名多供应商时按会话记录消歧（metadata → 历史消息）→ 窗口当前。
-
-        历史消息缺 config_id/provider_name 时，模型名可能命中多个供应商；优先
-        用该会话自己的模型选择/带 config_id 的历史消息，仍不唯一才用窗口当前
-        （切会话恢复时窗口还是上一个会话的选择，调用方传 allow_window_current=False）。
-        返回 config_id 或空串。
-        """
-        session = self.session_manager.get_current_session() if self.session_manager else None
-        meta = getattr(session, "metadata", None)
-        return model_selection.disambiguate(
-            self._valid_configs, getattr(self, "_display_to_config_id", {}), model_name, candidates,
-            meta.get("model") if isinstance(meta, dict) else None, getattr(session, "messages", None),
-            (self._current_provider_name, self._current_model_name) if allow_window_current else None,
-        )
-
     def _switch_to_message_model(self, model_name: str, config_id: str = "", provider_hint: str = "") -> bool:
-        """点击消息卡片模型标签：精确切回该消息使用的服务商与模型。
-
-        解析优先级（与 _resolve_history_model_target 同口径）：
-          1. config_id 直查 + 模型归属校验（防 config_id 对但模型已不在该服务商）
-          2. (provider_hint, model_name) 反查
-        解析不到返回 False（调用方负责提示），绝不退而切当前服务商。
-
-        返回 True 时已切到目标（走 _on_model_selected_from_popup，含全局默认保存）。
-        """
-        if not model_name:
+        result = self._message_target(
+            clicked={"model_name": model_name, "config_id": config_id, "provider_name": provider_hint}
+        )
+        if result["state"] != "resolved":
             return False
-        # 1) config_id 有效且模型归属成立 → 直切
-        if config_id and config_id in self._valid_configs and self._model_belongs_to_provider(model_name, config_id):
-            self._on_model_selected_from_popup(config_id, model_name)
-            return True
-        # 2) 反查（config_id 失效 / 归属不成立时，用 provider_hint + 模型名再试一次）
-        target = self._resolve_history_model_target(model_name, provider_hint, "")
-        if target and self._model_belongs_to_provider(model_name, target[0]):
-            self._on_model_selected_from_popup(target[0], model_name)
-            return True
-        # 3) 同模型名多供应商（历史消息缺 config_id/provider_hint）：按会话记录消歧
-        target_cid = self._disambiguate_model_provider(model_name, self._providers_for_model_name(model_name))
-        if target_cid:
-            self._on_model_selected_from_popup(target_cid, model_name)
-            return True
-        return False
+        self._on_model_selected_from_popup(result["config_id"], result["model_name"])
+        return True
 
     def _on_footer_model_label_clicked(self, model_name: str, config_id: str = "", provider_hint: str = ""):
         """用户点击消息卡片页脚的模型标签 — 精确切换回该消息的服务商和模型"""
@@ -1282,14 +1235,14 @@ class ModelSelectionMixin(ConversationHost):
 
         # perf: (#6a) provider 就绪门：未就绪时不再主线程硬等 ensure_loaded
         # （wait 60s 冻结风险），挂回调 + 5s 兜底双保险，就绪后补刷
-        from ...dependencies import provider_catalog
+        from ...dependencies import editor_settings
 
         if self._model_configs_force_pass:
             # perf: (#6a-fix) 补刷触发路径放行：fire/兜底已消费 pending，本次
             # 必须完整执行（异常路径 is_ready 恒 False，否则 re-pend 死循环）；
             # 用完即清，不影响后续普通调用（如手动选型）
             self._model_configs_force_pass = False
-        elif not self._model_configs_waiting_provider and not provider_catalog.is_ready():
+        elif not self._model_configs_waiting_provider and not editor_settings.provider_status_v1()["ready"]:
             self._model_configs_waiting_provider = True
             logger.debug("[_load_model_configs] provider 未就绪，挂回调补刷")
             QTimer.singleShot(5000, self._on_providers_ready)

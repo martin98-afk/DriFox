@@ -121,6 +121,7 @@
     "service.foundation:model_http",
     "service.foundation:paths",
     "service.foundation:perf_jsonl",
+    "service.foundation:removed_provider",
     "service.foundation:settings",
     "service.foundation:tokens",
     "service.hook_service:conversation_hooks",

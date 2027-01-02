@@ -109,6 +109,76 @@ def ui_entries(places_by_plugin):
     return {"plugins": items, "total": len(items)}
 
 
+def directory_v1(places_by_plugin, *, uncovered_by=None):
+    """Only UI owners supply registration facts. A mount cannot inject private payloads into the SDK."""
+    fields = ("kind", "key", "label", "title", "target", "place", "container")
+    places = {
+        owner: [
+            {key: row[key] for key in fields if isinstance(row.get(key), str)}
+            for row in rows
+            if isinstance(row, dict) and isinstance(row.get("kind"), str) and isinstance(row.get("key"), str)
+        ]
+        for owner, rows in places_by_plugin.items() if isinstance(owner, str)
+    }
+    result = ui_entries(places)
+    if uncovered_by is None:
+        return result
+    covered = set(uncovered_by)
+    items = [item for item in result["plugins"] if not item["system"] and item["name"] not in covered]
+    return {"plugins": items, "total": len(items)}
+
+
+def layout_allowed_v1(owner, command, places):
+    """Recheck the registered owner against the current installation at dispatch time."""
+    if not owner or not command:
+        return False
+    return any(
+        item["name"] == owner and command in item["layout_commands"]
+        for item in directory_v1({owner: places})["plugins"]
+    )
+
+
+def navigation_v1(*, search=False):
+    """Only searchable text and threshold destinations. Never send values, defaults or environment names."""
+    from .settings_ui import schema_for
+
+    pm = _manager()
+    rows = []
+    for entry in search_entries():
+        row = {"name": entry.name, "manifest": entry.manifest}
+        rows.append(row)
+        if not search:
+            continue
+        thresholds = []
+        schema = schema_for(entry.name)
+        if not schema:
+            continue
+        visible = schema.form_fields
+        row["schema"] = {
+            "plugin_name": entry.name,
+            "title": schema.title,
+            "form_fields": [
+                {"key": field.key, "label": field.label, "collapsed_group": field.collapsed_group}
+                for field in visible
+            ],
+        }
+        fields = [
+            field for field in visible
+            if isinstance(field.pipeline, dict) and field.type not in ("password", "link", "action") and not field.env
+        ]
+        if fields and not entry.load_blocked and pm.is_enabled(entry.name):
+            units = {field.pipeline.get("unit_field") for field in fields}
+            groups = {field.pipeline.get("group") or entry.name for field in fields}
+            for field in fields:
+                if field.pipeline.get("role") == "plain" and field.key in units:
+                    continue
+                group = field.pipeline.get("group") or entry.name
+                thresholds.append({"key": field.key, "title": field.label or field.key,
+                                   "group": group if len(groups) > 1 else ""})
+        row["thresholds"] = thresholds
+    return rows
+
+
 def icon_paths(name):
     info = _manager().get_plugin(name)
     paths = getattr(info, "icon_config", None) or {}

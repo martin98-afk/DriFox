@@ -130,10 +130,7 @@ class NewProjectDialog(MaskDialogBase):
         self._workspaces_only = False
         self._submitted: tuple[str, tuple[str, ...]] | None = None
         self._auto_name = None
-        original_key = str(project_name).strip().casefold()
-        self._existing = {
-            key for key in (str(name).strip().casefold() for name in existing_projects) if key and key != original_key
-        }
+        self._existing = [str(name) for name in existing_projects]
         self._paths = base_paths.normalize_workspace_paths(list(workspaces))
         self._initial_paths = self._paths.copy()
         self._build_ui()
@@ -476,13 +473,14 @@ class NewProjectDialog(MaskDialogBase):
         self._refresh_create_state()
 
     def _refresh_create_state(self):
-        name = self._name_edit.text().strip()
-        if name and name.casefold() in self._existing:
-            error = f"项目「{name}」已存在"
-        elif not self._paths and (name in {".", ".."} or "/" in name or "\\" in name or os.path.splitdrive(name)[0]):
-            error = "项目名请使用单个文件夹名称。要指定路径，请点「添加文件夹」。"
-        else:
-            error = ""
+        draft = base_paths.project_draft_v1(
+            self._name_edit.text(), self._original_name, self._existing, self._paths,
+            self._initial_paths, self._workspaces_only,
+        )
+        error = {
+            "duplicate": f"项目「{draft['name']}」已存在",
+            "invalid_name": "项目名请使用单个文件夹名称。要指定路径，请点「添加文件夹」。",
+        }.get(draft["error"], "")
         self._error_label.setText(error or "工具默认在主工作区运行，@ 可搜索所有工作区的文件。")
         if bool(error) != getattr(self, "_showing_error", None):
             self._showing_error = bool(error)
@@ -490,8 +488,7 @@ class NewProjectDialog(MaskDialogBase):
                 f"color: {Colors.ERROR if error else Colors.TEXT_MUTED}; background: transparent; "
                 f"{get_font_family_css()} {font_size_css(11)}"
             )
-        changed = not self._workspaces_only or (bool(self._paths) and self._paths != self._initial_paths)
-        self._create_btn.setEnabled(bool(name) and not error and changed)
+        self._create_btn.setEnabled(draft["can_submit"])
 
     def _pick_directory(self, current: str) -> str:
         start = os.path.dirname(current) if current else os.path.expanduser("~")

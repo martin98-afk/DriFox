@@ -509,11 +509,29 @@ class ToolPermissionController:
     #  智能体激活 / 恢复
     # ===================================================================
 
+    @staticmethod
+    def presets_v1():
+        from ..dependencies import agent_presets
+
+        return {"version": 1, "names": [name for name in agent_presets() if isinstance(name, str) and name]}
+
+    def apply_preset_v1(self, name):
+        """Resolve by name at selection time. No client-supplied policy or cross-window state."""
+        from ..dependencies import agent_presets
+
+        preset = agent_presets(name) if isinstance(name, str) and name else None
+        if not preset or preset["name"] != name:
+            return {"version": 1, "applied": False, "name": self.get_active_agent_name() or ""}
+        self.apply_agent(name, agent_tools=preset["tools"], agent_permission=preset["permission"], strict=True)
+        return {"version": 1, "applied": True, "name": name}
+
     def apply_agent(
         self,
         agent_name: str,
         agent_tools: Optional[Dict[str, bool]] = None,
         agent_permission: Optional[Dict[str, Any]] = None,
+        *,
+        strict: bool = False,
     ):
         """激活智能体命令:把 active_* 替换为 agent 的工具权限
 
@@ -531,6 +549,8 @@ class ToolPermissionController:
         try:
             resolver = permission_rules.PermissionResolver(agent_permission, {}, agent_tools)
         except Exception as e:
+            if strict:
+                raise
             logger.warning(f"[ToolPermission] 创建 resolver 失败: {e},agent 权限将被忽略")
             resolver = None
 
@@ -547,7 +567,11 @@ class ToolPermissionController:
                 try:
                     result = resolver.resolve(tool)
                 except Exception:
+                    if strict:
+                        raise
                     result = "allow"
+            if strict and result not in ("allow", "ask", "deny"):
+                raise ValueError("无效工具权限")
             if result == "allow":
                 new_toggles[tool] = True
             else:

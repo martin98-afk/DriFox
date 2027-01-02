@@ -317,11 +317,14 @@ def test_qt_only_declares_scoped_desktop_queries_and_actions():
     grants = set(json.loads(manifest.read_text(encoding="utf-8"))["capabilities"])
     assert grants.isdisjoint(
         {
+            "service.extension_host:ui_control",
+            "service.extension_host:ui_catalog",
             "service.extension_host:manager",
             "service.extension_host:host",
             "service.extension_host:host_service",
             "service.extension_host:plugin_config_registry",
             "service.model_service:provider_registry",
+            "service.model_service:provider_catalog",
             "service.context_service:context_policy_registry",
             "service.context_service:pipeline",
             "service.model_service:transport_registry",
@@ -345,12 +348,9 @@ def test_qt_only_declares_scoped_desktop_queries_and_actions():
         }
     )
     assert {
-        "service.extension_host:ui_catalog",
-        "service.extension_host:ui_control",
         "service.extension_host:component_switches",
         "service.extension_host:ui_settings",
-        "service.extension_host:mcp_sources",
-        "service.model_service:provider_catalog",
+        "service.tool_service:mcp_settings",
         "service.context_service:context_editor",
         "service.model_service:editor_settings",
         "service.foundation:desktop_process",

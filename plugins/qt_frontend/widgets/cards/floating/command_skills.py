@@ -8,70 +8,20 @@ from PyQt5.QtGui import QIcon
 from ....dependencies import ui_settings
 
 
-def _text(value):
-    return value.strip() if isinstance(value, str) else ""
-
-
-def _mapping(value):
-    return value if isinstance(value, dict) else {}
-
-
 @lru_cache(maxsize=128)
 def plugin_icon(path: str) -> QIcon:
     return QIcon(path)
 
 
-def _plugin_info(owner):
-    try:
-        return ui_settings.skill_display(owner)
-    except Exception:
-        # 插件卸载或目录服务尚未就绪，仍应允许按名称调用。
-        pass
-    return {"plugin_title": owner}, {}
-
-
-def command_catalog(commands, skills, registry):
-    """每个插件只取一次元数据。命令账本中的处理函数不进入候选缓存。"""
+def command_catalog(commands, registry, *, project_dir=None):
+    """Only UI command names and owner IDs leave the local registry."""
     plugin_icon.cache_clear()
-    plugins = {}
-
-    def lookup(owner):
-        if owner not in plugins:
-            plugins[owner] = _plugin_info(owner)
-        return plugins[owner]
-
-    names = registry.get_ui_command_names()
     specs = registry.get_ui_commands() if hasattr(registry, "get_ui_commands") else {}
-    for command in commands:
-        if command["type"] == "command" and command["name"] in names:
-            command["subtype"] = "ui_plugin"
-            spec = specs.get(command["name"])
-            if spec and spec[2]:
-                command.update(lookup(spec[2])[0])
-
-    items = list(commands)
-    for skill in skills:
-        name = skill["name"]
-        item = {"type": "skill", "name": name, "description": skill.get("description") or ""}
-        owner = skill.get("plugin_name")
-        options = {}
-        if owner:
-            info, menu = lookup(owner)
-            item.update(info)
-            item["plugin_name"] = owner
-            options = _mapping(_mapping(menu.get("items")).get(name))
-            if menu.get("group") is not False:
-                item["group_owner"] = owner
-            if category := _text(options.get("category")):
-                item["category"] = category
-        if title := _text(skill.get("display_name")) or _text(options.get("display_name")):
-            item["title"] = title
-        if brief := _text(skill.get("short_description")):
-            item["short_description"] = brief
-        if qualified := _text(skill.get("qualified_name")):
-            item["qualified_name"] = qualified
-        items.append(item)
-    return items
+    owners = {}
+    for name in registry.get_ui_command_names():
+        spec = specs.get(name)
+        owners[name] = spec[2] if spec else ""
+    return ui_settings.command_catalog_v1(commands, owners, project_dir)["rows"]
 
 
 def browse_skills(skills, expanded):

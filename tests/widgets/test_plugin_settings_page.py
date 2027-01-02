@@ -205,8 +205,6 @@ def test_hidden_plugin_match_can_be_revealed_without_retyping(env, qtbot):
 
 
 def test_runtime_filter_retry_and_reopen(env, qapp, monkeypatch):
-    from types import SimpleNamespace
-
     browser = env._plugins[0]
     status = {
         "enabled": True,
@@ -222,7 +220,7 @@ def test_runtime_filter_retry_and_reopen(env, qapp, monkeypatch):
         status.update(state="active", components={"ui": "active", "mcp": "active"}, issues={})
 
     monkeypatch.setattr(env, "runtime_snapshot", lambda n: status.copy() if n == browser.name else None, raising=False)
-    monkeypatch.setattr("plugins.qt_frontend.dependencies.ui_control", SimpleNamespace(retry_plugin=retry))
+    monkeypatch.setattr("plugins.extension_host.services.desktop_plugins.retry_plugin", retry)
     page = page_mod.PluginSettingsPage()
     page.reload()
     _pump(qapp)
@@ -236,6 +234,8 @@ def test_runtime_filter_retry_and_reopen(env, qapp, monkeypatch):
     assert "旧版" in text and "ValueError" in text
     button = next(b for b in about.findChildren(page_mod.PushButton) if b.text() == "重试加载")
     button.click()
+    button.click()
+    assert calls == []
     _pump(qapp)
     assert calls == [browser.name] and combo.currentText() == "运行异常 0"
     page.select_plugin(browser.name)

@@ -61,7 +61,7 @@ def resolve_entry_group(plugin_name: str, explicit_group: str, pm: Any, pinned: 
     不消费该标记时更新后的内置插件条目会从常驻区掉进自定义区。
     """
     try:
-        return pm.entry_group(plugin_name, explicit_group, plugin_name in pinned)
+        return pm.entry_group_v1(plugin_name, explicit_group, plugin_name in pinned)
     except Exception:
         return "system" if plugin_name in pinned or explicit_group == "system" else "custom"
 
@@ -135,9 +135,9 @@ def collect_sidebar_entries(pm: Any = None) -> Dict[str, Any]:
     from .ui_plugin_registry import UIPluginRegistry
 
     if pm is None:
-        from .dependencies import plugin_catalog
+        from .dependencies import ui_settings
 
-        pm = plugin_catalog
+        pm = ui_settings
     registry = UIPluginRegistry.get_instance()
     sidebar_items = registry.get_sidebar_items()
     cards = registry.get_floating_cards()

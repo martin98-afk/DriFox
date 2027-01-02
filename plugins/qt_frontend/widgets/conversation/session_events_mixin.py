@@ -283,8 +283,11 @@ class SessionEventsMixin(ConversationHost):
         )
         if not meta:
             return False
-        if payload.get("pending") or meta.get("starts_reply") or meta.get("reply_group"):
-            # 收信事件先于 run_started，不要把新来信粘在上一张已结束的卡尾。
+        if "placement" in payload:
+            if payload.get("version") != 1 or payload["placement"] != "inline":
+                return False
+        elif payload.get("pending") or meta.get("starts_reply") or meta.get("reply_group"):
+            # 兼容旧事件与历史消息。
             return False
         target = None
         # 优先投递给当前正在流式接收本轮输出的那张助手卡（或最新助手卡）
@@ -1275,6 +1278,33 @@ class SessionEventsMixin(ConversationHost):
         if getattr(self, "_is_destroyed", False) or self._is_streaming:
             return
         mid = _mw_team_member_id(self)
+        submit = getattr(self.backend, "submit_team_retry", None)
+        if mid and callable(submit):
+            if self.__dict__.get("_team_retry_pending"):
+                return
+            token = self._team_retry_pending = object()
+            run = self.__dict__.get("_team_run_id") or ""
+            card = self.__dict__.get("_current_assistant_card")
+
+            def done(receipt, error):
+                if self.__dict__.get("_team_retry_pending") is not token:
+                    return
+                self._team_retry_pending = None
+                if error or self.__dict__.get("_is_destroyed") or self._is_streaming:
+                    return
+                if mid != _mw_team_member_id(self) or run != (self.__dict__.get("_team_run_id") or ""):
+                    return
+                if self.__dict__.get("_current_assistant_card") is not card:
+                    return
+                if (isinstance(receipt, dict) and receipt.get("version") == 1
+                        and receipt.get("session_id") == mid and receipt.get("action") == "continue"):
+                    self._on_send_clicked(user_text="继续当前任务", preserve_input=True)
+
+            try:
+                submit(mid, run, done)
+            except (LookupError, RuntimeError, OSError) as error:
+                done(None, error)
+            return
         if mid and self.backend.retry_team_delivery(mid):
             return
         # preserve_input=True：不碰用户输入框/附件草稿，也不污染输入历史

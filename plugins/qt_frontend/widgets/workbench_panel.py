@@ -132,9 +132,9 @@ def _plugin_icon_uris(plugin_name: str) -> Tuple[bool, str, str, bool]:
     if not plugin_name:
         return False, "", "", False
     try:
-        from ..dependencies import plugin_catalog
+        from ..dependencies import ui_settings
 
-        cfg = plugin_catalog.icon_paths(plugin_name)
+        cfg = ui_settings.icon_paths(plugin_name)
     except Exception:
         cfg = {}
     light_path = cfg.get("light") or cfg.get("dark") or ""
@@ -162,10 +162,10 @@ def _plugin_icon_qicon(plugin_name: str) -> QIcon:
     if not plugin_name:
         return QIcon()
     try:
-        from ..dependencies import plugin_catalog
+        from ..dependencies import ui_settings
         from ..utils.theme_manager import theme_manager
 
-        cfg = plugin_catalog.icon_paths(plugin_name)
+        cfg = ui_settings.icon_paths(plugin_name)
         theme = "light" if theme_manager.is_light_theme() else "dark"
         path = cfg.get(theme) or cfg.get("light") or cfg.get("dark") or ""
         if not path:

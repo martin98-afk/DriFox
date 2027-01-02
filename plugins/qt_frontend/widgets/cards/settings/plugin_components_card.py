@@ -1092,8 +1092,8 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
     def _on_component_toggled(self, plugin_name: str, component: str, enabled: bool):
         try:
             pm = self._pm()
-            if not pm.submit_switch(
-                f"comp:{plugin_name}:{component}", enabled, components=self._components, defer=self._schedule_switch
+            if not pm.switch_v1(
+                f"comp:{plugin_name}:{component}", enabled, components=self._components, observe=self._switch_progress
             ):
                 return
             # 停用后该组件不再进 prompt，token 汇总要跟着变
@@ -1103,10 +1103,10 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             self._sig = self._signature()
             self._refresh_summary_text()
             # 组件整类开关后细项可用性会变。仅「关闭」方向在此同步重建——
-            # 此刻热重载（singleShot(0)）尚未执行，registry 里该插件工具还在，
+            # 此刻宿主重载尚未执行，registry 里该插件工具还在，
             # 枚举仍是全量。「开启」方向此刻 registry 还是空的（工具要等
             # 热重载才注册回来），同步重建只会得到空列表（用户看到的「开启
-            # 总项后列表不全」）；开启方向交给 _run_hot_reload 完成后按
+            # 总项后列表不全」）；开启方向交给 _switch_progress 完成后按
             # 各自的目标重建，届时枚举才正确。
             section = self._pool.get(plugin_name)
             if section is not None:
@@ -1124,8 +1124,9 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
     def _on_item_toggled(self, plugin_name: str, component: str, item_id: str, enabled: bool):
         """单个工具 / 智能体的开关"""
         try:
-            receipt = self._pm().submit_switch(
-                f"item:{plugin_name}:{component}:{item_id}", enabled, components=self._components, defer=self._schedule_switch
+            receipt = self._pm().switch_v1(
+                f"item:{plugin_name}:{component}:{item_id}", enabled,
+                components=self._components, observe=self._switch_progress,
             )
             if not receipt:
                 return
@@ -1141,38 +1142,15 @@ class PluginComponentsCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
         except Exception as e:
             logger.error(f"[PluginComponentsCard] 切换细项 {plugin_name}:{component}:{item_id} 失败: {e}")
 
-    def _schedule_switch(self, finish, receipt):
-        target = (receipt["plugin"], receipt["component"]) if receipt["rebuild"] else None
-        self._defer_hot_reload(finish, rebuild_items=target)
-
-    def _defer_hot_reload(self, fn, *args, rebuild_items=None):
-        """把热重载挪到下一轮事件循环
-
-        重载涉及写盘、模块导入与 registry 重建，同步做会卡住 SwitchButton
-        的动画；延后一轮让开关先渲染出按下状态，再显示等待光标。
-
-        Args:
-            rebuild_items: 重载后需要重建细项行的 (plugin_name, component)。
-                传 None 表示一行都不重建（只刷 token）——单个条目开关时用，
-                否则用户会看到整片开关闪一下。
-        """
-        # 同一轮事件里可能连续切换多个组件，回调各自保存目标。
-        QTimer.singleShot(0, lambda: self._run_hot_reload(fn, *args, rebuild_items=rebuild_items))
-
-    def _run_hot_reload(self, fn, *args, rebuild_items=None):
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            result = fn(*args) or {}
-            ok = any(bool(v) for v in result.values()) if isinstance(result, dict) else bool(result)
-            if not ok:
-                logger.warning(f"[PluginComponentsCard] {fn.__name__} 已保存，但热重载未执行（可能需重启生效）")
-        except Exception as e:
-            logger.error(f"[PluginComponentsCard] 热重载失败: {e}")
-        finally:
-            QApplication.restoreOverrideCursor()
-            invalidate_token_cache()
-            if not sip.isdeleted(self):
-                self._refresh_after_reload(rebuild_items)
+    def _switch_progress(self, receipt):
+        if receipt["state"] == "reloading":
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            return
+        QApplication.restoreOverrideCursor()
+        invalidate_token_cache()
+        if not sip.isdeleted(self):
+            target = (receipt["plugin"], receipt["component"]) if receipt["rebuild"] else None
+            self._refresh_after_reload(target)
 
     def _refresh_after_reload(self, rebuild_items=None):
         """热重载后按实际状态刷新：token 汇总 + （按需）细项行

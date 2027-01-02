@@ -43,15 +43,15 @@ def _qapp():
 
 
 def _make_mcp_card():
-    """构造最小可用的 _McpListBridge（MCP 逻辑桥，绕过重量级 QObject 构造）
-
-    使用 __new__ + 手动补属性，只保留被测方法用到的 Python 侧状态，
-    不触碰 Qt C++ 层（因此不会因未初始化 QObject 而崩溃）。
-    """
+    """初始化真实 QObject 以接收后台写入信号，跳过定时器及完整页面构造。"""
     from plugins.qt_frontend.widgets.cards.settings.llm_settings_card import _McpListBridge
 
+    from PyQt5.QtCore import QObject
+
     card = _McpListBridge.__new__(_McpListBridge)
-    # 信号用 mock 遮蔽（避免未初始化 QObject 上访问 pyqtSignal）
+    QObject.__init__(card)
+    card._modesDone.connect(card._on_modes_done)
+    # 单独观察是否发出了全量刷新信号。
     card.serversChanged = MagicMock()
     card._server_rows = {}
     card._pending_server_switches = {}
@@ -76,14 +76,15 @@ def _make_mcp_card():
 class TestSingleServerSwitch:
     """单个服务器开关路径不触发全量刷新"""
 
-    def test_debounced_switch_does_not_full_refresh(self):
+    def test_debounced_switch_does_not_full_refresh(self, qtbot):
         """开关单个服务器：不调用 _refresh，也不 emit serversChanged"""
         card = _make_mcp_card()
         card._pending_server_switches = {"srv1": (False, None)}
         card._get_pm().apply_modes.return_value = [("srv1", "disconnect")]
         card._get_servers.return_value = [{"name": "srv1", "enabled": True}]
 
-        card._do_debounced_switch()
+        with qtbot.waitSignal(card._modesDone):
+            card._do_debounced_switch()
 
         card._refresh.assert_not_called()
         card.serversChanged.emit.assert_not_called()
@@ -93,14 +94,15 @@ class TestSingleServerSwitch:
         # 自触发抑制标记已设置（带时间戳，3s 内有效），供热重载广播消费
         assert card._suppress_hot_reload_until > time.time()
 
-    def test_debounced_switch_enable_does_not_full_refresh(self):
+    def test_debounced_switch_enable_does_not_full_refresh(self, qtbot):
         """开启单个服务器：同样不触发全量刷新"""
         card = _make_mcp_card()
         card._pending_server_switches = {"srv1": (True, None)}
         card._get_pm().apply_modes.return_value = [("srv1", "connect")]
         card._get_servers.return_value = [{"name": "srv1", "enabled": True}]
 
-        card._do_debounced_switch()
+        with qtbot.waitSignal(card._modesDone):
+            card._do_debounced_switch()
 
         card._refresh.assert_not_called()
         card.serversChanged.emit.assert_not_called()

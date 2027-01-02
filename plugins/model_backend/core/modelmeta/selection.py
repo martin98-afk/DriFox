@@ -458,3 +458,45 @@ def disambiguate(configs, aliases, model_name, candidates, saved_model, messages
         if cur_cid in candidates:
             return cur_cid
     return ""
+
+
+def message_target_v1(configs, aliases, messages, saved_model=None, *, clicked=None, current=None, partial=False):
+    """Resolve a footer click or restore history without inheriting another window's choice.
+
+    Only identity fields are accepted from the view. A click may use the current
+    selection as final evidence. A restore may never use it, even if supplied.
+    """
+    source = clicked
+    if source is None:
+        source = next(
+            (m for m in reversed(messages) if isinstance(m, dict) and m.get("role") == "assistant"
+             and m.get("model_name")), None
+        )
+    none = {"version": 1, "state": "unresolved"}
+    if partial and source is None:
+        return {"version": 1, "state": "need_history"}
+    if not isinstance(source, dict) or not source.get("model_name"):
+        return none
+    model = str(source["model_name"])
+    hint = str(source.get("provider_name") or "")
+    cid = str(source.get("config_id") or "")
+    if not configs:
+        if clicked is not None:
+            return none
+        return {"version": 1, "state": "pending", "model_name": model, "provider_name": hint, "config_id": cid}
+    target = history_target(configs, model, hint, cid)
+    if target:
+        selected = target[0]
+    else:
+        candidates = matching_providers(configs, model)
+        if partial and len(candidates) > 1:
+            return {"version": 1, "state": "need_history"}
+        fallback = None
+        if clicked is not None and isinstance(current, dict):
+            fallback = current.get("config_id"), current.get("model_name")
+        selected = disambiguate(
+            configs, aliases, model, candidates, saved_model, messages, fallback
+        )
+    if not selected:
+        return none
+    return {"version": 1, "state": "resolved", "config_id": selected, "model_name": model}

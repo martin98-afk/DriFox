@@ -524,6 +524,14 @@ class Client:
             else:
                 store.clear_old_subagent_tasks(14)
             return True
+        if name == "team_activity_v1":
+            from .team_inbox import activity
+
+            return activity(backend, *args)
+        if name == "team_retry_v1":
+            from .team_inbox import retry
+
+            return retry(backend, *args)
         if name == "join_team_member":
             from .team_identity import join
 
@@ -1155,6 +1163,10 @@ class Client:
             sid, = args
             manager = teams()
             return (manager.get_member_run_id(sid) or "") if manager.is_team_member(sid) else None
+        if name == "team_inbox_v1":
+            from .team_inbox import inbox
+
+            return inbox(backend, *args)
         if name == "team_management_snapshot":
             from ..dependencies import team_delivery, teams, templates
 

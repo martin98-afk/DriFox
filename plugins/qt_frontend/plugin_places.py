@@ -337,7 +337,7 @@ def collect_plugin_places(registry: Any) -> Dict[str, List[Dict[str, Any]]]:
     return places
 
 
-def collect_catalog(pm: Any, registry: Any = None) -> Dict[str, Any]:
+def collect_catalog(pm: Any, registry: Any = None, *, uncovered_by=None) -> Dict[str, Any]:
     """界面插件及其界面位置清单（``plugin.entries.catalog`` 与侧栏计数共用）。
 
     只收录带可打开界面入口的插件，或声明了界面工坊布局服务的插件；纯工具、
@@ -352,7 +352,7 @@ def collect_catalog(pm: Any, registry: Any = None) -> Dict[str, Any]:
             registry = None
     if pm is not None:
         try:
-            return pm.ui_entries(collect_plugin_places(registry))
+            return pm.directory_v1(collect_plugin_places(registry), uncovered_by=uncovered_by)
         except Exception:
             pass
     return {"plugins": [], "total": 0}
@@ -364,10 +364,4 @@ def extra_hub_plugins(covered: Any, pm: Any, registry: Any = None) -> List[Dict[
     与 ``plugin-hub`` 页面 ``_payload`` 的补行规则一致（系统插件仍只按固定的
     标准入口出现），侧栏「插件扩展」徽标用同一清单计数。
     """
-    names = set(covered or ())
-    result: List[Dict[str, Any]] = []
-    for item in collect_catalog(pm, registry)["plugins"]:
-        if item.get("system") or item.get("name") in names:
-            continue
-        result.append(item)
-    return result
+    return collect_catalog(pm, registry, uncovered_by=list(covered or ()))["plugins"]

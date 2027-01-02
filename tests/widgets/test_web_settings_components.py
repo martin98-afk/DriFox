@@ -674,10 +674,13 @@ def test_item_toggle_enables_component_first(fake_pm):
     card.__dict__["toolsWebSection"] = section
     monkeypatch = pytest.MonkeyPatch()
     try:
-        monkeypatch.setattr(card, "_defer_plugin_hot_reload", lambda key, value: None)
+        from plugins.extension_host import dependencies as host_dependencies
+        queued = []
+        monkeypatch.setattr(host_dependencies, "dispatch", MagicMock(post=queued.append))
         card._write_component_value("tools", ("tools",), "item:p1:tools:tool_a", "true")
     finally:
         monkeypatch.undo()
+    assert len(queued) == 1
     pm.set_component_enabled.assert_any_call("p1", "tools", True)
     pm.set_item_enabled.assert_called_once_with("p1", "tools", "tool_a", True)
     section.push_value.assert_called_once_with("comp:p1:tools", True)

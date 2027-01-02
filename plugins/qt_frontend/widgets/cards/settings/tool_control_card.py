@@ -854,9 +854,7 @@ class ToolControlCardFrame(SystemCardFrame):
         # 占位项:默认显示"用户自定义"(无 agent 覆盖),作为动作入口
         self._template_combo.addItem("用户自定义", userData="")
         try:
-            from ....dependencies import agent_presets
-
-            agents = agent_presets()
+            agents = self._controller.presets_v1()["names"] if self._controller is not None else []
         except Exception:
             agents = []
         for name in agents:
@@ -875,23 +873,13 @@ class ToolControlCardFrame(SystemCardFrame):
         from ....qt.info_bar import InfoBar, InfoBarPosition
 
         try:
-            from ....dependencies import agent_presets
-
-            agent = agent_presets(name)
-            if agent is None:
-                # 占位/无效:复位下拉 + 隐藏恢复,不触发 apply
-                self._on_agent_changed("")
+            result = self._controller.apply_preset_v1(name)
+            if not result["applied"]:
+                self._on_agent_changed(result["name"])
                 return
-            self._controller.apply_agent(
-                agent["name"],
-                agent_tools=agent["tools"],
-                agent_permission=agent["permission"],
-            )
-            # apply_agent 已同步 emit activeAgentChanged → _on_agent_changed 会
-            # 把下拉当前项设为该 agent 并显示恢复;此处不再复位下拉。
             InfoBar.success(
                 title="",
-                content=f"已套用 {agent['name']} 预设",
+                content=f"已套用 {result['name']} 预设",
                 parent=self.window(),
                 duration=2000,
                 position=InfoBarPosition.BOTTOM,
@@ -905,8 +893,7 @@ class ToolControlCardFrame(SystemCardFrame):
                 duration=2500,
                 position=InfoBarPosition.BOTTOM,
             )
-            # 套用失败:复位下拉 + 隐藏恢复
-            self._on_agent_changed("")
+            self._on_agent_changed(self._controller.get_active_agent_name() or "")
 
     def set_toggles(self, toggles: dict):
         """兼容旧 API:仅用于初始化占位,实际数据来自 controller"""

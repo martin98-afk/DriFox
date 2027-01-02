@@ -307,6 +307,19 @@ class ProviderRegistry:
 
     # perf: (#6a) ── 就绪回调（消费方挂回调代替硬等）──
 
+    def editor_choices_v1(self) -> dict:
+        """Read one in-memory generation. Never join a cold loader on the UI thread."""
+        with self._lock:
+            names = sorted(self._providers)
+            kinds = {str(p.capability_type or "chat").strip() for p in self._providers.values()}
+            ready = self._warmup_done
+        return {
+            "version": 1,
+            "ready": ready,
+            "names": names,
+            "capabilities": ["chat", *sorted(kinds - {"", "chat"})],
+        }
+
     def is_ready(self) -> bool:
         """provider 插件是否已完成有效加载（锁内读，线程安全）"""
         with self._lock:

@@ -164,7 +164,9 @@ def test_command_catalog(qapp, qtbot, monkeypatch):
         for i in range(count):
             manager.register(f"entry-{i}", kind, description="查询历史")
     monkeypatch.setattr(CommandManager, "_instance", manager)
-    monkeypatch.setattr(cards, "base_resources", SimpleNamespace(get_local_skills=lambda **kw: skills))
+    from plugins.extension_host.services import skill_catalog
+
+    monkeypatch.setattr(skill_catalog, "base_resources", SimpleNamespace(get_local_skills=lambda **kw: skills))
     monkeypatch.setattr(cards, "get_pinned_keys", set)
     registry = SimpleNamespace(get_ui_commands_version=lambda: 1, get_ui_command_names=lambda: names)
     monkeypatch.setattr(cards, "UIPluginRegistry", SimpleNamespace(get_instance=lambda: registry))

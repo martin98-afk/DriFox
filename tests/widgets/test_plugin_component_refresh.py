@@ -59,8 +59,16 @@ def test_each_queued_toggle_refreshes_its_own_section(catalog, qtbot, monkeypatc
     updates = []
     monkeypatch.setattr(card, "_refresh_after_reload", updates.append)
     targets = [("alpha", "tools"), ("beta", "tools"), None]
-    for target in targets:
-        card._defer_hot_reload(lambda: True, rebuild_items=target)
+    switches = catalog.switches
+    switches.set_component_enabled = lambda name, comp, enabled: catalog.disabled.add(f"{name}:{comp}")
+    switches.set_item_enabled = lambda name, comp, item, enabled: catalog.disabled.add(f"{name}:{comp}:{item}")
+    switches.is_item_enabled = lambda name, comp, item: f"{name}:{comp}:{item}" not in catalog.disabled
+    monkeypatch.setattr(desktop_plugins, "on_plugin_component_toggled", lambda *_: {"tools": True})
+    monkeypatch.setattr(desktop_plugins, "on_plugin_item_toggled", lambda *_: {"tools": True})
+    for target in targets[:2]:
+        card._on_component_toggled(*target, False)
+    card._on_item_toggled("alpha", "tools", "first", False)
+    assert not updates
     qtbot.waitUntil(lambda: len(updates) == len(targets))
     assert updates == targets
 

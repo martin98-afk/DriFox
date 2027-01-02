@@ -488,6 +488,15 @@ class SessionClient(QObject):
         options = {"confirmed_roles": confirmed_roles, "model": model} if action == "load" else {}
         return self._transport.command(self._key, "team_template_action", settled, action, sid, name, **options)
 
+    def query_team_inbox(self, sid, settled):
+        return self._transport.command(self._key, "query_team_inbox", settled, sid)
+
+    def submit_team_activity(self, sid, run_id, state, settled):
+        return self._transport.command(self._key, "team_activity_v1", settled, sid, run_id, state)
+
+    def submit_team_retry(self, sid, run_id, settled):
+        return self._transport.command(self._key, "team_retry_v1", settled, sid, run_id)
+
     def query_team_management(self, sid, settled):
         return self._transport.command(self._key, "query_team_management", settled, sid)
     def activate_history_async(self, sid, *, expected_session_id, navigation, ticket, settled, dirty=False, pinned=False, workdir_hint=None, temporary_target=False):

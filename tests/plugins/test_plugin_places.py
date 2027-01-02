@@ -208,9 +208,9 @@ def test_extra_hub_plugins_only_user_plugins_without_entry(places_env):
     from plugins.qt_frontend.plugin_places import extra_hub_plugins
 
     _reg, pm, _called = places_env
-    from plugins.qt_frontend.dependencies import plugin_catalog
+    from plugins.qt_frontend.dependencies import ui_settings
 
-    extra = extra_hub_plugins({"panel-plugin"}, plugin_catalog)
+    extra = extra_hub_plugins({"panel-plugin"}, ui_settings)
     assert {item["name"] for item in extra} == {"event-deck", "stopped-plugin", "pinball"}
 
 
@@ -250,15 +250,44 @@ def test_layout_mounts_cannot_supply_command_ownership(fresh_registry, monkeypat
 
 
 def test_directory_projections_do_not_share_private_manifest(places_env):
-    from plugins.qt_frontend.dependencies import plugin_catalog
+    from plugins.qt_frontend.dependencies import ui_settings
 
     _, manager, _ = places_env
     info = manager.items[0]
     info.plugin_type, info.overridden_by = "user", ""
     info.manifest["config"] = {"internal": True}
     info.manifest["private"] = "hidden"
-    metadata = plugin_catalog.edit_metadata(info.name)
+    metadata = ui_settings.edit_metadata_v1(info.name)
     assert metadata["editable"] and metadata["location"] == ""
     assert not {"config", "private"}.intersection(metadata["manifest"])
     metadata["manifest"]["display_name"].clear()
     assert info.manifest["display_name"]["zh"] == "星际观测站"
+
+
+def test_directory_v1_copies_only_public_mount_fields(places_env):
+    import json
+    from plugins.qt_frontend.dependencies import ui_settings
+
+    row = {"kind": "layout", "key": "x", "title": "demo", "handler": object(), "internal": "hidden"}
+    data = ui_settings.directory_v1({"event-deck": [row]})
+    assert "hidden" not in json.dumps(data)
+    row["title"] = "changed"
+    assert next(item for item in data["plugins"] if item["name"] == "event-deck")["places"][0]["title"] == "demo"
+
+
+def test_navigation_v1_threshold_visibility(places_env, monkeypatch):
+    from types import SimpleNamespace
+    from plugins.qt_frontend.dependencies import ui_settings
+    from plugins.extension_host.services import settings_ui
+
+    _, pm, _ = places_env
+    monkeypatch.setattr(pm, "is_initialized", lambda: True, raising=False)
+
+    def field(key, kind="number", env=""):
+        return SimpleNamespace(key=key, type=kind, env=env, label=key, collapsed_group="", pipeline={"role": "plain", "unit_field": "unit"})
+
+    schema = SimpleNamespace(title="test", form_fields=[field("value"), field("unit"), field("secret", "password"), field("x", env="X")])
+    monkeypatch.setattr(settings_ui, "schema_for", lambda name: schema)
+    rows = {r["name"]: r["thresholds"] for r in ui_settings.navigation_v1(search=True)}
+    assert rows["event-deck"] == [{"key": "value", "title": "value", "group": ""}]
+    assert rows["stopped-plugin"] == []

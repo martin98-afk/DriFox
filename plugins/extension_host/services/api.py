@@ -56,7 +56,11 @@ def register(services):
     publish_module(
         "ui_settings",
         ".settings_ui",
-        "discover_skills", "hooks_file", "save_server_key",
+        "form_description_v1", "local_form_values_v1", "local_form_action", "save_local_control_v1",
+        "matches_local_field",
+        "retry_failed_v1", "search_versions_v1",
+        "directory_v1", "layout_allowed_v1", "navigation_v1", "entry_group_v1", "command_options_v1", "edit_metadata_v1",
+        "discover_skills", "command_catalog_v1", "skill_detail_v1", "hooks_file", "save_server_key",
         "schema_for", "schemas", "config_status", "form_values", "save_form_field",
         "public_value", "save_public_fields", "pipeline_groups", "pipeline_values", "save_pipeline_fields",
         "plugin_label", "manifest_label", "skill_display", "catalogue", "icon_paths",
@@ -67,7 +71,7 @@ def register(services):
         "component_switches",
         ".desktop_plugins",
         "component_entries",
-        "visible_component_items",
+        "visible_component_items", "switch_rows_v1",
         "declared_context_items",
         "component_item_hits",
         "supports_items",
@@ -77,7 +81,7 @@ def register(services):
         "is_component_enabled",
         "is_item_enabled",
         "item_filter",
-        "submit_switch",
+        "switch_v1",
         "component_state",
         "context_labels",
         "missing_context_modules",
@@ -190,7 +194,10 @@ def register(services):
     publish_module(
         "tool_preflight", "..loaders.tool_preflight", "take_child_code", "take_code", "take_tool_code", "split_tool"
     )
-    publish_module("desktop_runtime", ".desktop_runtime", "steps", "reload_idle_ms", "prepare_indexes")
+    publish_module(
+        "desktop_runtime", ".desktop_runtime", "steps", "reload_idle_ms", "prepare_indexes",
+        "subscribe_changes_v1", "stop", "reload_status_v1",
+    )
     publish_module(
         "ui_startup", ".ui_startup", "plan", "load", "hold", "preview", "finish_watcher_baseline", "replay_config_cards",
         "mount_plan", "bind_ui_module", "compile_child", "compile_entry",
@@ -207,6 +214,7 @@ def register(services):
         "check_installed",
         "name_taken",
         "snapshot",
+        "review_trial",
         "bundled_exists",
         "studio_resource",
         "theme_paths",

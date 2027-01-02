@@ -8,7 +8,7 @@ from ..qt.controls import PrimaryPushButton, PushButton, ScrollArea, Transparent
 
 from ..dependencies import base_settings
 from ..utils.design_tokens import Colors, font_size_css
-from ..dependencies import safe_mode
+from ..dependencies import desktop_process
 from ..dependencies import secret_preferences
 from ..utils.appearance import get_font_family_css, get_icon
 
@@ -93,12 +93,13 @@ class FirstRunGuide(ScrollArea):
         security_hint, security_button = self._row(rows, "shield-check", "工具安全", "安全中心")
         security_hint.setText("设置读写文件、执行命令前的检查和审批方式。")
         security_button.clicked.connect(self.openSecurity)
+        safe = desktop_process.startup_mode_v1()["mode"] == "safe"
         mode_hint, mode_button = self._row(
-            rows, "plug", "插件启动模式", "恢复正常模式" if safe_mode.is_safe_mode() else "切换到安全模式"
+            rows, "plug", "插件启动模式", "恢复正常模式" if safe else "切换到安全模式"
         )
         mode_hint.setText(
             "安全模式 · 本次仅加载系统插件。"
-            if safe_mode.is_safe_mode()
+            if safe
             else "正常模式 · 可重启并临时停用用户插件来排查问题。"
         )
         mode_button.clicked.connect(self._choose_startup_mode)
@@ -205,7 +206,7 @@ class FirstRunGuide(ScrollArea):
         from ..utils import app_restart as _restart_service
         from .common_dialogs import ConfirmDialog
 
-        safe = safe_mode.is_safe_mode()
+        safe = desktop_process.startup_mode_v1()["mode"] == "safe"
         target = "正常模式" if safe else "安全模式"
         description = (
             "重启后将加载系统插件和已启用的用户插件。"
@@ -215,10 +216,7 @@ class FirstRunGuide(ScrollArea):
         dialog = ConfirmDialog(f"切换到{target}？", description, confirm_text="立即重启", parent=self.window())
 
         def restart():
-            if safe:
-                ok = _restart_service.restart_application(drop_args=[safe_mode.SAFE_MODE_FLAG])
-            else:
-                ok = _restart_service.restart_application(extra_args=[safe_mode.SAFE_MODE_FLAG])
+            ok = _restart_service.restart_application(mode="normal" if safe else "safe")
             if not ok:
                 InfoBar.error("重启失败", "无法启动新的 DriFox 进程。", parent=self.window())
 

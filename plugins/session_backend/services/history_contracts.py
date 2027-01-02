@@ -99,6 +99,45 @@ def move(history, sid, project):
     return bool(history.move_to_project_by_id(sid, project))
 
 
+def open_history_v1(history, sid, hint, *, guard_archive=False):
+    """后台打开快照。列表提示不得覆盖实际记录或提供旧消息和恢复票据。"""
+    from .session_access import navigation_record
+
+    result = {"version": 1, "session_id": sid, "status": "rejected"}
+    if not _valid_id(sid) or hint.get("session_id") not in (None, "", sid):
+        return result
+    if guard_archive and history.is_archiving(sid):
+        return result
+    record = navigation_record(sid, mode="display", history=history)
+    if record is None:
+        return {**result, "status": "missing"}
+    if record.get("_messages_released"):
+        return result
+    metadata = {k: v for k, v in hint.items() if k not in ("messages", "_open_ticket")}
+    metadata.update(record)
+    messages = metadata.pop("messages", None) or []
+    return {
+        **result, "status": "ready", "metadata": metadata, "messages": messages,
+        "title": metadata.get("title") or metadata.get("name") or "历史对话",
+    }
+
+
+def archive_one_v1(history, sid, busy, on_done):
+    """单会话归档仅确认请求的 ID。存储端在派发时复核存在性和移除保护。"""
+    result = {"version": 1, "session_id": sid, "status": "rejected"}
+    if not _valid_id(sid) or history is None:
+        return result
+    if busy(sid):
+        return {**result, "status": "busy"}
+
+    def complete(ids):
+        on_done([sid] if isinstance(ids, (list, tuple, set)) and sid in ids else [])
+
+    if history.archive_session_ids_async([sid], on_done=complete):
+        result["status"] = "accepted"
+    return result
+
+
 def archive(history, sid, on_done):
     if not _valid_id(sid) or history.find_index_by_session_id(sid) is None:
         return False

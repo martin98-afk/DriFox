@@ -11,12 +11,12 @@
     },
     "command.read": {
       "class": "backend",
-      "owner": "session_backend/core/commands/command_manager.py",
+      "owner": "session_backend/core/commands/builtin_commands.py",
       "level": "low",
       "surfaces": [
         "ui"
       ],
-      "via": "service.session_service:commands"
+      "via": "service.session_service:builtin_commands"
     },
     "command.reload": {
       "class": "backend",

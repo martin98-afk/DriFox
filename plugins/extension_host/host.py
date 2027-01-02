@@ -273,6 +273,7 @@ class PluginHostService:
 
     # UI 广播：各窗口（OpenAIChatToolWindow）直连本信号刷新插件相关视图
     plugin_changed = dispatch.Event()
+    desktop_changes_v1 = dispatch.Event()
     # watcher 线程 → 主线程（内部投递）
     _watch_batch_ready = dispatch.Event()  # 监听实例、整批定向请求、结构变更
     _hot_reload_requested = dispatch.Event()  # (插件名, 组件), ""=全量/空组件=全部组件
@@ -1745,7 +1746,11 @@ class PluginHostService:
         annotated["_event_seq"] = seq
         annotated["_plugin_name"] = plugin_name
         self._last_reload_activity = time.monotonic()
+        from .services.desktop_runtime import change_event_v1
+
+        event = change_event_v1(result, plugin_name, seq)
         self.plugin_changed.emit(annotated)
+        self.desktop_changes_v1.emit(event)
 
     def _infer_plugin_changed_action(self, plugin_name: str) -> str:
         """按 plugin_name 推断 PluginChanged 的 action 语义"""

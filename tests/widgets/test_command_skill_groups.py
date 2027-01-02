@@ -43,7 +43,9 @@ def menu(qtbot, monkeypatch):
     monkeypatch.setattr(
         cards, "builtin_commands", SimpleNamespace(command_directory=manager.get_all_commands, label_catalog=label_catalog)
     )
-    monkeypatch.setattr(cards, "base_resources", SimpleNamespace(get_local_skills=lambda **kw: entries))
+    from plugins.extension_host.services import skill_catalog
+
+    monkeypatch.setattr(skill_catalog, "base_resources", SimpleNamespace(get_local_skills=lambda **kw: entries))
     card = cards.CommandCard()
     qtbot.addWidget(card)
     card.resize(720, 340)
@@ -193,9 +195,11 @@ def test_skill_metadata_and_ungrouped_library(tmp_path, monkeypatch):
         lambda: SimpleNamespace(is_initialized=lambda: True,
                                 get_plugin=lambda _: SimpleNamespace(manifest=manifest, icon_config=None)),
     )
-    items = skills.command_catalog(
-        [], [entry, {"name": "test", "plugin_name": "library"}], SimpleNamespace(get_ui_command_names=set)
-    )
+    from plugins.extension_host.services import skill_catalog
+
+    rows = [entry, {"name": "test", "plugin_name": "library"}]
+    monkeypatch.setattr(skill_catalog, "base_resources", SimpleNamespace(get_local_skills=lambda **kw: rows))
+    items = skills.command_catalog([], SimpleNamespace(get_ui_command_names=set))
     assert items[0]["title"] == "构建"
     assert items[0]["short_description"] == "简介"
     assert items[0]["description"] == "详细说明"

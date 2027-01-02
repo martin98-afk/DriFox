@@ -442,7 +442,7 @@ class _McpListBridge(QObject):
     """能力管理页的 MCP 逻辑层（原 MCPListSettingCard 接口兼容垫片）
 
     保留原列表卡对外接口（_get_servers/_refresh/
-    refresh_connections/consume_hot_reload/_get_pm/_refresh_if_visible），
+    refresh_connections/consume_hot_reload/_refresh_if_visible），
     能力管理页把本桥挂在 ``mcpListCard`` 属性上、全局卡控制器照旧调用；视图
     操作改为网页增量更新（call_js），编辑仍走 MCPEditCard（showAddCard/showEditCard 信号）。
     """
@@ -453,8 +453,9 @@ class _McpListBridge(QObject):
     # 后台线程 → 主线程桥接
     _hotConnectResult = pyqtSignal(str, bool, str)
     _tokenCountReady = pyqtSignal(str, dict)
-    _authorizeDone = pyqtSignal(str, bool, str, bool)
-    _unbindDone = pyqtSignal(str, bool, str)
+    _oauthDone = pyqtSignal(dict)
+    _modesDone = pyqtSignal(dict)
+    _removeDone = pyqtSignal(dict)
 
     # token 估算常驻 worker（跨实例复用，卡片重建不重建线程）
     _token_worker_thread = None
@@ -486,8 +487,9 @@ class _McpListBridge(QObject):
         self._hotConnectResult.connect(self._on_hot_connect_result)
         self._tokenCountReady.connect(self.setCount)
         self._recoveries = {}
-        self._authorizeDone.connect(self._on_authorize_done)
-        self._unbindDone.connect(self._on_unbind_done)
+        self._oauthDone.connect(self._on_oauth_done)
+        self._modesDone.connect(self._on_modes_done)
+        self._removeDone.connect(self._on_remove_done)
         QTimer.singleShot(500, self._refresh_status_dots)
 
     # ── 数据源 ──────────────────────────────────────
@@ -495,16 +497,8 @@ class _McpListBridge(QObject):
     def _section(self):
         return self._card.__dict__.get("mcpWebSection")
 
-    def _get_pm(self):
-        from ....dependencies import mcp_sources
-
-        return mcp_sources
-
     def _get_servers(self) -> list:
-        pm = self._get_pm()
-        if pm.is_initialized():
-            return pm.get_mcp_servers()
-        return []
+        return self._connections().index_v1()["rows"]
 
     def _connections(self):
         from ....dependencies import mcp_settings
@@ -516,15 +510,6 @@ class _McpListBridge(QObject):
 
     def _server(self, name: str) -> dict | None:
         return next((server for server in self._get_servers() if server.get("name") == name), None)
-
-    @staticmethod
-    def _source_plugin(server: dict) -> str:
-        from ....dependencies import mcp_authorization
-
-        return mcp_authorization.owner(server)
-
-    def _credential_plugin(self, name: str) -> str:
-        return self._source_plugin(self._server(name) or {})
 
     # ── 刷新 ────────────────────────────────────────
 
@@ -538,39 +523,22 @@ class _McpListBridge(QObject):
 
     @staticmethod
     def _state_badge(state: str) -> tuple:
-        from ....dependencies import mcp_settings as mcp
-
-        if state == mcp.MCPState.CONNECTED:
-            return "已连接", "ok"
-        if state == mcp.MCPState.CONNECTING:
-            return "连接中", "warn"
-        if state == mcp.MCPState.FAILED:
-            return "连接失败", "danger"
-        if state == mcp.MCPState.AUTH_EXPIRED:
-            return "授权失效", "danger"
-        return "已关闭", "off"
+        return {
+            "global_off": ("总开关已关", "off"),
+            "connected": ("已连接", "ok"),
+            "connecting": ("连接中", "warn"),
+            "failed": ("连接失败", "danger"),
+            "auth_expired": ("授权失效", "danger"),
+            "temporary": ("临时连接中", "ok"),
+            "waiting": ("待调用", "off"),
+            "disconnected": ("未连接", "warn"),
+        }.get(state, ("已关闭", "off"))
 
     @staticmethod
     def _connection_mode(server: dict) -> str:
         from ....dependencies import mcp_settings
 
         return mcp_settings.mode(server)
-
-    @staticmethod
-    def _connection_badge(server: dict, status: dict, global_on: bool) -> tuple:
-        if not global_on:
-            return "总开关已关", "off"
-        mode = _McpListBridge._connection_mode(server)
-        state = status.get("state")
-        if state == "auth_expired":
-            return "授权失效", "danger"
-        if mode == "off":
-            return "已关闭", "off"
-        if mode == "auto" and status.get("ephemeral") and status.get("connected"):
-            return "临时连接中", "ok"
-        if state in ("disabled", None):
-            return ("待调用", "off") if mode == "auto" else ("未连接", "warn")
-        return _McpListBridge._state_badge(state)
 
     def _refresh_status_dots(self) -> None:
         """3s 轮询：批量回推每台服务器的连接状态（不重建列表）"""
@@ -582,16 +550,9 @@ class _McpListBridge(QObject):
         if section is None:
             return
         try:
-            status_map = self._connections().statuses()
-            global_on = self.cfg.mcp_enabled.value
-            items = []
-            tools = []
-            for server in self._get_servers():
-                name = server.get("name", "")
-                st = status_map.get(name, {})
-                tools.append([name, st.get("tools", []) if global_on and st.get("connected") else []])
-                text, tone = self._connection_badge(server, st, global_on)
-                items.append([name, text, tone])
+            rows = self._connections().states_v1()["rows"]
+            items = [[row["name"], *self._state_badge(row["state"])] for row in rows]
+            tools = [[row["name"], row["tools"]] for row in rows]
             if items:
                 section.call_js("__setMcpStates", items)
                 if tools != self.__dict__.get("_last_tool_names"):
@@ -656,8 +617,7 @@ class _McpListBridge(QObject):
 
     def start_recovery(self, name, recovery):
         """用户点击后才打开外部授权页面，再次核对服务和接管开关。"""
-        config = self._server(name)
-        if not recovery.valid(config):
+        if not self._connections().valid_recovery(name, recovery):
             return
         self._recoveries[name] = recovery
         if recovery.action == "oauth":
@@ -665,11 +625,11 @@ class _McpListBridge(QObject):
         elif recovery.action == "key":
             self._open_get_url(name)
 
-    def _resume_recovery(self, name, config):
+    def _resume_recovery(self, name):
         recovery = self._recoveries.pop(name, None)
         if not recovery:
             return False
-        if recovery.valid(config):
+        if self._connections().valid_recovery(name, recovery):
             self._clear_probe(name)
             self._connections().resume(name, recovery, self._connection_result)
         return True
@@ -677,14 +637,8 @@ class _McpListBridge(QObject):
     def _on_authorize_server(self, name: str) -> None:
         from ....qt.info_bar import InfoBar, InfoBarPosition
 
-        server_cfg = self._server(name)
-        if not server_cfg:
-            return
-        auth = server_cfg.get("auth") or {}
-        if auth.get("type") != "oauth":
-            return
-        plugin = self._source_plugin(server_cfg)
-        if not plugin:
+        revision = self._connections().oauth_target_v1(name)
+        if not revision:
             InfoBar.warning(
                 "无法授权",
                 "该服务器不在插件目录内，无法确定 token 存储位置。",
@@ -696,18 +650,26 @@ class _McpListBridge(QObject):
 
         self._set_auth_state(name, "authorizing")
 
-        from ....dependencies import mcp_authorization
-
-        if not mcp_authorization.authorize(server_cfg, self._authorizeDone.emit):
+        if not self._connections().oauth_v1(name, "authorize", revision, self._oauthDone.emit):
             self._on_authorize_done(name, False, "无法启动授权，请检查服务器配置。")
 
     def _on_cancel_authorize(self, name: str) -> None:
-        from ....dependencies import mcp_authorization
-
         try:
-            mcp_authorization.cancel(self._server(name) or {})
+            revision = self._connections().oauth_target_v1(name)
+            self._connections().oauth_v1(name, "cancel", revision, self._oauthDone.emit)
         except Exception:
             logger.warning(f"[MCP] 中止授权失败 {name}")
+
+    def _on_oauth_done(self, event):
+        name = event["name"]
+        if event["revision"] != self._connections().oauth_target_v1(name):
+            self._recoveries.pop(name, None)
+            self._refresh_if_visible()
+            return
+        if event["action"] == "authorize":
+            self._on_authorize_done(name, event["ok"], event["error"], event["cancelled"])
+        else:
+            self._on_unbind_done(name, event["ok"], event["error"])
 
     def _on_authorize_done(self, name: str, ok: bool, error: str, cancelled: bool = False) -> None:
         from ....qt.info_bar import InfoBar, InfoBarPosition
@@ -719,8 +681,7 @@ class _McpListBridge(QObject):
         self._set_auth_state(name, "authorized" if ok else "authorize")
         parent = self._card.window()
         if ok:
-            cfg = self._server(name)
-            recovering = self._resume_recovery(name, cfg)
+            recovering = self._resume_recovery(name)
             connect = not recovering and self._connections().refresh_authorization(name, self._connection_result)
             InfoBar.success(
                 "授权成功",
@@ -749,34 +710,16 @@ class _McpListBridge(QObject):
     def _on_unbind_server(self, name: str) -> None:
         from ....qt.info_bar import InfoBar, InfoBarPosition
 
-        before = self._server(name) or {}
-        expected = (before.get("_source"), before.get("url"))
+        revision = self._connections().oauth_target_v1(name)
+        if not revision:
+            InfoBar.warning("无法解绑", "请检查服务器的 OAuth 配置和凭据来源。", parent=self._card.window())
+            return
         content = f"确定要解除「{name}」的 OAuth 授权吗？\n将断开连接并清除本地保存的凭证，下次连接需重新授权。"
         if not _confirm_action(self._card.window(), "解绑授权", content, "解绑"):
             return
 
-        server_cfg = self._server(name)
-        if not server_cfg or (server_cfg.get("_source"), server_cfg.get("url")) != expected:
-            return
-        if (server_cfg.get("auth") or {}).get("type") != "oauth":
-            return
-        plugin = self._source_plugin(server_cfg)
-        if not plugin:
-            InfoBar.warning(
-                "无法解绑",
-                "该服务器不在插件目录内，无法定位已保存的凭证。",
-                parent=self._card.window(),
-                duration=4000,
-                position=InfoBarPosition.BOTTOM,
-            )
-            return
-
-        self._hot_disconnect(name)
         self._set_auth_state(name, "busy")
-
-        from ....dependencies import mcp_authorization
-
-        if not mcp_authorization.revoke_confirmed(server_cfg, self._unbindDone.emit):
+        if not self._connections().oauth_v1(name, "revoke_confirmed", revision, self._oauthDone.emit):
             self._on_unbind_done(name, False, "无法启动解绑，请检查服务器配置。")
 
     def _on_unbind_done(self, name: str, ok: bool, error: str) -> None:
@@ -805,11 +748,11 @@ class _McpListBridge(QObject):
 
     # ── 凭证 ────────────────────────────────────────
 
-    def _write_credential(self, name: str, value: str) -> None:
+    def _write_credential(self, name: str, value: str, *, expected_source=None) -> None:
         from ....dependencies import ui_settings
 
         server = self._server(name)
-        if not server or not server.get("credential"):
+        if not server or not server.get("credential") or (not value and server.get("_source") != expected_source):
             return
         if ui_settings.save_server_key(name, server.get("_source"), value):
             self._on_credential_saved(name)
@@ -826,7 +769,7 @@ class _McpListBridge(QObject):
         """Key 保存后重连该服务器（先断开，下一轮事件循环再连）"""
         servers = {s.get("name"): s for s in self._get_servers()}
         config = servers.get(name)
-        if self._resume_recovery(name, config):
+        if self._resume_recovery(name):
             return
         if config is None or not config.get("enabled", True) or not self.cfg.mcp_enabled.value:
             return
@@ -836,10 +779,7 @@ class _McpListBridge(QObject):
     def _open_get_url(self, name: str) -> None:
         from ....links import open_link
 
-        from ....dependencies import mcp_settings
-
-        server = self._server(name)
-        url = mcp_settings.key_page(server or {})
+        url = self._connections().key_page_v1(name)
         if not url:
             return
         try:
@@ -883,7 +823,10 @@ class _McpListBridge(QObject):
         import time
 
         self._suppress_hot_reload_until = time.time() + 3.0
-        for name in self._connections().set_modes(tasks, self._connection_result):
+        self._connections().submit_modes_v1(tasks, self._connection_result, self._modesDone.emit)
+
+    def _on_modes_done(self, event):
+        for name in event["failed"]:
             from ....qt.info_bar import InfoBar
 
             self._refresh_if_visible()
@@ -909,17 +852,19 @@ class _McpListBridge(QObject):
             return
         content = f"确定要删除 MCP 服务器「{name}」吗？\n删除后将不再出现在列表中。"
         if _confirm_action(self._card.window(), "删除 MCP 服务器", content, "删除"):
-            if server_data and self._get_pm().remove_user_server(name, server_data.get("_source")):
-                self._hot_disconnect(name)
-            else:
-                InfoBar.warning(title="未删除", content="服务器来源已变化或无法保存，请重新核对。", parent=self._card.window())
-            self._refresh()
+            if server_data:
+                self._connections().submit_remove_v1(name, server_data.get("_source"), self._removeDone.emit)
+
+    def _on_remove_done(self, event):
+        if not event["removed"]:
+            from ....qt.info_bar import InfoBar
+
+            InfoBar.warning(title="未删除", content="服务器来源已变化或无法保存，请重新核对。", parent=self._card.window())
+        self._refresh()
 
     @staticmethod
     def _is_user_added(data: dict) -> bool:
-        from ....dependencies import mcp_sources
-
-        return mcp_sources.user_source(data)
+        return data["editable"]
 
     def _show_edit_dialog(self, name: str) -> None:
         from ....qt.info_bar import InfoBar
@@ -934,7 +879,9 @@ class _McpListBridge(QObject):
                 parent=self._card.window(),
             )
             return
-        self.showEditCard.emit(name, server_data)
+        fields = self._connections().editor_v1(name, server_data.get("_source"))
+        if fields is not None:
+            self.showEditCard.emit(name, fields)
 
     # ── 门禁 / 探活 / 补连 ──────────────────────────
 
@@ -1086,7 +1033,7 @@ class _ProviderListBridge(QObject):
             self._refresh_queued = False
             self._refresh_items()
 
-    def _load_templates(self, registry) -> None:
+    def _load_templates(self) -> None:
         """与启动队列共用注册表的并发去重。后台只加载插件，不碰 Qt 图像。"""
         import weakref
 
@@ -1099,7 +1046,9 @@ class _ProviderListBridge(QObject):
 
         def load():
             try:
-                registry.ensure_loaded()
+                from ....dependencies import editor_settings
+
+                editor_settings.warm_provider_choices_v1()
             except Exception:
                 logger.exception("[ProviderPage] 供应商模板预加载失败")
             finally:
@@ -1123,9 +1072,9 @@ class _ProviderListBridge(QObject):
         if self._card.__dict__.get("_provider_view_request") == "wall":
             self._refresh_items()
             return
-        from ....dependencies import provider_catalog
+        from ....dependencies import editor_settings
 
-        if provider_catalog.is_ready():
+        if editor_settings.provider_status_v1()["ready"]:
             self._icon_timer.start()
 
     def _warm_icons(self) -> None:
@@ -1138,14 +1087,14 @@ class _ProviderListBridge(QObject):
             self._icons_to_warm.clear()
             return
         if not self._icons_to_warm:
-            from ....dependencies import provider_catalog
+            from ....dependencies import editor_settings
 
-            registry = provider_catalog
-            if not registry.is_ready():
+            choices = editor_settings.provider_choices_v1()
+            if not choices["ready"]:
                 self._icon_timer.stop()
-                self._load_templates(registry)
+                self._load_templates()
                 return
-            self._icons_to_warm = list(registry.names())
+            self._icons_to_warm = choices["names"]
         deadline = time.perf_counter() + 0.002
         while self._icons_to_warm and time.perf_counter() < deadline:
             self._card._provider_icon_uri(self._icons_to_warm.pop())
@@ -1201,16 +1150,11 @@ class _ProviderListBridge(QObject):
             self._refresh_items()
 
     def _select_provider(self, config_id: str) -> None:
-        """点击行：设为默认服务商（写 llm_selected_model）"""
-        providers = self._providers()
-        info = providers.get(config_id)
-        if info is None:
-            return
-        if self._default_provider() == config_id:
-            return
-        from ....qt.config import qconfig
+        from ....dependencies import editor_settings
 
-        qconfig.set(self.cfg.llm_selected_model, config_id, save=True)
+        result = editor_settings.select_default_v1(config_id)
+        if not result["ok"] or not result["changed"]:
+            return
         section = self._section()
         if section is not None:
             section.call_js("__setProviderDefault", config_id)
@@ -1230,36 +1174,22 @@ class _ProviderListBridge(QObject):
         info = providers.get(config_id)
         if info is None:
             return
-        name = info.get("name", "") or info.get("provider_name", config_id)
+        provider = info.get("provider_name", config_id)
+        label = info.get("name") or ""
+        name = label or provider
         content = f"确定要删除供应商「{name}」吗？\n删除后将不再出现在列表中。"
         if not _confirm_action(self._card.window(), "删除供应商", content, "删除"):
             return
 
         self._is_deleting = True
         try:
-            from ....qt.config import qconfig
+            from ....dependencies import editor_settings
 
-            del providers[config_id]
-            qconfig.set(self.cfg.llm_saved_providers, providers, save=True)
-            # 清理凭证库残留
-            try:
-                from ....dependencies import secret_preferences
-
-                secret_preferences.purge_removed_provider(config_id)
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"[ProviderList] 清理凭证库失败 config_id={config_id}: {e}")
-            # 已删配置退出用量轮询
-            try:
-                from ....dependencies import provider_usage
-
-                provider_usage.invalidate(config_id)
-            except Exception as e:  # noqa: BLE001
-                logger.warning(f"[ProviderList] UsageService 失效失败 config_id={config_id}: {e}")
-            self.providerChanged.emit(providers)
-            if self._default_provider() in (config_id, info.get("provider_name")):
-                keys = list(providers.keys())
-                qconfig.set(self.cfg.llm_selected_model, keys[0] if keys else "", save=True)
-                self.defaultProviderChanged.emit(self.cfg.llm_selected_model.value)
+            result = editor_settings.remove_provider_v1(config_id, provider, label)
+            if result["ok"]:
+                self.providerChanged.emit(self._providers())
+                if result["changed"]:
+                    self.defaultProviderChanged.emit(result["default_id"])
         finally:
             self._is_deleting = False
             QTimer.singleShot(0, self._refresh_items)
@@ -1275,7 +1205,7 @@ def _write_switch(cfg, item, raw: str) -> bool:
 
 
 def _supports_system_settings() -> bool:
-    return sys.platform in ("win32", "darwin", "linux")
+    return desktop_process.system_preferences_v1()["login_supported"]
 
 
 def _switch_row(key: str, title: str, desc: str, *, disabled: bool | None = None) -> dict:
@@ -1337,14 +1267,10 @@ class CapabilityActions:
         )
 
         bridge = self._mcp_bridge()
-        servers = bridge._get_servers() if bridge is not None else []
-        global_on = bool(self.cfg.mcp_enabled.value)
+        catalog = bridge._connections().catalog_v1() if bridge is not None else {"rows": [], "enabled": False}
+        servers = catalog["rows"]
+        global_on = catalog["enabled"]
         status_map = {}
-        if bridge is not None:
-            try:
-                status_map = bridge._connections().statuses()
-            except Exception:  # noqa: BLE001 - 管理器未就绪时按未连接渲染
-                status_map = {}
 
         buckets = {}
         for data in servers:
@@ -1368,7 +1294,7 @@ class CapabilityActions:
 
         summary = ""
         if bridge is not None:
-            enabled_count = sum(1 for s in servers if s.get("enabled", True))
+            enabled_count = catalog["resident"]
             summary = f"{enabled_count}/{len(servers)}"
         return _list_schema(
             {
@@ -1389,24 +1315,23 @@ class CapabilityActions:
     def _mcp_item(self, data: dict, global_on: bool, status_map: dict, row_cls) -> dict:
         name = data.get("name", "")
         server_type = data.get("type", "stdio")
-        from ....dependencies import mcp_sources
+        from ....dependencies import mcp_settings
 
-        desc = mcp_sources.server_description(data)
-        enabled = bool(data.get("enabled", True))
-        st = status_map.get(name) or {}
-        badge, tone = _McpListBridge._connection_badge(data, st, global_on)
-        tools = (st.get("tools") or []) if global_on and st.get("connected") else []
+        if "description" not in data or "state" not in data:
+            data = mcp_settings.row_v1(data, status_map.get(name) or {}, global_on)
+        desc = data["description"]
+        enabled = data["enabled"]
+        badge, tone = _McpListBridge._state_badge(data["state"])
+        tools = data["tools"]
 
         auth_item = None
-        if (data.get("auth") or {}).get("type") == "oauth":
-            authorized = row_cls._has_oauth_token(data)
+        authorized = data["authorized"]
+        if authorized is not None:
             auth_item = {
                 "label": "解绑" if authorized else "授权",
                 "action": f"mcp:unbind:{name}" if authorized else f"mcp:authorize:{name}",
                 "danger": authorized,
             }
-
-        from ....dependencies import mcp_settings
 
         cred_item = None
         cred = data.get("credential")
@@ -1414,7 +1339,7 @@ class CapabilityActions:
             cred_item = {
                 "label": cred.get("label") or "Key",
                 "placeholder": cred.get("placeholder") or "粘贴 Key 后自动保存",
-                "get_url": mcp_settings.key_page(data),
+                "get_url": "打开密钥申请页" if cred.get("hasKeyPage") else "",
             }
 
         return {
@@ -1428,10 +1353,10 @@ class CapabilityActions:
             "tone": tone,
             "tokens": "",
             "checked": enabled,
-            "editable": row_cls._is_user_added(data),
+            "editable": data["editable"],
             "auth": auth_item,
             "cred": cred_item,
-            "mode": _McpListBridge._connection_mode(data),
+            "mode": data["mode"],
             "tools": tools,
             "search": " ".join([name, desc, server_type, *tools]),
         }
@@ -1520,8 +1445,9 @@ class CapabilityActions:
             bridge._on_unbind_server(action.split(":", 2)[2])
         elif action.startswith("mcp:clear_key:"):
             name = action.split(":", 2)[2]
-            if _confirm_action(self.window(), "清除凭据", f"清除「{name}」已保存的 Key？", "清除"):
-                bridge._write_credential(name, "")
+            source = (bridge._server(name) or {}).get("_source")
+            if source and _confirm_action(self.window(), "清除凭据", f"清除「{name}」已保存的 Key？", "清除"):
+                bridge._write_credential(name, "", expected_source=source)
         elif action.startswith("mcp:getkey:"):
             bridge._open_get_url(action.split(":", 2)[2])
 
@@ -1877,34 +1803,12 @@ class CapabilityActions:
 
         return component_switches
 
-    def _component_items(self, plugin: str, component: str) -> list:
-        """Qt/Web 共用宿主的稳定组件行。"""
-        try:
-            return self._component_switches().visible_component_items(plugin, component)
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[LLMSettingsCard] 枚举细项失败 {plugin}:{component}: {e}")
-            return []
-
     def _component_item_children(self, plugin: str, component: str) -> list:
         try:
-            is_enabled = self._component_switches().item_filter(plugin, component)
-        except Exception:  # noqa: BLE001
-            is_enabled = None
-        children = []
-        for item in self._component_items(plugin, component):
-            key = f"item:{plugin}:{component}:{item.id}"
-            enabled = is_enabled(item.id) if is_enabled is not None else True
-            children.append(
-                {
-                    "key": key,
-                    "id": item.id,
-                    "label": item.display_label,
-                    "detail": item.description,
-                    "switch": True,
-                    "checked": enabled,
-                }
-            )
-        return children
+            return self._component_switches().switch_rows_v1(plugin, component)
+        except Exception as exc:
+            logger.warning(f"[LLMSettingsCard] 枚举细项失败 {plugin}:{component}: {exc}")
+            return []
 
     def _write_component_value(
         self, tab_id: str, components: tuple, key: str, raw: str
@@ -1915,8 +1819,8 @@ class CapabilityActions:
         value = str(raw).lower() == "true"
         section = self.__dict__.get(f"{tab_id}WebSection")
         try:
-            receipt = self._component_switches().submit_switch(
-                key, value, components=components, defer=self._defer_plugin_hot_reload
+            receipt = self._component_switches().switch_v1(
+                key, value, components=components, observe=self._switch_progress
             )
             if receipt and receipt["parent_enabled"]:
                 self._push_component_value(f"comp:{receipt['plugin']}:{receipt['component']}", True)
@@ -1937,21 +1841,14 @@ class CapabilityActions:
         tab = "context" if component in ("context_tiers", "budget_resolvers") else component
         return self.__dict__.get(f"{tab}WebSection")
 
-    def _defer_plugin_hot_reload(self, finish, receipt) -> None:
-        from PyQt5.QtCore import QTimer
+    def _switch_progress(self, receipt) -> None:
+        from PyQt5 import sip
 
-        QTimer.singleShot(0, lambda: self._run_plugin_hot_reload(finish, receipt))
-
-    def _run_plugin_hot_reload(self, finish, receipt) -> None:
-        self._suppress_plugin_changed = True
-        try:
-            finish()
-            if receipt["refresh_children"]:
-                self._push_component_items(receipt["plugin"], receipt["component"])
-        except Exception as e:
-            logger.warning(f"[LLMSettingsCard] 插件热重载失败: {e}")
-        finally:
-            self._suppress_plugin_changed = False
+        if sip.isdeleted(self):
+            return
+        self._suppress_plugin_changed = receipt["state"] == "reloading"
+        if not self._suppress_plugin_changed and receipt["refresh_children"]:
+            self._push_component_items(receipt["plugin"], receipt["component"])
 
     def _push_component_items(self, plugin: str, component: str) -> None:
         """热重载后就地刷新该组件的细项（不整页重建，避免开关后页面闪一帧）"""
@@ -3160,7 +3057,6 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     def _build_common_page(self):
         """通用设置页：项目目录 / 启动 / 消息输入 / 通知（Servo 渲染）"""
-        import os
         from functools import partial
 
         from ....utils.notification_sounds import NOTIFICATION_SOUNDS
@@ -3170,7 +3066,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             "运行时请求保持系统唤醒，屏幕常亮取决于桌面环境（需要 systemd-inhibit）"
             if sys.platform == "linux" else "运行时请求保持系统唤醒和屏幕常亮，不会主动锁屏"
         )
-        isolated = bool(os.environ.get("DRIFOX_DATA_DIR"))
+        isolated = not desktop_process.system_preferences_v1()["workspace_editable"]
         # 旧进程可先热更新界面，新增的系统配置项要到下次进程启动才会注册。
         memory_available = hasattr(self.cfg, "remember_desktop_state")
         self._agent_runtime_options = self._runtime_options()
@@ -3329,14 +3225,11 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     def _common_values(self) -> dict:
         """通用页的配置快照"""
-        from ....dependencies import base_paths
-
-        override = str(self.cfg.default_workspaces_dir.value or "").strip()
         values = {key: item.value for key, attr in self._COMMON_ITEMS.items() if (item := getattr(self.cfg, attr, None)) is not None}
         values.setdefault("remember_desktop_state", True)
         from ....dependencies import agent_runtimes
         values["agent_runtime"] = agent_runtimes.normalize_id(values["agent_runtime"], global_choice=True)
-        values["workspaces_dir"] = str(base_paths.get_default_workspaces_dir(override))
+        values["workspaces_dir"] = desktop_process.workspace_preference_v1()["path"]
         if not _supports_system_settings():
             values.update(lock_screen_remote=False, auto_start=False)
         return values
@@ -3362,9 +3255,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
         try:
             if key == "auto_start":
-                if not self._on_toggled(value):
-                    self._sync_common_value(key, old)
-                    return
+                self._request_login_startup(value)
+                return
             elif key == "lock_screen_remote":
                 self._on_lock_remote_toggled(value)
             self.cfg.set(item, value, save=True)
@@ -3408,12 +3300,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
         from PyQt5.QtWidgets import QFileDialog
 
-        from ....dependencies import base_paths
-
-        if os.environ.get("DRIFOX_DATA_DIR"):
+        preference = desktop_process.workspace_preference_v1()
+        if not preference["workspace_editable"]:
             return
-        override = str(self.cfg.default_workspaces_dir.value or "").strip()
-        start = str(base_paths.get_default_workspaces_dir(override))
+        start = preference["path"]
         if not os.path.isdir(start):
             start = str(Path.home())
         folder = QFileDialog.getExistingDirectory(
@@ -3430,18 +3320,12 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         self._save_workspaces_dir("")
 
     def _save_workspaces_dir(self, folder: str) -> None:
-        import os
-
         from ....qt.info_bar import InfoBar, InfoBarPosition
 
-        if os.environ.get("DRIFOX_DATA_DIR"):
-            return
-        item = self.cfg.default_workspaces_dir
-        old = item.value
         try:
-            self.cfg.set(item, folder, save=True)
+            if desktop_process.save_workspace_preference_v1(folder)["status"] != "saved":
+                return
         except Exception as exc:
-            item.value = old
             InfoBar.error(
                 title="保存失败", content=f"无法保存默认项目目录: {exc}",
                 position=InfoBarPosition.BOTTOM, duration=4000, parent=self.window(),
@@ -4694,14 +4578,14 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         if getattr(self, "_hot_reload_connected", False):
             return
         try:
-            from ....dependencies import ui_control
+            from ....dependencies import desktop_runtime
 
             self._hot_reload_connected = True
             self._hot_reload_timer = QTimer(self)
             self._hot_reload_timer.setSingleShot(True)
             self._hot_reload_timer.setInterval(350)
             self._hot_reload_timer.timeout.connect(self._refresh_after_hot_reload)
-            self.destroyed.connect(ui_control.subscribe(self._on_plugin_changed))
+            self.destroyed.connect(desktop_runtime.subscribe_changes_v1(self._on_plugin_changed))
         except Exception as e:
             logger.warning(f"[LLMSettingsCard] 订阅插件热重载广播失败: {e}")
 
@@ -4874,10 +4758,16 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         from .setting_search import SettingsIndex
 
         cards = UIPluginRegistry.get_instance().get_settings_cards()
-        schemas = ui_settings.schemas()
-        snapshot = (cards, schemas, list(self._plugin_tab_infos.values()))
+        snapshot = (cards, ui_settings.search_versions_v1(), list(self._plugin_tab_infos.values()))
         cached = self.__dict__.get("_nav_plugin_index")
         if cached is None or cached[0] != snapshot:
+            from types import SimpleNamespace
+
+            schemas = []
+            for row in ui_settings.navigation_v1(search=True):
+                if schema := row.get("schema"):
+                    schema["form_fields"] = [SimpleNamespace(**field) for field in schema["form_fields"]]
+                    schemas.append(SimpleNamespace(**schema, thresholds=row["thresholds"]))
             index = SettingsIndex(self, cards, schemas, ui_settings.manifest_label)
             self._nav_plugin_index = (snapshot, index)
         return self._nav_plugin_index[1]
@@ -5114,9 +5004,9 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         try:
             from ....qt.config import isDarkTheme
 
-            from ....dependencies import plugin_catalog
+            from ....dependencies import ui_settings
 
-            icon_config = plugin_catalog.icon_paths(info.plugin_name)
+            icon_config = ui_settings.icon_paths(info.plugin_name)
             if icon_config:
                 icon_path = icon_config.get("dark" if isDarkTheme() else "light")
                 if icon_path:
@@ -5559,9 +5449,11 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         仍要能查看它们的权限与关于，导航不能整块消失。
         """
         try:
-            from ....dependencies import plugin_catalog
+            from ....dependencies import ui_settings
 
-            plugins = plugin_catalog.search_entries()
+            from types import SimpleNamespace
+
+            plugins = [SimpleNamespace(**row) for row in ui_settings.navigation_v1()]
         except Exception:
             plugins = []
         if self.__dict__.get("_nav_plugins") != plugins:
@@ -6194,9 +6086,29 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         if refresh_swatches and "_theme_previews" in self.__dict__:
             self._theme_previews.replace(self._pending_previews)
 
-    def _on_toggled(self, enabled: bool):
-        """只有显式用户切换才请求原生系统操作，取消时恢复显示。"""
-        return desktop_process.apply_login_startup_preference(enabled)
+    def _request_login_startup(self, enabled: bool):
+        from weakref import ref
+
+        from PyQt5 import sip
+
+        from ....qt.info_bar import InfoBar, InfoBarPosition
+
+        owner = ref(self)
+
+        def completed(event):
+            card = owner()
+            if card is None or sip.isdeleted(card):
+                return
+            card._sync_common_value("auto_start", event["enabled"])
+            if event.get("message"):
+                InfoBar.error(
+                    title="设置失败", content=event["message"], position=InfoBarPosition.BOTTOM,
+                    duration=3500, parent=card.window(),
+                )
+
+        response = desktop_process.request_login_startup_v1(enabled, completed)
+        if response["status"] != "pending":
+            completed(response)
 
     def _on_llm_api_enabled_changed(self, enabled):
         from ....dependencies import desktop_gateway

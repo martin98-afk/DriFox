@@ -252,3 +252,107 @@ def record_renderer_pid_change(old_pid: int, new_pid: int) -> None:
 
     if new_pid and old_pid and new_pid != old_pid:
         append_event("renderer_pid_drift", new_pid, {"old": old_pid})
+
+
+def startup_mode_v1() -> dict:
+    from .safe_mode import is_safe_mode
+
+    return {"version": 1, "mode": "safe" if is_safe_mode() else "normal"}
+
+
+def restart_arguments_v1(args: list[str], mode: str = "keep", *, extra=(), drop=()) -> dict:
+    """Pure local host policy. Never return the process environment or inspect caller credentials."""
+    from .safe_mode import SAFE_MODE_FLAG
+
+    if mode not in ("safe", "normal", "keep"):
+        raise ValueError("Invalid restart mode")
+    once = ("--configure-auto-start=", "--startup-error-file=")
+    remove = set(drop)
+    if mode != "keep":
+        remove.add(SAFE_MODE_FLAG)
+    result = [arg for arg in args if arg not in remove and not arg.startswith(once)]
+    for arg in extra:
+        if arg not in result and not arg.startswith(once) and (mode == "keep" or arg != SAFE_MODE_FLAG):
+            result.append(arg)
+    if mode == "safe":
+        result.append(SAFE_MODE_FLAG)
+    return {"version": 1, "arguments": result}
+
+
+def system_preferences_v1() -> dict:
+    """Cheap availability query. Never probe a drive or invoke a helper here."""
+    return {
+        "version": 1,
+        "login_supported": sys.platform in ("win32", "darwin", "linux"),
+        "workspace_editable": not bool(os.environ.get("DRIFOX_DATA_DIR")),
+    }
+
+
+def workspace_preference_v1() -> dict:
+    from .app_paths import get_default_workspaces_dir
+    from .config import Settings
+
+    override = Settings.get_instance().default_workspaces_dir.value
+    return {**system_preferences_v1(), "path": str(get_default_workspaces_dir(override))}
+
+
+def save_workspace_preference_v1(folder: str) -> dict:
+    """Only an explicit reset or absolute picker path. Never grant a project access here."""
+    from .config import Settings
+
+    if not system_preferences_v1()["workspace_editable"]:
+        return {"version": 1, "status": "isolated"}
+    if not isinstance(folder, str) or "\x00" in folder or (folder and not os.path.isabs(folder)):
+        raise ValueError("无效的项目目录")
+    cfg = Settings.get_instance()
+    item = cfg.default_workspaces_dir
+    old = item.value
+    try:
+        cfg.set(item, folder, save=True)
+    except Exception:
+        item.value = old
+        raise
+    return {"version": 1, "status": "saved"}
+
+
+_login_pending = threading.Lock()
+
+
+def request_login_startup_v1(enabled: bool, notify) -> dict:
+    """One explicit intent at a time across windows, including the owner-thread commit."""
+    from ..infra.dispatch import Worker, post
+    from .config import Settings
+
+    if type(enabled) is not bool or not callable(notify):
+        raise ValueError("Invalid login startup request")
+    cfg = Settings.get_instance()
+    if not system_preferences_v1()["login_supported"]:
+        return {"version": 1, "status": "unsupported", "enabled": False}
+    if not _login_pending.acquire(blocking=False):
+        return {"version": 1, "status": "busy", "enabled": bool(cfg.auto_start.value)}
+
+    def finish(status, message):
+        try:
+            if status == "applied":
+                cfg.set(cfg.auto_start, enabled, save=True)
+        except Exception as exc:
+            status, message = "save_failed", str(exc)
+        finally:
+            _login_pending.release()
+        notify({"version": 1, "status": status, "enabled": bool(cfg.auto_start.value), "message": message})
+
+    class LoginChange(Worker):
+        def run(self):
+            try:
+                status = "applied" if apply_login_startup_preference(enabled) else "cancelled"
+                message = ""
+            except Exception as exc:
+                status, message = "failed", str(exc)
+            post(lambda: finish(status, message))
+
+    try:
+        LoginChange().start()
+    except Exception:
+        _login_pending.release()
+        raise
+    return {"version": 1, "status": "pending"}

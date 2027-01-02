@@ -80,7 +80,7 @@ def test_mode_routes_without_flipping_the_resident_switch():
     bridge._on_enabled_changed.assert_not_called()
 
 
-def test_mode_round_trip_without_starting_or_rewriting_credentials(tmp_path, monkeypatch):
+def test_mode_round_trip_without_starting_or_rewriting_credentials(tmp_path, monkeypatch, qtbot):
     import json
 
     from plugins.extension_host.managers.plugin_manager import PluginManager
@@ -92,7 +92,11 @@ def test_mode_round_trip_without_starting_or_rewriting_credentials(tmp_path, mon
     path.write_text(json.dumps({"mcpServers": {"wiki": original}}), encoding="utf-8")
     monkeypatch.setattr(pm, "get_mcp_configs", lambda: [path])
     monkeypatch.setattr(pm, "_trigger_plugin_changed_hook", MagicMock())
+    from PyQt5.QtCore import QObject
+
     bridge = _McpListBridge.__new__(_McpListBridge)
+    QObject.__init__(bridge)
+    bridge._modesDone.connect(bridge._on_modes_done)
     bridge.cfg = MagicMock()
     monkeypatch.setattr("plugins.extension_host.services.mcp_settings._manager", lambda: pm)
     bridge._get_servers = pm.get_mcp_servers
@@ -101,7 +105,8 @@ def test_mode_round_trip_without_starting_or_rewriting_credentials(tmp_path, mon
     bridge._update_mcp_token_count = MagicMock()
     for mode in ("auto", "off", "always"):
         bridge._pending_server_switches = {"wiki": (mode, str(path))}
-        bridge._do_debounced_switch()
+        with qtbot.waitSignal(bridge._modesDone):
+            bridge._do_debounced_switch()
         assert bridge._connection_mode(pm.get_mcp_servers()[0]) == mode
         if mode != "always":
             clients.connect_server_background.assert_not_called()

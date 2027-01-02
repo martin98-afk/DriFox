@@ -2629,9 +2629,9 @@ class UIPluginRow(_SidebarRow):
                 self.set_icon(None)
             if self._plugin_name:
                 try:
-                    from ..dependencies import plugin_catalog
+                    from ..dependencies import ui_settings
 
-                    icon_config = plugin_catalog.icon_paths(self._plugin_name)
+                    icon_config = ui_settings.icon_paths(self._plugin_name)
                     icon_path = icon_config.get("dark" if _is_dark else "light") if icon_config else None
                     if icon_path:
                         self.set_icon(QIcon(str(icon_path)))
@@ -3175,9 +3175,9 @@ class TabPanel(QWidget):
         except Exception:
             sidebar_items = []
 
-        from ..dependencies import plugin_catalog
+        from ..dependencies import ui_settings
 
-        pm = plugin_catalog
+        pm = ui_settings
 
         # 用户固定（pin）：优先级最高，固定项置常驻区顶部
         # 条目采集/分组/排序与能力池 plugin.entries 共用同一实现（registries/sidebar_entries）
@@ -3566,9 +3566,9 @@ class TabPanel(QWidget):
         entries = list(getattr(self, "_custom_plugin_entries", []))
         if not entries:
             return
-        from ..dependencies import plugin_catalog
+        from ..dependencies import ui_settings
 
-        pm = plugin_catalog
+        pm = ui_settings
         anchor = self._custom_plugin_row
         # 位置：左缘对齐窗口（侧栏）左缘，从按钮下缘向下展开。弹窗与按钮同
         # 一条竖轴，点完按钮鼠标只需往下移；下方放不下时翻到按钮上方。
@@ -3820,9 +3820,9 @@ class TabPanel(QWidget):
         if info is None:
             return
         try:
-            from ..dependencies import plugin_catalog
+            from ..dependencies import ui_settings
 
-            icon = self._get_plugin_icon(plugin_catalog, info.plugin_name)
+            icon = self._get_plugin_icon(ui_settings, info.plugin_name)
             if icon is not None and not icon.isNull():
                 self._custom_plugin_row.set_icon(icon)
         except Exception:  # noqa: BLE001
@@ -5105,11 +5105,11 @@ class TabPanel(QWidget):
         widget.setVisible(not use_button)
         button = self._list_expand_button
         if use_button:
-            from ..dependencies import plugin_catalog
+            from ..dependencies import ui_settings
 
             icon = QIcon(info.icon_path)
             if icon.isNull():
-                icon = self._get_plugin_icon(plugin_catalog, info.plugin_name)
+                icon = self._get_plugin_icon(ui_settings, info.plugin_name)
             button.setIcon(icon if icon and not icon.isNull() else get_icon("tab切换"))
             label = f"展开{info.label or tab_id}列表"
             button.setToolTip(label)

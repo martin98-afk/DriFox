@@ -5,6 +5,32 @@ from ..core.conversation.message_content import counts_as_session_input
 from ..core.conversation.message_merge import merge_worker_messages
 
 
+def creation_v1(*, streaming, force_in_place, temporary, interactive, handoff):
+    """新建时保护活动会话，交接必须走原绑定路径。只接收交接存在标志。"""
+    return {
+        "version": 1,
+        "draft": bool(streaming and not force_in_place),
+        "temporary": bool(temporary),
+        "async_allowed": bool(interactive and not handoff),
+    }
+
+
+def window_v1(sid, count, limit, before=None):
+    """已恢复完整快照的半开区间。仅传游标，不回读日后可能已变化的存储。"""
+    if type(sid) is not str or not sid or type(count) is not int or count < 0:
+        return None
+    if type(limit) is not int or limit <= 0:
+        return None
+    end = count if before is None else before
+    if type(end) is not int or not 0 <= end <= count:
+        return None
+    start = max(0, end - limit)
+    return {
+        "version": 1, "session_id": sid, "start_index": start, "end_index": end,
+        "has_more_before": start > 0,
+    }
+
+
 def branch_preview(messages):
     view = ChatSession()
     view.messages = messages

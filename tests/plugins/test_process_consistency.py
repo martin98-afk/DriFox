@@ -103,7 +103,7 @@ def _worker():
         def narrowed(directory):
             manifest = read(directory)
             if directory.name == "qt_frontend":
-                manifest["capabilities"].remove("service.tool_service:report_member_activity")
+                manifest["capabilities"].remove("service.tool_service:teams")
             return manifest
 
         with patch.object(distribution, "read_system", narrowed):
@@ -180,12 +180,37 @@ def _desktop():
         settings.ui_theme_style.options.append("plugin-theme")
         settings.set(settings.ui_theme_style, "plugin-theme", save=True)
         settings.llm_primary_agent.value = "probe-agent"
-        from plugins.qt_frontend.dependencies import report_member_activity, teams
+        from plugins.qt_frontend.dependencies import teams
 
         assert not teams().is_team_member(session.session_id)
-        report_member_activity(session.session_id, "thinking")
-        first = step(1)
+        replies = []
+        desktop.command(key, "team_activity_v1", lambda *result: replies.append(result), session.session_id, "", "thinking")
+        assert dispatch.wait_for(lambda: bool(replies), 5000)
+        assert replies == [({"version": 1, "session_id": session.session_id, "applied": False}, None)]
         sid = session.session_id
+        for operation, args in (("query_team_inbox", (sid,)), ("team_retry_v1", (sid, ""))):
+            replies.clear()
+            desktop.command(key, operation, lambda *result: replies.append(result), *args)
+            assert dispatch.wait_for(lambda: bool(replies), 5000)
+            receipt, error = replies[0]
+            assert error is None and receipt["session_id"] == sid and receipt["version"] == 1
+            if operation == "query_team_inbox":
+                assert not receipt["blocked"] and receipt["pending"] == receipt["running"] == 0
+            else:
+                assert receipt["action"] == "continue"
+        assert teams().join_team(sid, "leader", run_id="process-test") is not False
+        for owner, run, applied in ((keys[1], "process-test", None), (key, "stale", False), (key, "process-test", True)):
+            replies.clear()
+            desktop.command(owner, "team_activity_v1", lambda *result: replies.append(result), sid, run, "thinking")
+            assert dispatch.wait_for(lambda: bool(replies), 5000)
+            receipt, error = replies[0]
+            if applied is None:
+                assert receipt is None and error is not None
+            else:
+                assert error is None and receipt["applied"] is applied
+            assert teams().get_member_runtime_status(sid) == ("busy" if applied else "idle")
+        teams().leave_team(sid)
+        first = step(1)
         request = desktop.state(key, "pending_interaction", session_id=sid)
         assert request["request_id"] == first["turns"]["completed"][0] and request["call_id"] == "ask"
         assert not desktop.state(keys[1], "pending_interaction", session_id=sid)
@@ -197,15 +222,14 @@ def _desktop():
             assert result == {"accepted": False}
         assert desktop.state(key, "pending_interaction", session_id=sid) == request
         assert not teams().get_running_tasks(session.session_id)
-        report_member_activity(session.session_id, "idle")
         assert first["pid"] == hub.process.pid != os.getpid()
         dispatch.wait_for(lambda: len(events) >= 2, 500)
         pending = window_actions.pending("A")
         compact = json.loads(settings.file.read_bytes())["UI"]["CompactToolArea"]
         second = step(2)
         with pytest.raises(PermissionError):
-            report_member_activity(session.session_id, "idle")
-        assert not teams().get_running_tasks(session.session_id)
+            teams().get_running_tasks(session.session_id)
+        assert desktop.state(key, "get_current_session") is session
         dispatch.wait_for(lambda: len(events) >= 3 and bool(window_actions.pending("A")), 1000)
         delivered = []
         window_actions.dispatch("A", sid, {"handoff": delivered.append}, busy=lambda: False, running=lambda _: False)

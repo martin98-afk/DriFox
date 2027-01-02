@@ -20,7 +20,9 @@ from __future__ import annotations
 from contextlib import contextmanager
 from typing import Callable, Iterable, Optional
 
-from ..dependencies import conversation_activity
+from types import SimpleNamespace
+
+from ..dependencies import session_activity
 
 
 class ActivityStrip:
@@ -30,7 +32,7 @@ class ActivityStrip:
         self._panel = panel
         self._on_activate = on_activate
         self._ids: list[str] = []  # index → session_id（与 panel 的 tab index 对齐）
-        self._rows: dict[str, conversation_activity.ActivityRow] = {}
+        self._rows: dict[str, SimpleNamespace] = {}
         self._positions: dict[str, int] = {}
         self._active_session = ""
         self._unread: set[str] = set()  # 后台运行结束、未读滞留的会话（保留至已读）
@@ -64,16 +66,18 @@ class ActivityStrip:
         return session_id in self._unread
 
     # ── 数据投影（由 ConversationService.activity_table 监听器驱动）──
-    def apply(self, session_id: str, row: Optional[conversation_activity.ActivityRow]) -> None:
+    def apply(self, session_id: str, row: object | None) -> None:
         """活动表一行变化：添加 / 更新 / 移除（row None）。"""
-        if not session_id:
+        item = session_activity.item_v1(session_id, row)
+        if item is None:
             return
         prev_muted = self._muted
         self._muted = True
         try:
-            if row is None:
+            if item["removed"]:
                 self._on_removed(session_id)
                 return
+            row = SimpleNamespace(**item)
             previous = self._rows.get(session_id)
             if previous is not None and (previous.state, previous.title, previous.project) == (
                 row.state,
@@ -117,7 +121,7 @@ class ActivityStrip:
         finally:
             self._muted = prev_muted
 
-    def sync(self, rows: Iterable[conversation_activity.ActivityRow]) -> None:
+    def sync(self, rows: Iterable[object]) -> None:
         """全量对齐（绑定活动表监听器时的初始快照 / 修正用）。"""
         rows = list(rows)
         wanted = {r.session_id for r in rows}
@@ -207,7 +211,7 @@ class ActivityStrip:
         idx = self.index_of(session_id)
         if (
             prev is not None
-            and prev.state in (conversation_activity.ActivityState.RUNNING, conversation_activity.ActivityState.WAITING_ANSWER)
+            and prev.retain_unread
             and idx >= 0
             and session_id != self._active_session
         ):
@@ -252,14 +256,14 @@ class ActivityStrip:
         if initials:
             update(idx, initials, color)
 
-    def _render(self, idx: int, row: conversation_activity.ActivityRow) -> None:
+    def _render(self, idx: int, row: SimpleNamespace) -> None:
         panel = self._panel
         panel.update_tab_title(idx, row.title or "对话")
         self._render_project_icon(idx, row.project or "")
-        if row.state == conversation_activity.ActivityState.RUNNING:
+        if row.indicator == "streaming":
             panel.update_tab_streaming(idx, True)
             panel.update_tab_question(idx, False)
-        elif row.state == conversation_activity.ActivityState.WAITING_ANSWER:
+        elif row.indicator == "question":
             panel.update_tab_streaming(idx, False)
             panel.update_tab_question(idx, True)
         else:  # ActivityState.ERROR

@@ -29,6 +29,84 @@ from .model_refresh_service import STATUS_OK, STATUS_UNREACHABLE, now_ts_str
 from .provider_profile import ProviderConfigCollision, apply_provider_save
 
 
+def _provider_target(settings, config_id):
+    if not isinstance(config_id, str) or not config_id:
+        return None
+    if getattr(settings, "secrets_locked", False) or getattr(settings, "_suppress_save_reason", ""):
+        return None
+    saved = settings.llm_saved_providers.value
+    if not isinstance(saved, dict) or not isinstance(saved.get(config_id), dict):
+        return None
+    return saved
+
+
+def select_default_v1(config_id):
+    """Set only the new-session default. Existing windows keep their own selection."""
+    settings = base_settings()
+    if _provider_target(settings, config_id) is None:
+        return {"version": 1, "ok": False}
+    changed = settings.llm_selected_model.value != config_id
+    if changed:
+        settings.set(settings.llm_selected_model, config_id, save=True)
+    return {"version": 1, "ok": True, "changed": changed, "default_id": config_id}
+
+
+def remove_provider_v1(config_id, expected_provider, expected_name):
+    """Commit a confirmed removal against current settings, including legacy defaults."""
+    from ...dependencies import removed_provider
+
+    settings = base_settings()
+    saved = _provider_target(settings, config_id)
+    if saved is None:
+        return {"version": 1, "ok": False}
+    info = saved[config_id]
+    provider = info.get("provider_name", config_id)
+    if provider != expected_provider or (info.get("name") or "") != expected_name:
+        return {"version": 1, "ok": False}
+    remaining = dict(saved)
+    del remaining[config_id]
+    current = settings.llm_selected_model.value
+    changed = current == config_id or (current == provider and current not in remaining)
+    default = next(iter(remaining), "") if changed else current
+    settings.set(settings.llm_saved_providers, remaining, save=not changed)
+    if changed:
+        settings.set(settings.llm_selected_model, default, save=True)
+    try:
+        removed_provider.cleanup_removed(config_id)
+    except Exception as exc:
+        from loguru import logger
+
+        logger.warning("Provider cleanup unavailable: {}", type(exc).__name__)
+    return {"version": 1, "ok": True, "changed": changed, "default_id": default}
+
+
+def provider_choices_v1() -> dict:
+    from ...registries.provider_registry import ProviderRegistry
+
+    return ProviderRegistry.get_instance().editor_choices_v1()
+
+
+def provider_status_v1() -> dict:
+    from ...registries.provider_registry import ProviderRegistry
+
+    return {"version": 1, "ready": ProviderRegistry.get_instance().is_ready()}
+
+
+def on_providers_ready_v1(callback):
+    from ...registries.provider_registry import ProviderRegistry
+
+    ProviderRegistry.get_instance().add_ready_listener(
+        lambda: callback({"version": 1, "event": "providers.ready"})
+    )
+
+
+def warm_provider_choices_v1():
+    """Worker only. The registry coalesces concurrent scans."""
+    from ...registries.provider_registry import ProviderRegistry
+
+    ProviderRegistry.get_instance().ensure_loaded()
+
+
 def save_provider(provider_name: str, form: dict, *, is_new: bool = False) -> dict:
     settings = base_settings()
     if getattr(settings, "secrets_locked", False):

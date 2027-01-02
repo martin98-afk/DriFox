@@ -802,10 +802,8 @@ class ChatBackend:
                 if service is None:
                     return
                 for message in items.values():
-                    payload = public_delivery(message)
+                    payload = public_delivery(message, queued=busy)
                     if payload is not None:
-                        if busy:
-                            payload["pending"] = True
                         service.publish(session_id, ev.SUBAGENT_MAIL_DELIVERED, {"payload": payload})
 
             def append_message(message):

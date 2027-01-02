@@ -134,3 +134,22 @@ def test_schema_replaced_between_validation_and_locked_save(settings, monkeypatc
         name, "visible", "stale", expected_field=schema.get_field("visible"),
     ) == (False, None)
     assert not store.get(name, "visible")
+
+
+def test_local_control_rejects_replaced_fields_and_keeps_secrets_out_of_metadata(settings):
+    import json
+
+    name, schema, registry, _, store = settings
+    view = dependencies.ui_settings
+    description = view.form_description_v1(name)
+    metadata = json.dumps(description)
+    assert not any(key in metadata for key in ("DFX_SETTINGS_UI_TEST_ENV", "synthetic", "hidden", "default", "args"))
+    generation = description["generation"]
+    fields = {row["key"]: row["revision"] for row in description["fields"]}
+    assert view.save_local_control_v1(name, generation, "visible", fields["visible"], " abc ")["actual"] == "abc"
+    assert not view.save_local_control_v1(name, generation, "token", fields["visible"], "invalid")["saved"]
+    assert store.get(name, "token") == "synthetic password only"
+    registry.register(PluginConfigSchema(name, "新代", list(schema.fields)))
+    assert not view.local_form_values_v1(name, generation, list(fields.values()))
+    assert not view.save_local_control_v1(name, generation, "visible", fields["visible"], "stale")["saved"]
+    assert store.get(name, "visible") == "abc"

@@ -56,7 +56,10 @@ def _mcp_settings():
 
     return exports(
         ConnectionSettings(),
-        "statuses", "mode", "reconnect", "set_enabled", "set_modes", "refresh_authorization",
+        "index_v1", "key_page_v1", "catalog_v1", "states_v1", "oauth_v1", "oauth_target_v1",
+        "editor_v1", "submit_editor_v1", "submit_remove_v1", "submit_modes_v1",
+        "row_v1", "valid_recovery", "credential_owner", "is_authorized", "editable", "statuses", "mode",
+        "reconnect", "set_enabled", "set_modes", "refresh_authorization",
         "disconnect", "probe", "clear_probe", "resume", "begin_shutdown", "plugin_unloaded",
         "key_page", "settings_usage_snapshot", "MCPState", "get_credential", "set_credential",
     )

@@ -87,7 +87,7 @@ def test_activity_listener_disposes_with_qt_owner(qapp, monkeypatch):
 
 
 def test_close_finished_background_activity_removes_only_unread_row(panel, monkeypatch):
-    from plugins.qt_frontend import dependencies
+    from plugins.session_service import connection
     from plugins.qt_frontend.widgets.activity_strip import ActivityStrip
     from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
     from plugins.session_events.activity import ActivityRow, ActivityState
@@ -98,7 +98,7 @@ def test_close_finished_background_activity_removes_only_unread_row(panel, monke
         strip.apply(sid, ActivityRow(sid, ActivityState.RUNNING))
     strip.apply("done", None)
     assert strip.is_unread("done") and panel._unread_count == 1
-    monkeypatch.setattr(dependencies, "session_activity", SimpleNamespace(activity=lambda sid: None))
+    monkeypatch.setattr(connection, "_activity", lambda name: lambda sid: None)
 
     class Host(SimpleNamespace):
         _on_tab_close_requested = TabManagerWindow._on_tab_close_requested

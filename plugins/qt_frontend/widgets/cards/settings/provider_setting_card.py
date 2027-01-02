@@ -493,8 +493,12 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             return
         self._is_deleting = True
         try:
-            del self.providers[item.config_id]
-            qconfig.set(self.configItem, self.providers, save=True)
+            result = editor_settings.remove_provider_v1(
+                item.config_id, item.provider_name, item.provider_info.get("name") or ""
+            )
+            if not result["ok"]:
+                return
+            self.providers = dict(qconfig.get(self.configItem) or {})
             self.viewLayout.removeWidget(item)
             for _, _, rows in self._row_groups:
                 if item in rows:
@@ -503,23 +507,9 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             item.hide()
             item.deleteLater()
             self._adjust_view_size()
-            # 同步清理该条目的凭证库残留（历史上只删配置，keyring 条目永久驻留）
-            self._purge_credentials(item.config_id)
-            # [长跑 #40] 删除配置后把该 config_id 从 UsageService 活跃轮询退出：
-            # _active_plan_keys/_active_balance_keys 只在 invalidate 时清理，
-            # 保存/删除路径漏调会让已删配置每 60s 继续抓用量/余额（残留轮询）
-            try:
-                from ....dependencies import provider_usage
-
-                provider_usage.invalidate(item.config_id)
-            except Exception as e:
-                logger.warning(f"[ProviderList] UsageService 失效失败 config_id={item.config_id}: {e}")
             self.providerChanged.emit(self.providers)
-            # 如果删除的是默认服务商，则更新默认服务商
-            if self.default_provider == item.config_id or self.default_provider == item.provider_name:
-                keys = list(self.providers.keys())
-                self.default_provider = keys[0] if keys else ""
-                qconfig.set(self.defaultProviderItem, self.default_provider, save=True)
+            if result["changed"]:
+                self.default_provider = result["default_id"]
                 self.defaultProviderChanged.emit(self.default_provider)
         except Exception as e:
             logger.error(f"[ProviderList] 删除服务商失败: {e}")
@@ -529,23 +519,10 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
             # 在 _is_deleting 恢复后延迟刷新列表，确保 _refresh_items 不被屏障拦截
             QTimer.singleShot(0, self._refresh_items)
 
-    @staticmethod
-    def _purge_credentials(config_id: str):
-        """清理被删服务商在系统凭证库里的残留条目（失败不影响删除流程）
-
-        背景：历史上删除只移除 app.config 里的配置，OS 凭证库条目永久驻留
-        （用户换 key 或删服务商后，旧密钥仍留在系统里）。
-        """
-        if not config_id:
-            return
-        try:
-            from ....dependencies import secret_preferences
-
-            secret_preferences.purge_removed_provider(config_id)
-        except Exception as e:
-            logger.warning(f"[ProviderList] 清理凭证库失败 config_id={config_id}: {e}")
-
     def _select_provider(self, item: ProviderItem):
+        result = editor_settings.select_default_v1(item.config_id)
+        if not result["ok"] or not result["changed"]:
+            return
         for _, _, rows in self._row_groups:
             for row in rows:
                 if row._is_selected != (row is item):
@@ -553,7 +530,6 @@ class ProviderListSettingCard(DynamicHeightExpandCardMixin, ExpandSettingCard):
                     row._apply_selection_style()
         # 默认服务商使用配置 ID
         self.default_provider = item.config_id
-        qconfig.set(self.defaultProviderItem, self.default_provider, save=True)
         self.defaultProviderChanged.emit(self.default_provider)
 
     def refresh_style(self):

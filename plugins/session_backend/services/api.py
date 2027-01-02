@@ -26,6 +26,8 @@ def _history_edits(action, *args, **kwargs):
         "history_set_pinned": history_contracts.set_pinned,
         "history_move": history_contracts.move,
         "history_archive": history_contracts.archive,
+        "archive_one_v1": history_contracts.archive_one_v1,
+        "open_history_v1": history_contracts.open_history_v1,
         "history_manual_title": history_contracts.manual_title,
         "history_generated_title": history_contracts.generated_title,
         "history_archive_version": history_contracts.archive_version,
@@ -143,7 +145,7 @@ def register(services):
     publish_module("engine_registry", "..registries.engine_registry", "EngineRegistry", "create_engine_for_slot")
     publish_module(
         "projection", ".session_projection", "branch_preview", "from_record", "default_title",
-        "count_inputs", "contains_input", "accepts_snapshot", "merge",
+        "count_inputs", "contains_input", "accepts_snapshot", "merge", "window_v1", "creation_v1",
     )
     publish_module("message_merge", "..core.conversation.message_merge", "max_message_ts_ms", "merge_worker_messages")
     publish_module(

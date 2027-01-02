@@ -13,7 +13,7 @@ _refresh_after_reload()，把 _defer_hot_reload 存好的 _rebuild_target 丢掉
 本测试锁定修复后的三个行为：
 1. 开启方向 toggle 不再同步重建细项行（此刻 registry 还是空的，重建只会
    得到空列表），行保留原状，等热重载完成后按 _rebuild_target 重建；
-2. _run_hot_reload 把 _rebuild_target 传给 _refresh_after_reload——开启
+2. 宿主回执把重建目标传给 _refresh_after_reload——开启
    方向的细项行在热重载完成后用恢复后的 registry 重建为全量；
 3. _refresh_after_reload 只在目标组件当前「启用」时才重建——关闭方向的
    热重载会把工具从 registry 注销，此时枚举拿不到全量，重建会把 toggle
@@ -180,7 +180,7 @@ class TestComponentToggleItemSync:
         assert _item_count(card) == 2
 
     def test_hot_reload_consumes_rebuild_target(self, env, qapp):
-        """_run_hot_reload 必须把 _rebuild_target 传给 _refresh_after_reload（回归点 2）
+        """宿主回执必须把重建目标传给 _refresh_after_reload（回归点 2）
 
         修复前无参调用，_rebuild_target 是存而不读的死变量。
         """
@@ -189,7 +189,8 @@ class TestComponentToggleItemSync:
         original = card._refresh_after_reload
         card._refresh_after_reload = lambda items=None: received.append(items)
         try:
-            card._defer_hot_reload(lambda: None, rebuild_items=(_PLUGIN, _COMP))
+            card._on_component_toggled(_PLUGIN, _COMP, not _state["component_enabled"])
+            assert received == []
             _pump(qapp)
         finally:
             card._refresh_after_reload = original

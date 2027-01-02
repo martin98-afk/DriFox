@@ -1,18 +1,5 @@
 # -*- coding: utf-8 -*-
-"""应用自重启：渲染类配置改完能立刻生效的唯一途径。
-
-1. Qt 桌面图形设置在 QApplication 创建前读取。重启时移除由应用设置的环境值，保留外部覆盖。
-2. **剥离一次性内部参数**：--configure-auto-start=* / --startup-error-file=*
-   是开机自启提权 helper 的开关（main.py 在 Qt 加载前处理完就 sys.exit），
-   原样重放会让新进程直接退出，表现为「重启后程序没了」。
-3. **单实例锁**：main.py 中的 SingleInstanceGuard 段目前被注释停用，无需处理
-   锁交接；若日后恢复，需先释放锁再拉起新进程（否则新进程会通知旧窗口后退出）。
-
-安全模式
---------
-托盘菜单通过 ``extra_args`` 注入 ``--safe-mode``（进入）或 ``drop_args`` 剥离
-（退出），只作用于本次拉起的子进程，不写任何持久化配置。
-"""
+"""Qt owns geometry, instance lock, render environment and process handoff."""
 
 from __future__ import annotations
 
@@ -26,12 +13,6 @@ from loguru import logger
 from . import render_env
 
 __all__ = ["build_restart_command", "restart_application"]
-
-# 一次性内部参数前缀（见模块文档细节 2）
-_ONE_SHOT_ARG_PREFIXES = (
-    "--configure-auto-start=",
-    "--startup-error-file=",
-)
 
 # 优雅退出等待上限（ms）：超时未退出则 os._exit 兜底，防清理流程卡住退出
 _QUIT_FALLBACK_MS = 5000
@@ -52,6 +33,7 @@ def entry_script() -> str:
 def build_restart_command(
     extra_args: Sequence[str] = (),
     drop_args: Sequence[str] = (),
+    *, mode: str = "keep",
 ) -> tuple[list[str], str, dict[str, str]]:
     """构造重启命令：``(argv, cwd, env)``，纯函数便于单测。
 
@@ -61,13 +43,9 @@ def build_restart_command(
     - extra_args：追加到原参数之后（去重），如安全模式 ``--safe-mode``
     - drop_args：从原参数中移除，如「退出安全模式重启」剥离 ``--safe-mode``
     """
-    args = [a for a in sys.argv[1:] if not a.startswith(_ONE_SHOT_ARG_PREFIXES)]
-    if drop_args:
-        drop = set(drop_args)
-        args = [a for a in args if a not in drop]
-    if extra_args:
-        existing = set(args)
-        args.extend(a for a in extra_args if a not in existing)
+    from ..dependencies import desktop_process
+
+    args = desktop_process.restart_arguments_v1(sys.argv[1:], mode, extra=list(extra_args), drop=list(drop_args))["arguments"]
     if getattr(sys, "frozen", False):
         argv = [sys.executable, *args]
     else:
@@ -79,6 +57,7 @@ def build_restart_command(
 def restart_application(
     extra_args: Sequence[str] = (),
     drop_args: Sequence[str] = (),
+    *, mode: str = "keep",
 ) -> bool:
     """拉起新进程并退出当前实例。
 
@@ -89,7 +68,7 @@ def restart_application(
     Returns:
         True：新进程已成功拉起（当前实例随后退出）；False：拉起失败，调用方应恢复 UI。
     """
-    argv, cwd, env = build_restart_command(extra_args=extra_args, drop_args=drop_args)
+    argv, cwd, env = build_restart_command(extra_args=extra_args, drop_args=drop_args, mode=mode)
     # 子进程可能先于 aboutToQuit 读取窗口现场，先提交最后一次拖动和会话切换。
     try:
         from ..widgets.tab_manager_window import TabManagerWindow
@@ -113,7 +92,7 @@ def restart_application(
         logger.error(f"[restart] 拉起新进程失败: {e}")
         return False
 
-    logger.info(f"[restart] 已拉起新进程: {argv}")
+    logger.info("[restart] 已拉起新进程")
     _quit_current()
     return True
 

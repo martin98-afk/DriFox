@@ -200,3 +200,12 @@ def test_unbounded_schema_numbers_fit_qt(qtbot, schema):
     qtbot.addWidget(form)
     row = form._rows["size"]
     assert (row.minimum(), row.maximum(), row.singleStep()) == (-(2**31), 2**31 - 1, 2**31 - 1)
+
+
+def test_replaced_action_cannot_run_from_old_form(qtbot, schema):
+    form = PluginConfigForm(_NAME)
+    qtbot.addWidget(form)
+    button = form.search_target("action", "刷新资料")
+    _register([{"key": "action", "type": "text"}])
+    button.click()
+    assert form.findChild(ToolActionDialog) is None

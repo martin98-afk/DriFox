@@ -80,6 +80,7 @@ def register(services):
     services.provide("event_bus", _event_bus)
     services.provide("settings", _settings)
     services.provide("usage", _usage)
+    publish_module("removed_provider", ".provider_usage", "cleanup_removed")
     publish_module(
         "provider_usage", ".provider_usage", "supports_balance", "request_balance", "request_plan",
         "invalidate", "release", "subscribe_balance", "subscribe_plan",
@@ -88,6 +89,8 @@ def register(services):
     publish_module(
         "desktop_process",
         "..utils.desktop_process",
+        "startup_mode_v1",
+        "restart_arguments_v1",
         "prepare_transport",
         "install_native_crash_capture",
         "start_memory_sampling",
@@ -97,7 +100,10 @@ def register(services):
         "prepare_log_files",
         "handle_login_startup_helper",
         "reconcile_login_startup",
-        "apply_login_startup_preference",
+        "system_preferences_v1",
+        "workspace_preference_v1",
+        "save_workspace_preference_v1",
+        "request_login_startup_v1",
         "renderer_pressure_high",
         "watchdog_block_metrics_enabled",
         "watchdog_latency_metrics_enabled",
@@ -210,6 +216,7 @@ def register(services):
         "..utils.app_paths",
         "get_app_data_dir",
         "get_default_workspaces_dir",
+        "project_draft_v1",
         "normalize_workspace_paths",
         "workspace_labels",
     )

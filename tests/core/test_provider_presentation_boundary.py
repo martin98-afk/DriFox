@@ -66,7 +66,7 @@ def test_provider_login_resolves_only_named_hook_once(monkeypatch):
 
 
 def test_public_catalog_never_returns_live_provider(monkeypatch):
-    from plugins.qt_frontend.dependencies import provider_catalog
+    from plugins.cli.dependencies import provider_catalog
 
     raw = SimpleNamespace(name="demo", api_key="private", capabilities={"login_hook": lambda: None})
     registry = SimpleNamespace(get=lambda name: raw, all=lambda: [raw])

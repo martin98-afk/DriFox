@@ -2,17 +2,12 @@
 
 from . import _manager
 from .api import _host_service
+from .ui_sources import review_trial as review_trial
 from .mcp_settings import apply_modes as apply_modes, connection_mode as connection_mode, remove_user_server as remove_user_server
 from .mcp_settings import save_editor as save_editor, server_description as server_description
 from .mcp_settings import source_owner as source_owner, user_source as user_source
 from .ui_catalog import command_options as command_options, edit_metadata as edit_metadata, entry_group as entry_group
 from .ui_catalog import icon_paths as icon_paths, search_entries as search_entries, ui_entries as ui_entries
-
-
-def review_trial(**request):
-    from .studio import review_trial as review
-
-    return review(**request)
 
 
 def get_schema(name):
@@ -199,6 +194,22 @@ def visible_component_items(plugin, component):
     return items
 
 
+def switch_rows_v1(plugin, component):
+    """Project item identities and effective state together. No executable filters cross the view boundary."""
+    accepts = item_filter(plugin, component)
+    return [
+        {
+            "key": f"item:{plugin}:{component}:{item.id}",
+            "id": item.id,
+            "label": item.display_label,
+            "detail": item.description,
+            "switch": True,
+            "checked": accepts(item.id),
+        }
+        for item in visible_component_items(plugin, component)
+    ]
+
+
 def declared_context_items(plugin):
     """上下文流水线诊断只读已安装插件的声明，不补入已删除的旧禁用条目。"""
     from ..component_items import list_component_items
@@ -308,6 +319,45 @@ def submit_switch(key, enabled, *, components, defer):
 
     defer(finish, receipt.copy())
     return receipt
+
+
+def switch_v1(key, enabled, *, components, observe=None):
+    """Commit a scoped switch, then let the host schedule its own one-shot reload.
+
+    The transport can deliver progress to a local observer. No handler or
+    manager escapes in the receipt, and a disconnected view cannot cancel a save.
+    """
+    from loguru import logger
+
+    from ..dependencies import dispatch
+
+    def schedule(finish, receipt):
+        receipt["version"] = 1
+
+        def notify(state):
+            if observe is not None:
+                try:
+                    observe(dict(receipt, state=state))
+                except Exception:
+                    logger.exception("组件开关回执未能送达")
+
+        def run():
+            notify("reloading")
+            try:
+                result = finish()
+                applied = any(result.values()) if isinstance(result, dict) else bool(result)
+            except Exception:
+                logger.exception("组件开关已保存，重载失败")
+                notify("failed")
+            else:
+                notify("applied" if applied else "unchanged")
+
+        dispatch.post(run)
+
+    if observe is not None and not callable(observe):
+        raise ValueError("无效的开关回执接收者")
+    receipt = submit_switch(key, enabled, components=components, defer=schedule)
+    return dict(receipt, version=1, state="queued") if receipt else None
 
 
 def component_state(name, component, registered_count):

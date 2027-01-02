@@ -52,6 +52,37 @@ def invalidate(config_id):
     UsageService.get_instance().invalidate(config_id)
 
 
+def cleanup_removed(config_id):
+    """Only retire absent accounts. Keep keyring I/O off the UI thread."""
+    from threading import Thread
+
+    from loguru import logger
+
+    from ..utils.config import Settings
+    from ..utils.secret_preferences import purge_removed_provider
+
+    cfg = Settings.get_instance()
+    providers = cfg.llm_saved_providers.value
+    if not isinstance(config_id, str) or not config_id or not isinstance(providers, dict) or config_id in providers:
+        return
+    if getattr(cfg, "secrets_locked", False):
+        return
+    try:
+        invalidate(config_id)
+    except Exception as exc:
+        logger.warning("Provider usage cleanup failed: {}", type(exc).__name__)
+
+    def purge():
+        try:
+            # Rechecks membership immediately before accessing the credential store.
+            if not getattr(cfg, "secrets_locked", False):
+                purge_removed_provider(config_id)
+        except Exception as exc:
+            logger.warning("Provider credential cleanup failed: {}", type(exc).__name__)
+
+    Thread(target=purge, name="RemovedProviderCleanup", daemon=False).start()
+
+
 def release(config_id):
     UsageService.get_instance().unregister(config_id)
 

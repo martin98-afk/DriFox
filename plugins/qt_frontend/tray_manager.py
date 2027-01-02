@@ -15,7 +15,7 @@ from PyQt5.QtCore import QAbstractNativeEventFilter, QObject, Qt, QTimer, QUrl, 
 from PyQt5.QtGui import QDesktopServices, QIcon
 from PyQt5.QtWidgets import QApplication, QSystemTrayIcon
 
-from .dependencies import safe_mode
+from .dependencies import desktop_process
 
 
 class _HotkeyBridge(QObject):
@@ -281,7 +281,7 @@ class TrayManager(QObject):
 
         menu.add_icon_action(AppIcon.SYNC, "重启", self._restart_application)
         # 安全模式入口：正常模式显示进入，安全模式进程内显示退出
-        if safe_mode.is_safe_mode():
+        if desktop_process.startup_mode_v1()["mode"] == "safe":
             menu.add_icon_action(AppIcon.VPN, "退出安全模式重启", self._restart_normal_mode)
         else:
             menu.add_icon_action(AppIcon.VPN, "安全模式重启", self._restart_in_safe_mode)
@@ -964,22 +964,21 @@ class TrayManager(QObject):
         """
         from .utils import app_restart as restart
 
-        drop = [safe_mode.SAFE_MODE_FLAG] if safe_mode.is_safe_mode() else []
-        if not restart.restart_application(drop_args=drop):
+        if not restart.restart_application(mode="normal"):
             self._notify_restart_failed()
 
     def _restart_in_safe_mode(self) -> None:
         """安全模式重启：新进程带 --safe-mode，只加载系统插件"""
         from .utils import app_restart as restart
 
-        if not restart.restart_application(extra_args=[safe_mode.SAFE_MODE_FLAG]):
+        if not restart.restart_application(mode="safe"):
             self._notify_restart_failed()
 
     def _restart_normal_mode(self) -> None:
         """退出安全模式重启：从新进程命令行剥离 --safe-mode"""
         from .utils import app_restart as restart
 
-        if not restart.restart_application(drop_args=[safe_mode.SAFE_MODE_FLAG]):
+        if not restart.restart_application(mode="normal"):
             self._notify_restart_failed()
 
     def _notify_restart_failed(self) -> None:

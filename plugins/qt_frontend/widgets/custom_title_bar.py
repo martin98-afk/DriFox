@@ -764,10 +764,10 @@ class SidebarPageButton(CustomTabButton):
             return
         icon = QIcon(self._icon_path)
         if icon.isNull() and self._plugin_name:
-            from ..dependencies import plugin_catalog
+            from ..dependencies import ui_settings
             from ..utils.theme_manager import theme_manager
 
-            paths = plugin_catalog.icon_paths(self._plugin_name)
+            paths = ui_settings.icon_paths(self._plugin_name)
             if paths:
                 theme = "light" if theme_manager.is_light_theme() else "dark"
                 icon = QIcon(str(paths.get(theme) or ""))

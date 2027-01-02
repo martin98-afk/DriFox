@@ -77,7 +77,7 @@ def test_switch_mode_requires_explicit_restart(guide, monkeypatch, safe):
     restart.assert_not_called()
     monkeypatch.setattr(ConfirmDialog, "exec_", lambda dialog: dialog.confirmed.emit())
     button.click()
-    restart.assert_called_once_with(**{("drop_args" if safe else "extra_args"): [onboarding.safe_mode.SAFE_MODE_FLAG]})
+    restart.assert_called_once_with(mode="normal" if safe else "safe")
 
 
 def test_setup_actions_stay_together_on_narrow_window(guide, qtbot):

@@ -644,21 +644,21 @@ class OpenAIChatToolWindow(
         # perf: (#6a) provider 就绪监听：未就绪挂起的模型配置补刷由 registry
         # 就绪 fire 触发。弱引用判活照抄 _enqueue_observer 模式：回调只做
         # 判活 + 信号发射（fire 可能来自后台 warmup 线程，不可持锁直改 UI）
-        from .dependencies import provider_catalog
+        from .dependencies import editor_settings
 
         _mw_weak2 = weakref.ref(self)
 
-        def _providers_ready_observer():
+        def _providers_ready_observer(_event):
             mw = _mw_weak2()
             if mw is None or getattr(mw, "_is_destroyed", False):
                 return
             mw._providers_ready.emit()
 
-        if not provider_catalog.is_ready():
+        if not editor_settings.provider_status_v1()["ready"]:
             self._providers_ready_observer = _providers_ready_observer  # 保活引用
             self._providers_ready.connect(self._on_providers_ready, Qt.QueuedConnection)
             # 注册时可能已经就绪并同步回调，必须先连接本地信号。
-            provider_catalog.add_ready_listener(_providers_ready_observer)
+            editor_settings.on_providers_ready_v1(_providers_ready_observer)
         # perf: (#6a) 已就绪则不注册（第二窗/晚启动窗口走原同步路径，零额外开销）
 
         # 动作队列观察者：enqueue 可能来自任意线程（工具 worker / 主线程定时器），
@@ -763,9 +763,9 @@ class OpenAIChatToolWindow(
         if hasattr(self, "_tool_control_card") and self._tool_control_card is not None:
             self._tool_control_card.set_controller(self._tool_permission_controller)
         # 连接插件热更新信号
-        from .dependencies import ui_control
+        from .dependencies import desktop_runtime
 
-        self._release_plugin_changes = ui_control.subscribe(self._on_plugin_hot_reload)
+        self._release_plugin_changes = desktop_runtime.subscribe_changes_v1(self._on_plugin_hot_reload)
         self.destroyed.connect(self._release_plugin_changes)
         # 注册工具热重载风险通知监听（进程级一次）
         self._register_tool_reload_notice()
@@ -4384,22 +4384,20 @@ class OpenAIChatToolWindow(
 
     def _sync_team_member_runtime_status(self, state: str) -> None:
         """将 AI 状态同步到团队成员 runtime 状态（按当前会话成员身份；非成员静默跳过）"""
-        from drifox_zero.application import submit
-        from .dependencies import report_member_activity
-
-        # 普通会话没有团队状态，首次绑定团队能力也不能发生在其流式路径上。
-        if "_team_run_id" in self.__dict__ and not self._team_run_id:
+        run_id = self.__dict__.get("_team_run_id", "")
+        if "_team_run_id" in self.__dict__ and not run_id:
             return
         member_id = _mw_team_member_id(self)
-        if not member_id:
+        backend = self.__dict__.get("backend")
+        if not member_id or backend is None:
             return
 
-        def done(reply):
-            if error := reply.exception():
+        def done(receipt, error):
+            if error:
                 logger.debug(f"[Team] 成员状态同步失败: {error}")
 
         try:
-            submit(report_member_activity, done, member_id, state)
+            backend.submit_team_activity(member_id, run_id, state, done)
         except (LookupError, RuntimeError, OSError):
             logger.debug("[Team] 团队服务未就绪")
 
@@ -5551,9 +5549,10 @@ class OpenAIChatToolWindow(
 
     def _show_reload_status(self, name):
         """同一插件只显示一次失败提示，恢复或卸载时自动清掉。"""
-        from .dependencies import ui_control
+        from .dependencies import desktop_runtime
 
-        outcome, receipt = ui_control.reload_outcome(name)
+        status = desktop_runtime.reload_status_v1(name)
+        outcome, receipt = status["state"], status["detail"]
         parent = TabManagerWindow.get_instance() or self.window()
         existing = next(
             # 提示条直接挂在宿主下。普通保存不需要为此遍历所有历史消息及其子控件。

@@ -3,7 +3,6 @@
 
 Run: pytest tests/plugins/test_local_mcp_gateway.py -v
 """
-import inspect
 import json
 import urllib.request
 
@@ -73,11 +72,21 @@ def test_port_is_dynamic_and_unregister(gateway):
     assert "error" in body
 
 
-def test_unload_hook_calls_unregister():
+def test_unload_hook_calls_unregister(gateway, monkeypatch):
     from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 
-    src = inspect.getsource(UIPluginRegistry.unload_plugin)
-    assert "unregister_plugin" in src
+    from plugins.tool_backend.runtime import local_mcp_gateway
+
+    monkeypatch.setattr(local_mcp_gateway, "_gateway", gateway)
+    registry = UIPluginRegistry()
+    registry.register_input_button("browser", "probe")
+    gateway.register("browser", lambda req: {"text": "ok"}, plugin="browser", tools=[])
+    gateway.register("other", lambda req: {"text": "ok"}, plugin="other", tools=[])
+    request = {"jsonrpc": "2.0", "id": 4, "method": "tools/list"}
+    assert "result" in _post(gateway, request)[1]
+    assert registry.unload_plugin("browser")
+    assert "error" in _post(gateway, request)[1]
+    assert "result" in _post(gateway, request, path="/mcp/other")[1]
 
 
 def test_tools_call_with_image_content_blocks(gateway):

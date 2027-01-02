@@ -11,7 +11,7 @@ import weakref
 from loguru import logger
 from PyQt5.QtWidgets import QVBoxLayout
 
-from ....dependencies import constants, editor_settings, model_metadata, provider_catalog
+from ....dependencies import constants, editor_settings, model_metadata
 from ....utils.provider_ui_meta import get_auth_type, get_preset_urls
 from ...capability_badges import effort_values_of
 from .provider_display import provider_icon_uri
@@ -191,6 +191,7 @@ class ProviderEditWebCard(ProviderForm):
     # ── schema ──────────────────────────────────────
 
     def _schema(self) -> dict:
+        choices = editor_settings.provider_choices_v1()
         rows = []
         if self.is_new and not self.preset_provider:
             rows.append(
@@ -199,7 +200,7 @@ class ProviderEditWebCard(ProviderForm):
                     "key": "pe:field:provider_type",
                     "title": "供应商",
                     "options": [
-                        {"value": n, "label": n} for n in dict.fromkeys([_CUSTOM_PROVIDER, *provider_catalog.names()])
+                        {"value": n, "label": n} for n in dict.fromkeys([_CUSTOM_PROVIDER, *choices["names"]])
                     ],
                 }
             )
@@ -258,7 +259,7 @@ class ProviderEditWebCard(ProviderForm):
         if self._has_login():
             rows.append({"type": "status", "key": "pe:login_result", "hideWhenEmpty": True})
         if not self.preset_provider:
-            cap_types = ["chat"] + provider_catalog.capability_types()
+            cap_types = choices["capabilities"]
             rows.append(
                 {
                     "type": "input",

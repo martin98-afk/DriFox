@@ -66,7 +66,7 @@ def test_project_selector_card_close_event_disables_all_drops(qtbot, monkeypatch
     assert panel._project_drop_targets == targets
     assert all(target.acceptDrops() for target in targets)
     # 真正执行退出流程，用替身隔离进程级服务并记录关闭瞬间各热区的状态。
-    for service in ("ui_control", "lsp_settings", "local_service", "sync"):
+    for service in ("desktop_runtime", "lsp_settings", "personal_sync"):
         monkeypatch.setattr(dependencies, service, MagicMock())
     monkeypatch.setattr(WebViewPool, "get_instance", MagicMock())
     monkeypatch.setattr(TabManagerWindow, "_instance", None)
@@ -89,7 +89,12 @@ def test_project_selector_card_close_event_disables_all_drops(qtbot, monkeypatch
         state.stop.side_effect = RuntimeError("旧信号已经断开")
     release = MagicMock(wraps=panel.release_project_drop_targets)
     monkeypatch.setattr(panel, "release_project_drop_targets", release)
+    release_api = MagicMock()
+    host.__dict__["_release_api"] = release_api
     TabManagerWindow.cleanup(host)
+    dependencies.desktop_runtime.stop.assert_called_once_with()
+    dependencies.personal_sync.shutdown.assert_called_once_with()
+    release_api.assert_called_once_with()
     if desktop != "legacy":
         state.save.assert_called_once_with()
         state.stop.assert_called_once_with()

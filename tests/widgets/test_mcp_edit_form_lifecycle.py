@@ -46,7 +46,7 @@ def test_close_releases_one_use_form(editor):
     assert controller._mcp_edit_card.content_layout.count() == 0
 
 
-def test_replaced_form_cannot_save_the_next_editor(editor):
+def test_replaced_form_cannot_save_the_next_editor(qtbot, editor):
     controller, source = editor
     controller._show_mcp_add_card()
     old = controller._mcp_edit_popup
@@ -56,12 +56,13 @@ def test_replaced_form_cannot_save_the_next_editor(editor):
     source.update_mcp_server.assert_not_called()
     source.add_mcp_server.assert_not_called()
     current.saved.emit({"name": "renamed", "command": "node"})
+    qtbot.waitUntil(lambda: controller._mcp_edit_popup is None)
     source.update_mcp_server.assert_called_once_with("wiki", {"name": "renamed", "command": "node"})
     assert controller._mcp_edit_popup is None
 
 
 @pytest.mark.parametrize("editing", [True, False])
-def test_failed_storage_keeps_editor_and_allows_retry(editor, editing):
+def test_failed_storage_keeps_editor_and_allows_retry(qtbot, editor, editing):
     controller, source = editor
     data = {"name": "wiki" if editing else "mail", "command": "node"}
     if editing:
@@ -76,6 +77,7 @@ def test_failed_storage_keeps_editor_and_allows_retry(editor, editing):
     form.commandEdit.setText("node")
     form.nameEdit.setText(data["name"])
     controller._on_mcp_edit_saved(data)
+    qtbot.waitUntil(lambda: form.isEnabled())
     assert controller._mcp_edit_popup is form
     assert form.nameEdit.text() == data["name"] and form.commandEdit.text() == "node"
     assert form._error.text() and "private-detail" not in form._error.text()
@@ -83,23 +85,25 @@ def test_failed_storage_keeps_editor_and_allows_retry(editor, editing):
     save.side_effect = None
     save.return_value = True if editing else None
     form._on_save()
+    qtbot.waitUntil(lambda: controller._mcp_edit_popup is None)
     assert save.call_count == 2 and controller._mcp_edit_popup is None
 
 
-def test_new_server_does_not_overwrite_existing_name(editor):
+def test_new_server_does_not_overwrite_existing_name(qtbot, editor):
     controller, source = editor
     controller._show_mcp_add_card()
     form = controller._mcp_edit_popup
     form.nameEdit.setText("wiki")
     form.commandEdit.setText("node")
     form._on_save()
+    qtbot.waitUntil(lambda: form.isEnabled())
     assert controller._mcp_edit_popup is form and form._error.text()
     source.update_mcp_server.assert_not_called()
     source.add_mcp_server.assert_not_called()
 
 
 @pytest.mark.parametrize("servers", [[], [{"name": "wiki", "_source": "/other/.mcp.json"}]])
-def test_json_draft_survives_removed_or_replaced_source(editor, servers):
+def test_json_draft_survives_removed_or_replaced_source(qtbot, editor, servers):
     controller, source = editor
     controller._show_mcp_edit_card("wiki", {"name": "wiki", "command": "node", "_source": "/user-custom/.mcp.json"})
     controller._settings_popup.mcpListCard._get_servers.return_value = servers
@@ -107,13 +111,14 @@ def test_json_draft_survives_removed_or_replaced_source(editor, servers):
     draft = '{"name": "renamed", "command": "node"}'
     form.jsonEdit.setPlainText(draft)
     form._on_save()
+    qtbot.waitUntil(lambda: form.isEnabled())
     assert controller._mcp_edit_popup is form and form._error.text()
     assert form.jsonEdit.toPlainText() == draft
     source.update_mcp_server.assert_not_called()
     source.add_mcp_server.assert_not_called()
 
 
-def test_edit_signal_preserves_original_name_and_file_when_payload_omits_name(editor):
+def test_edit_signal_preserves_original_name_and_file_when_payload_omits_name(qtbot, editor):
     controller, source = editor
     original = "/user-custom/.mcp.json"
     controller._settings_popup.mcpListCard._get_servers.return_value = [{"name": "wiki", "_source": original}]
@@ -121,6 +126,7 @@ def test_edit_signal_preserves_original_name_and_file_when_payload_omits_name(ed
     form = controller._mcp_edit_popup
     form.jsonEdit.setPlainText('{"name": "renamed", "command": "node"}')
     form._on_save()
+    qtbot.waitUntil(lambda: controller._mcp_edit_popup is None)
     name, data = source.update_mcp_server.call_args.args
     assert (name, data["name"], data["_source"]) == ("wiki", "renamed", original)
     source.add_mcp_server.assert_not_called()
@@ -146,3 +152,32 @@ def test_mode_buttons_follow_current_form_only(editor, qtbot):
     shell.closed.emit()
     controller._refresh_mcp_mode_buttons(True)
     assert buttons.count() == 0
+
+def test_blocked_save_does_not_freeze_or_close_a_replacement_form(editor, qtbot):
+    from threading import Event
+
+    controller, source = editor
+    entered, release = Event(), Event()
+
+    def save(*args):
+        entered.set()
+        return release.wait(5)
+
+    source.add_mcp_server.side_effect = save
+    controller._show_mcp_add_card()
+    original = controller._mcp_edit_popup
+    try:
+        original.saved.emit({"name": "test", "command": "node"})
+        qtbot.waitUntil(entered.is_set)
+        assert not original.isEnabled()
+        controller._show_mcp_add_card()
+        replacement = controller._mcp_edit_popup
+        assert replacement.isEnabled() and replacement is not original
+    finally:
+        release.set()
+    from plugins.tool_backend.services.mcp_settings import _writes
+
+    finished = _writes.submit(lambda: None)
+    qtbot.waitUntil(finished.done)
+    assert controller._mcp_edit_popup is replacement
+    source.add_mcp_server.assert_called_once()

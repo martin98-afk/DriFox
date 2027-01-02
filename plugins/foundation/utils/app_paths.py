@@ -105,3 +105,17 @@ def workspace_labels(roots):
             next_number[key] = number + 1
         next_number[name.casefold()] = 2
         yield name, root
+
+
+def project_draft_v1(name: str, original: str, existing: list[str], paths: list[str],
+                     initial: list[str], workspaces_only: bool) -> dict:
+    """Validate a draft without probing disk or granting access to the selected paths."""
+    name = name.strip()
+    key = name.casefold()
+    error = ""
+    if name and key != original.strip().casefold() and any(key == other.strip().casefold() for other in existing):
+        error = "duplicate"
+    elif "\x00" in name or (not paths and (name in {".", ".."} or "/" in name or "\\" in name or os.path.splitdrive(name)[0])):
+        error = "invalid_name"
+    changed = not workspaces_only or (bool(paths) and paths != initial)
+    return {"version": 1, "name": name, "error": error, "can_submit": bool(name and not error and changed)}

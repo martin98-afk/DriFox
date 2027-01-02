@@ -17,6 +17,15 @@ from loguru import logger
 
 from . import _manager
 from . import desktop_plugins
+from .skill_catalog import command_catalog_v1 as command_catalog_v1, skill_detail_v1 as skill_detail_v1
+from .ui_catalog import (
+    command_options as command_options_v1,
+    edit_metadata as edit_metadata_v1,
+    entry_group as entry_group_v1,
+    directory_v1 as directory_v1,
+    layout_allowed_v1 as layout_allowed_v1,
+    navigation_v1 as navigation_v1,
+)
 from .preferences import assistant_keys, assistant_row, preferences, save_assistant
 from ..contracts.plugin_display import plugin_display_name
 from ..managers import plugin_config_store
@@ -245,8 +254,8 @@ class CatalogueSchema:
     generation: str
 
 
-def _catalogue_schema(schema):
-    """List/search metadata only: no defaults, action arguments or hidden fields."""
+def _schema_generation(schema):
+    """Opaque identity for a live schema or field. Discard its token on collection."""
     if schema is None:
         return None
     identity = id(schema)
@@ -262,6 +271,17 @@ def _catalogue_schema(schema):
             current = (ref(schema, released), uuid4().hex)
             _SCHEMA_TOKENS[identity] = current
         token = current[1]
+    return token
+
+
+def search_versions_v1():
+    return {schema.plugin_name: _schema_generation(schema) for schema in schemas()}
+
+
+def _catalogue_schema(schema):
+    if schema is None:
+        return None
+    token = _schema_generation(schema)
     return CatalogueSchema(schema.title, tuple(CatalogueField(f.key, f.label, f.description, f.collapsed_group)
                          for f in schema.form_fields), token)
 
@@ -296,6 +316,8 @@ def catalogue():
 
 def icon_paths(plugin, *, generation=None):
     """Resolve icons lazily for the current plugin, never stale catalogue generations."""
+    if generation is None:
+        return desktop_plugins.icon_paths(plugin)
     pm = _manager()
     info = pm.get_plugin(plugin) if pm.is_initialized() else None
     if info is None or (generation is not None and generation != _generation(info)):
@@ -353,3 +375,80 @@ def save_server_key(name, source, value):
         return False
     plugin = source_owner(row)
     return bool(plugin and mcp.set_credential(plugin, name, value.strip()))
+
+
+def retry_failed_v1(name, generation):
+    """A queued retry cannot target an installation that replaced the displayed one."""
+    info = _manager().get_plugin(name)
+    if info is None or not generation or _generation(info) != generation:
+        return {"version": 1, "state": "stale"}
+    result = desktop_plugins.retry_plugin(name)
+    return {"version": 1, "state": "attempted" if result else "unchanged"}
+
+
+_FORM_ATTRIBUTES = (
+    "key", "label", "type", "placeholder", "description", "min", "max", "step", "rows", "required",
+    "collapsed_group", "compact",
+)
+
+
+def form_description_v1(plugin):
+    """Display declarations only. Actions, effective values and defaults stay off the descriptor."""
+    schema = schema_for(plugin)
+    if schema is None:
+        return None
+    fields = []
+    for field in schema.form_fields:
+        row = {key: getattr(field, key) for key in _FORM_ATTRIBUTES}
+        row["revision"] = _schema_generation(field)
+        if field.type == "link":
+            row["url"] = field.url
+        elif field.type == "select":
+            row["options"] = [list(option) for option in field.options]
+        fields.append(row)
+    return {"version": 1, "generation": _schema_generation(schema), "title": schema.title, "fields": fields}
+
+
+def _current_form(plugin, generation):
+    schema = schema_for(plugin)
+    return schema if generation and _schema_generation(schema) == generation else None
+
+
+def local_form_values_v1(plugin, generation, revisions):
+    """Trusted local desktop only. Never publish effective values in search or change notifications."""
+    schema = _current_form(plugin, generation)
+    if schema is None or [_schema_generation(field) for field in schema.form_fields] != revisions:
+        return {}
+    return form_values(plugin, expected_schema=schema)
+
+
+def _current_control(schema, key, revision):
+    if schema is not None:
+        matches = [field for field in schema.fields if field.key == key]
+        if len(matches) == 1 and not matches[0].hidden and _schema_generation(matches[0]) == revision:
+            return matches[0]
+    return None
+
+
+def matches_local_field(plugin, generation, revision, field):
+    """Bridge legacy assistant notifications only when the exact registered control is still live."""
+    return field is not None and _current_control(_current_form(plugin, generation), field.key, revision) is field
+
+
+def local_form_action(plugin, generation, key, revision):
+    """Local adapter for the existing tool dialog. Clients cannot supply tool names or arguments."""
+    field = _current_control(_current_form(plugin, generation), key, revision)
+    return field.action if field and field.type == "action" else None
+
+
+def save_local_control_v1(plugin, generation, key, revision, value):
+    schema = _current_form(plugin, generation)
+    field = _current_control(schema, key, revision)
+    if not field or field.type in ("link", "action"):
+        return {"version": 1, "saved": False, "actual": None}
+    if field.type == "number":
+        value = str(value)
+    elif field.type not in ("select", "model", "bool") and isinstance(value, str):
+        value = value.strip()
+    saved, actual = save_form_field(plugin, key, value, expected_field=field, expected_schema=schema)
+    return {"version": 1, "saved": saved, "actual": actual}

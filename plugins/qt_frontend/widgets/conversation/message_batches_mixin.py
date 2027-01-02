@@ -412,53 +412,32 @@ class MessageBatchMixin(ConversationHost):
             return 600
 
     def _history_window_for_display(self, session) -> List[Dict[str, Any]]:
-        """为首屏读取有限历史窗口，失败或未持久化会话时回退全量消息。"""
-        messages = list(session.messages)
-        self._history_window_active = False
-        reader = getattr(self.history_manager, "get_session_message_window", None)
-        if not callable(reader) or len(messages) <= self._history_window_limit:
-            self._history_loaded_start = 0
-            return messages
-        try:
-            result = reader(session.session_id, limit=self._history_window_limit)
-        except Exception as exc:  # noqa: BLE001 - 历史窗口失败不影响会话打开
-            logger.debug(f"[HistoryWindow] 首屏窗口读取失败，回退全量: {exc}")
-            self._history_loaded_start = 0
-            return messages
-        window = result.get("messages") if isinstance(result, dict) else None
-        start = int(result.get("start_index", 0) or 0) if isinstance(result, dict) else 0
-        count = (
-            int(result.get("message_count", len(messages)) or len(messages))
-            if isinstance(result, dict)
-            else len(messages)
-        )
-        if not isinstance(window, list) or not window or start <= 0 or count <= len(window):
-            self._history_loaded_start = 0
-            return messages
-        self._history_window_active = True
-        self._history_loaded_start = start
-        self._history_has_more_before = bool(result.get("has_more_before", start > 0))
-        return window
+        """窗口和后续页使用同一个已恢复的会话快照。"""
+        from ...dependencies import session_projection
+
+        messages = session.messages
+        page = session_projection.window_v1(session.session_id, len(messages), self._history_window_limit)
+        self._history_window_sid = session.session_id
+        self._history_loaded_start = page["start_index"] if page else 0
+        self._history_window_active = self._history_has_more_before = bool(self._history_loaded_start)
+        return list(messages[self._history_loaded_start :])
 
     def _load_more_history_window(self) -> bool:
         """读取一页更早消息并插入当前投影，返回是否成功插入。"""
+        from ...dependencies import session_projection
+
         if not self._history_window_active or not self._history_has_more_before:
             return False
         session = self.session_manager.get_current_session()
-        reader = getattr(self.history_manager, "get_session_message_window", None)
-        if session is None or not callable(reader):
+        if session is None or session.session_id != getattr(self, "_history_window_sid", None):
             return False
-        try:
-            result = reader(
-                session.session_id, before_index=self._history_loaded_start, limit=self._history_window_limit
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.debug(f"[HistoryWindow] 追加窗口读取失败: {exc}")
-            return False
-        older = result.get("messages") if isinstance(result, dict) else None
-        if not isinstance(older, list) or not older:
+        result = session_projection.window_v1(
+            session.session_id, len(session.messages), self._history_window_limit, self._history_loaded_start
+        )
+        if not result or result["start_index"] == result["end_index"]:
             self._history_has_more_before = False
             return False
+        older = session.messages[result["start_index"] : result["end_index"]]
 
         old_start = self._visible_batch_start
         old_batches = list(self._message_batch)

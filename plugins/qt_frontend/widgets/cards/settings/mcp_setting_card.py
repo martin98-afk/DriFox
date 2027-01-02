@@ -127,12 +127,15 @@ def _resolve_mcp_server_icon(server_data: dict):
     按当前主题取 light/dark，缺失或读取失败静默回退。
     """
     source = server_data.get("_source", "")
-    if not source or not str(source).endswith(".json"):
-        return None
+    owner = server_data.get("icon_owner")
+    if not owner:
+        if not source or not str(source).endswith(".json"):
+            return None
+        owner = Path(str(source).replace(chr(92), "/")).parent.name
     try:
-        from ....dependencies import plugin_catalog
+        from ....dependencies import ui_settings
 
-        icon_config = plugin_catalog.icon_paths(Path(str(source).replace("\\", "/")).parent.name)
+        icon_config = ui_settings.icon_paths(owner)
         if not icon_config:
             return None
         icon_path = icon_config.get("dark" if isDarkTheme() else "light")
@@ -155,6 +158,7 @@ class MCPEditCard(QWidget):
     """
 
     saved = pyqtSignal(dict)
+    saveFinished = pyqtSignal(dict)
     closed = pyqtSignal()
 
     def __init__(self, server_data: dict = None, parent=None):
@@ -561,6 +565,8 @@ class MCPEditCard(QWidget):
             self.headersEdit.setSizePolicy(QSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred))
 
     def _on_save(self):
+        if not self.isEnabled():
+            return
         if self._json_mode:
             # JSON 模式：支持标准 mcpServers 格式和简化格式
             json_text = self.jsonEdit.toPlainText()
@@ -687,9 +693,9 @@ class MCPServerRow(CardWidget):
     def _has_oauth_token(data: dict) -> bool:
         """该 server 是否已有 OAuth token（授权按钮的初始态）"""
         try:
-            from ....dependencies import mcp_authorization
+            from ....dependencies import mcp_settings
 
-            return mcp_authorization.authorized(data)
+            return mcp_settings.is_authorized(data)
         except Exception:
             return False
 
@@ -938,15 +944,15 @@ class MCPServerRow(CardWidget):
 
     def _credential_plugin(self) -> str:
         """该 server 所属插件名（凭据存储的命名空间）。"""
-        from ....dependencies import mcp_authorization
+        from ....dependencies import mcp_settings
 
-        return mcp_authorization.owner(self._server_data)
+        return mcp_settings.credential_owner(self._server_data)
 
     @staticmethod
     def _is_user_added(data: dict) -> bool:
-        from ....dependencies import mcp_sources
+        from ....dependencies import mcp_settings
 
-        return mcp_sources.user_source(data)
+        return mcp_settings.editable(data)
 
     def _setup_credential_row(self, data: dict, layout: QVBoxLayout):
         """按 .mcp.json 的 credential 声明构造 Key 输入行；无声明则不加行。

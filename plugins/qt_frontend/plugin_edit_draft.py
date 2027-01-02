@@ -5,10 +5,10 @@ import json
 
 def write_plugin_edit_draft(host, plugin, title, *, entry="", position=""):
     from .capabilities.ui_core import _input_write
-    from .dependencies import plugin_catalog
+    from .dependencies import ui_settings
     from .ui_trial import UITrial
 
-    info = plugin_catalog.edit_metadata(plugin)
+    info = ui_settings.edit_metadata_v1(plugin)
     details = [
         f"插件：{title or plugin}",
         f"标识：{plugin}",

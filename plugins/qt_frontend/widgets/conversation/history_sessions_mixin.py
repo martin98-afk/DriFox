@@ -204,11 +204,15 @@ class HistorySessionMixin(ConversationHost):
         # 不强行停止当前对话（由 TabManagerWindow.enter_new_chat 承载；发消息后才出标签页）。
         # 例外：force_in_place（团队「新建任务」）——必须就地打断并清空，
         # 否则流式中的成员窗口都会跳去新建页。
-        if self._is_streaming and not force_in_place:
+        plan = session_projection.creation_v1(
+            streaming=self._is_streaming, force_in_place=force_in_place,
+            temporary=self.__dict__.get("_is_temp_scope", False), interactive=interactive, handoff=bool(handoff),
+        )
+        if plan["draft"]:
             tm = TabManagerWindow.get_instance()
             if tm is not None:
                 # 临时页内流式中新建会话：草稿继承临时属性（页内新建一律临时）
-                new = tm.enter_new_chat(temp_scope=self.__dict__.get("_is_temp_scope", False))
+                new = tm.enter_new_chat(temp_scope=plan["temporary"])
                 if new is not None:
                     return
             # TabManagerWindow 未就绪则降级原行为（原地停流新建）
@@ -227,7 +231,7 @@ class HistorySessionMixin(ConversationHost):
         previous_sid = getattr(self.backend, "selected_session_id", None) or self._current_session_id
         async_create = getattr(self.backend, "create_session_async", None) if interactive else None
         async_bind = getattr(self.backend, "bind_ui_session_async", None) if interactive else None
-        async_new = callable(async_create) and callable(async_bind) and not handoff
+        async_new = plan["async_allowed"] and callable(async_create) and callable(async_bind)
         if async_new and previous_sid:
             # 显示态随服务事件更新；未知时不主动停止一个可能正运行的后端轮次。
             running = self.backend.display_state(previous_sid).get("pinned", self._is_streaming)
@@ -1147,7 +1151,7 @@ class HistorySessionMixin(ConversationHost):
         from ...dependencies import window_actions
 
         window_actions.discard(self._window_id, sid, self._current_session_id)
-        self._pending_message_queue = [e for e in self._pending_message_queue if e.get("session_id") != sid]
+        window_actions.discard_drafts_v1(self._pending_message_queue, sid)
         self._refresh_queue_card()
 
     def _refresh_chat_tree(self):
@@ -1191,11 +1195,6 @@ class HistorySessionMixin(ConversationHost):
         由回调在主线程清理文件记录、切换新会话并通知所有窗口刷新。
         返回值 = 是否受理（找到该会话并已派发归档）。
         """
-        if not session_id or self.history_manager is None:
-            return False
-        if self.backend.session_removal_busy(session_id):
-            InfoBar.warning("暂时无法归档", "请等待该会话生成、排队和保存结束。", parent=self.window())
-            return False
         def _on_archived(archived_ids: list):
             if getattr(self, "_is_destroyed", False):
                 return
@@ -1216,7 +1215,12 @@ class HistorySessionMixin(ConversationHost):
             self._notify_history_data_changed()
             self._refresh_chat_tree()
 
-        return history_edits("history_archive", self.history_manager, session_id, _on_archived)
+        receipt = history_edits(
+            "archive_one_v1", self.history_manager, session_id, self.backend.session_removal_busy, _on_archived
+        )
+        if receipt["status"] == "busy":
+            InfoBar.warning("暂时无法归档", "请等待该会话生成、排队和保存结束。", parent=self.window())
+        return receipt["status"] == "accepted"
 
     def _on_team_archive_requested(self, run_id: str):
         """归档团队会话（合并条目「归档」按钮）
@@ -1603,24 +1607,15 @@ class HistorySessionMixin(ConversationHost):
             # 只检查 Python 请求标识，不从工作线程读取控件。
             if not current():
                 return None
-            # 历史列表只持元数据；完整记录由此次打开持有，工具参数和思考一并恢复。
-            if guard_archive and history.is_archiving(session_id):
-                return None
-            record = _read_for_display(history, session_id)
+            snapshot = history_edits(
+                "open_history_v1", history, session_id, session_record, guard_archive=guard_archive
+            )
             if not current():
                 return None
-            # 后端 prepare_session_open 已统一完整记录与基础 get 回退；
-            # 轻量占位不能作为可写会话恢复。
-            if record and record.get("_messages_released"):
-                return None
-            if record is None:
-                return False if on_missing is not None else None
-            if not current():
-                return None
-            metadata = {**session_record, **record}
-            messages = metadata.pop("messages", None) or []
-            title = metadata.get("title") or metadata.get("name") or "历史对话"
-            restored = create_session_from_record(metadata, messages, title)
+            if snapshot["status"] != "ready":
+                return False if snapshot["status"] == "missing" and on_missing is not None else None
+            metadata = snapshot["metadata"]
+            restored = create_session_from_record(metadata, snapshot["messages"], snapshot["title"])
             if not current():
                 return None
             from ..ui_helpers import prepare_history_display
