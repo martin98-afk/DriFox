@@ -1091,9 +1091,9 @@ def test_load_plugin_only_refreshes_welcome_cards_for_welcome_tab_plugins(tmp_pa
     refresh_calls = []
     original_refresh = reg._refresh_welcome_cards
 
-    def counting_refresh():
+    def counting_refresh(*args, **kwargs):
         refresh_calls.append(1)
-        return original_refresh()
+        return original_refresh(*args, **kwargs)
 
     monkeypatch.setattr(reg, "_refresh_welcome_cards", counting_refresh)
 

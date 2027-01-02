@@ -112,6 +112,7 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
         permission_check_callback,
         tool_resources,
         tool_start_callback,
+        message_turn_id: str | None = None,
         **options,
     ):
         self.agent_runtime = runtime
@@ -123,8 +124,8 @@ class RuntimeConnection(ExternalCalls, RuntimeRounds):
         self._messages = messages
         self._current_session_messages = list(session_messages)
         self._initial_message_count = len(self._current_session_messages)
-        # 绑定提问时的持久标识，切回会话时不能从工具消息的执行 ID 或后续插话反推。
-        self.message_turn_id = next(
+        # 内部唤醒使用投递号；普通提问沿用持久轮次标识。不能从后续插话反推。
+        self.message_turn_id = message_turn_id or next(
             (m.get("_turn_id") or "" for m in reversed(self._current_session_messages)
              if m.get("role") == "user" and not m.get("_hook_injected")),
             "",

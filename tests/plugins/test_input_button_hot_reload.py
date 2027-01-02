@@ -118,7 +118,7 @@ def test_hot_reload_ui_does_not_refresh_welcome_cards(qtbot, widget, fresh_regis
     """
     widget.backend = object()
     calls = []
-    monkeypatch.setattr(UIPluginRegistry, "_refresh_welcome_cards", lambda self: calls.append(1))
+    monkeypatch.setattr(UIPluginRegistry, "_refresh_welcome_cards", lambda self, *args: calls.append(1))
 
     fresh_registry.register_input_button("demo", "btn-1", tooltip="新按钮", on_click=lambda ctx: None)
 
@@ -135,7 +135,7 @@ def test_welcome_tab_plugin_unload_still_schedules_welcome_refresh(qtbot, fresh_
     """
     fresh_registry.register_welcome_tab("demo", "tab-1", "T", lambda ctx: "<p>x</p>")
     calls = []
-    monkeypatch.setattr(UIPluginRegistry, "_refresh_welcome_cards", lambda self: calls.append(1))
+    monkeypatch.setattr(UIPluginRegistry, "_refresh_welcome_cards", lambda self, *args: calls.append(1))
 
     fresh_registry.unload_plugin("demo")
     qtbot.wait(50)

@@ -691,7 +691,7 @@ def mount(registry, name, path, spec, runtime=None):
                 else:
                     mount_proxy(registry, name, "window", key, widget_class=proxy, title=title, register_command=False)
             if spec.get("tabs"):
-                registry._schedule_welcome_refresh()
+                registry._schedule_welcome_refresh(name)
             registry._loaded_plugins.add(name)
             registry._plugin_paths[name] = str(path)
             if not spec.get("lazy"):

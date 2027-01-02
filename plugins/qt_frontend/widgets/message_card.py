@@ -869,6 +869,9 @@ class MessageCard(SimpleCardWidget):
         self._welcome_tab_host: Optional[QWidget] = None
         self._welcome_tab_buttons: list = []
         self._welcome_tab_ids: list = []
+        # 与 _welcome_tab_ids 对齐的按钮文案快照（_welcome_card_tabs_stale 判陈旧用：
+        # 热重载改 label、key 不变也必须重建 tab 栏）
+        self._welcome_tab_labels: list = []
         self._welcome_indicator_ctl: Optional[TabIndicatorController] = None
         self._welcome_tabs_bar_layout: Optional["FlowLayout"] = None
         self._pending_welcome_md: Optional[str] = None  # viewer 懒渲染前的等待内容
@@ -2128,6 +2131,7 @@ class MessageCard(SimpleCardWidget):
                 w.deleteLater()
         self._welcome_tab_buttons = []
         self._welcome_tab_ids = []
+        self._welcome_tab_labels = []
 
         for mode_key, label in self._welcome_tab_specs():
             btn = CustomTabButton(
@@ -2141,6 +2145,7 @@ class MessageCard(SimpleCardWidget):
             bar.addWidget(btn)
             self._welcome_tab_buttons.append(btn)
             self._welcome_tab_ids.append(mode_key)
+            self._welcome_tab_labels.append(label)
 
         target = current_mode if current_mode in self._welcome_tab_ids else None
         if target is None and self._welcome_tab_ids:
@@ -2275,12 +2280,34 @@ class MessageCard(SimpleCardWidget):
         body_html = _render_welcome_body(mode, [], [], self._get_welcome_window_context())
         self._render_welcome_with_body(body_html)
 
+    def _welcome_own_window_id(self) -> str:
+        """本卡片所属窗口 ID（用于过滤 window_id 定向的欢迎 tab 刷新事件）
+
+        先走零成本的父链属性，最后才回退 ctx provider（_build_ui_context 会构造
+        theme colors / services / capabilities 投影，不能每次事件都付这个成本）。
+        """
+        wid = str(getattr(getattr(self, "_parent", None), "_window_id", "") or "")
+        if wid:
+            return wid
+        try:
+            wid = str(getattr(self.window(), "_window_id", "") or "")
+        except Exception:
+            wid = ""
+        if wid:
+            return wid
+        ctx = self._get_welcome_window_context()
+        if isinstance(ctx, dict):
+            return str(ctx.get("window_id") or "")
+        return ""
+
     # ── 欢迎 tab 异步刷新事件订阅（通用机制，零业务字面量）──────────────
     def _subscribe_welcome_tab_refresh(self) -> None:
         """订阅 ``EV_WELCOME_TAB_REFRESHED``：插件 fetcher / 数据源完成时通知卡片重渲。
 
         仅匹配当前 ``self._welcome_mode`` 的 mode_key（payload 由插件声明），
-        不匹配则忽略。widget 销毁时自动退订，防止悬挂 callback。
+        不匹配则忽略；payload 带 ``window_id`` 时只响应本窗口（缺省 = 全窗口，
+        见 ``ui_event_bus.EV_WELCOME_TAB_REFRESHED`` 契约；无法判定自身 window_id
+        时按全窗口响应，fail-open）。widget 销毁时自动退订，防止悬挂 callback。
         """
         from ..dependencies import base_events, event_bus
 
@@ -2290,6 +2317,12 @@ class MessageCard(SimpleCardWidget):
             mode_key = payload.get("mode_key")
             if not mode_key or mode_key != self._welcome_mode:
                 return
+            # window_id 定向：只刷目标窗口的卡片，其他窗口的欢迎卡片不跟着重渲。
+            target_wid = str(payload.get("window_id") or "")
+            if target_wid:
+                own_wid = self._welcome_own_window_id()
+                if own_wid and own_wid != target_wid:
+                    return
             # 插件 tab 数据刷新走增量：只换 #welcome-plugin-root，问候语与
             # tab 栏不动（整页 set_content 会重建整张卡片 → 可见闪动/高度抖动）。
             if self._refresh_welcome_plugin_incremental(self._welcome_mode):

@@ -1,6 +1,6 @@
 """运行时页脚和悬停统计卡。图形均由当前消息的数值绘制。"""
 
-from math import cos, radians, sin
+from math import ceil, cos, radians, sin
 from typing import cast
 
 from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtBoundSignal, pyqtSignal, pyqtSlot
@@ -34,6 +34,25 @@ def _line(painter, color, *points):
     painter.setPen(_pen(color, 1.5))
     painter.setBrush(Qt.BrushStyle.NoBrush)
     painter.drawPolyline(QPolygonF([QPointF(x, y) for x, y in points]))
+
+
+def _ui_scale():
+    """悬停卡按界面字号等比缩放：设计基准是 11px 说明文字（scale_font_size(11)）。"""
+    try:
+        from drifox_zero.sdk import scale_font_size
+
+        return scale_font_size(11) / 11
+    except Exception:
+        return 1.0
+
+
+def _ui_font_family():
+    try:
+        from drifox_zero.sdk import global_font_family
+
+        return global_font_family()
+    except Exception:
+        return ""
 
 
 def _text(painter, x, y, text, color, size=None, bold=False, right=False, width=None, center=False):
@@ -164,7 +183,11 @@ class Details(QFrame):
     def __init__(self, ctx, stats, style="curve"):
         super().__init__()
         self.setObjectName("runtimeTurnDetails")
-        self.setFixedSize(216, 224)
+        # 画布按 216×224 的设计坐标绘制，整体随界面字号缩放，文字与版式同比例放大。
+        self.ui_scale = _ui_scale()
+        self.setFixedSize(ceil(216 * self.ui_scale), ceil(224 * self.ui_scale))
+        if family := _ui_font_family():
+            self.setFont(QFont(family))
         self.visual_style = style
         self.colors = _palette(ctx.get("is_dark", False), style)
         self.card_id = id(ctx["card"])
@@ -249,6 +272,7 @@ class Details(QFrame):
     def paintEvent(self, a0):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        p.scale(self.ui_scale, self.ui_scale)
         bg, ink, sub, border, accent = self.colors
         gradient = QLinearGradient(180, 0, 140, 80)
         gradient.setColorAt(0, _alpha(accent, 24))

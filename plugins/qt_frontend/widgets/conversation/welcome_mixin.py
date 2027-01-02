@@ -657,39 +657,53 @@ class WelcomeMixin(ConversationHost):
         try:
             built_ids = [str(k) for k in (getattr(card, "_welcome_tab_ids", None) or [])]
             current_ids = [str(key) for key, _label in card._welcome_tab_specs()]
+            # 按钮文案只在建卡时写入，热重载改 label（或重名下的 catalog 显示名）后
+            # 必须判陈旧走重建，否则 tab 文案永远停在旧值。老卡片缺标签快照时
+            # 退化为只比 key（保守兼容）。
+            labels = getattr(card, "_welcome_tab_labels", None)
+            if labels is not None:
+                built_pairs = list(zip(built_ids, [str(lb) for lb in labels]))
+                current_pairs = [(str(key), str(label)) for key, label in card._welcome_tab_specs()]
+                if built_pairs != current_pairs:
+                    return True
         except Exception:  # noqa: BLE001
             # 卡片异常（stub / API 变更）→ 保守判定陈旧，走重建路径
             return True
         return built_ids != current_ids
 
-    def _rerender_welcome_card(self):
+    def _rerender_welcome_card(self) -> bool:
         """同 mode 重渲染欢迎卡片 body（不重建 QWebEngineView）
 
         场景：workdir 延迟同步（启动 2s / 项目切换）完成后，看板类 tab
         （project-dashboard）依赖 project_root，需强制重渲染才能拿到新值。
         set_welcome_mode(mode) 同 mode 也会走 _render_welcome_with_body，
         仅重写 markdown，不重建 QWebEngineView（省 100-500ms 主线程）。
+
+        返回：True = 已重渲染或按约定跳过（内置 sessions / 无 mode，无需工作）；
+        False = 无有效卡片或重渲染抛异常，调用方可回退整卡重建。
         """
         card = self._welcome_card_cache.get(self._window_id)
         if card is None:
-            return
+            return False
         # 🛡️ 父链存活探测（见 _qt_widget_alive）
         if not MessageBatchMixin._qt_widget_alive(card):
-            return
+            return False
         mode = getattr(card, "_welcome_mode", "")
         if not mode:
-            return
+            return True
         if mode == "sessions":
             # 内置 mode 不依赖 project_root/workdir，跳过重渲染。
             # 否则每次 workdir 同步（启动 2s / 项目切换）都会全量重渲染：
             # _render_welcome_with_body 每次生成随机 greeting → markdown/HTML
             # 必然变化 → updateContent 重建 DOM → sessions 卡片进入动画
             # 重复播放一遍（stagger fade-in 出现"播两遍"）。
-            return
+            return True
         try:
             card.set_welcome_mode(mode)
+            return True
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[_rerender_welcome_card] re-render failed: {e}")
+            return False
 
     def _invalidate_welcome_card(self):
         """显式失效欢迎卡片缓存（pop + delete widget）

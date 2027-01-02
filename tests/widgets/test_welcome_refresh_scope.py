@@ -1,0 +1,276 @@
+# -*- coding: utf-8 -*-
+"""欢迎卡片刷新定向：window_id 过滤 + 页签未变不重建整卡。
+
+背景（2027-01-02）：
+- ``EV_WELCOME_TAB_REFRESHED`` 契约里 ``window_id`` 可选（缺省 = 全窗口），
+  但 ``MessageCard._on_refresh`` 只看 mode_key：任何窗口的定向刷新都会让所有
+  处于同 mode 的欢迎卡片跟着重渲。现在按 window_id 过滤，其他窗口的卡片不再响应。
+- ``UIPluginRegistry._refresh_welcome_cards`` 在插件 UI 加载/卸载时无条件
+  ``_invalidate_welcome_card``（销毁整卡 + QWebEngineView）。同 key 热重载
+  （tab 集合没变）时改为就地重渲染当前 mode，不再让所有欢迎卡片整卡闪一下。
+"""
+
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+from plugins.qt_frontend.widgets.conversation.welcome_mixin import WelcomeMixin
+from plugins.qt_frontend.widgets.message_card import MessageCard
+
+
+def test_welcome_refresh_event_respects_window_id(qtbot):
+    card = MessageCard("welcome", animate_entry=False)
+    qtbot.addWidget(card)
+    card._welcome_mode = "assistants"
+    card._content_data = []
+    card._parent = SimpleNamespace(_window_id="w-A")
+    card._refresh_welcome_plugin_incremental = Mock(return_value=True)
+
+    cb = card._welcome_refresh_cb
+    assert cb is not None
+
+    # 定向其他窗口：本卡片不刷新
+    cb({"mode_key": "assistants", "window_id": "w-B"})
+    card._refresh_welcome_plugin_incremental.assert_not_called()
+
+    # 定向本窗口：刷新
+    cb({"mode_key": "assistants", "window_id": "w-A"})
+    card._refresh_welcome_plugin_incremental.assert_called_once_with("assistants")
+
+    # 无 window_id = 全窗口（旧插件兼容）
+    card._refresh_welcome_plugin_incremental.reset_mock()
+    cb({"mode_key": "assistants"})
+    card._refresh_welcome_plugin_incremental.assert_called_once_with("assistants")
+
+
+def test_welcome_own_window_id_fallback_chain(qtbot):
+    """父链优先（零成本）→ window() → ctx provider 兜底；全空返回空串。"""
+
+    def card_with(parent_wid="", window_wid="", ctx_wid=""):
+        parent = SimpleNamespace(_window_id=parent_wid) if parent_wid else None
+        win = SimpleNamespace(_window_id=window_wid)
+        return SimpleNamespace(
+            _parent=parent,
+            window=lambda: win,
+            _get_welcome_window_context=lambda: {"window_id": ctx_wid} if ctx_wid else {},
+        )
+
+    assert MessageCard._welcome_own_window_id(card_with("w-p", "w-w", "w-c")) == "w-p"
+    assert MessageCard._welcome_own_window_id(card_with("", "w-w", "w-c")) == "w-w"
+    assert MessageCard._welcome_own_window_id(card_with("", "", "w-c")) == "w-c"
+    assert MessageCard._welcome_own_window_id(card_with()) == ""
+
+
+def test_welcome_refresh_event_fails_open_without_own_window_id(qtbot):
+    """无法判定自身 window_id 时退化为响应定向事件（不静默吞掉刷新）。"""
+    card = MessageCard("welcome", animate_entry=False)
+    qtbot.addWidget(card)
+    card._welcome_mode = "assistants"
+    card._content_data = []
+    card._parent = None
+    card._welcome_ctx_provider = lambda: {}
+    card._refresh_welcome_plugin_incremental = Mock(return_value=True)
+
+    card._welcome_refresh_cb({"mode_key": "assistants", "window_id": "w-B"})
+    card._refresh_welcome_plugin_incremental.assert_called_once_with("assistants")
+
+
+@pytest.fixture()
+def reg():
+    # reset() 会把 _instance 置空：必须先 reset 再取，保证 reg 就是当前单例
+    UIPluginRegistry.get_instance().reset()
+    registry = UIPluginRegistry.get_instance()
+    registry.register_welcome_tab(
+        plugin_name="token-usage",
+        mode_key="token-usage",
+        label="用量",
+        render_func=lambda ctx: "<div></div>",
+    )
+    yield registry
+    UIPluginRegistry.get_instance().reset()
+
+
+def _window(card, *, stale=False, rerender_ok=True):
+    return SimpleNamespace(
+        _window_id="w1",
+        _welcome_card_cache={"w1": card},
+        _displayed_session_id=None,
+        _invalidate_welcome_card=Mock(),
+        _schedule_initial_welcome=Mock(),
+        _show_initial_welcome=Mock(),
+        _rerender_welcome_card=Mock(return_value=rerender_ok),
+        _welcome_card_tabs_stale=lambda: stale,
+    )
+
+
+def test_same_plugin_tab_set_rerenders_in_place(reg):
+    card = SimpleNamespace(_welcome_mode="token-usage")
+    mw = _window(card, stale=False)
+    reg._window_main_widgets = {"w1": mw}
+
+    reg._refresh_welcome_cards({"token-usage"})
+
+    mw._rerender_welcome_card.assert_called_once_with()
+    mw._invalidate_welcome_card.assert_not_called()
+    mw._schedule_initial_welcome.assert_not_called()
+
+
+def test_other_plugin_unchanged_card_untouched(reg):
+    card = SimpleNamespace(_welcome_mode="token-usage")
+    mw = _window(card, stale=False)
+    reg._window_main_widgets = {"w1": mw}
+
+    reg._refresh_welcome_cards({"someone-else"})
+
+    mw._rerender_welcome_card.assert_not_called()
+    mw._invalidate_welcome_card.assert_not_called()
+    mw._schedule_initial_welcome.assert_not_called()
+
+
+def test_changed_tab_set_still_invalidates(reg):
+    card = SimpleNamespace(_welcome_mode="token-usage")
+    mw = _window(card, stale=True)
+    reg._window_main_widgets = {"w1": mw}
+
+    reg._refresh_welcome_cards({"token-usage"})
+
+    mw._invalidate_welcome_card.assert_called_once_with()
+    mw._schedule_initial_welcome.assert_called_once_with()
+    mw._rerender_welcome_card.assert_not_called()
+
+
+def test_rerender_failure_falls_back_to_invalidate(reg):
+    """_rerender_welcome_card 返回 False（异常/无有效卡片）→ 回退整卡重建。"""
+    card = SimpleNamespace(_welcome_mode="token-usage")
+    mw = _window(card, stale=False, rerender_ok=False)
+    reg._window_main_widgets = {"w1": mw}
+
+    reg._refresh_welcome_cards({"token-usage"})
+
+    mw._rerender_welcome_card.assert_called_once_with()
+    mw._invalidate_welcome_card.assert_called_once_with()
+    mw._schedule_initial_welcome.assert_called_once_with()
+
+
+def test_rerender_welcome_card_returns_bool(qtbot):
+    """真实 _rerender_welcome_card：成功 True；set_welcome_mode 抛异常 False。"""
+    card = MessageCard("welcome", animate_entry=False)
+    qtbot.addWidget(card)
+    card._welcome_mode = "token-usage"
+    window = SimpleNamespace(_window_id="w1", _welcome_card_cache={"w1": card})
+    assert WelcomeMixin._rerender_welcome_card(window) is True
+
+    card.set_welcome_mode = Mock(side_effect=RuntimeError("boom"))
+    assert WelcomeMixin._rerender_welcome_card(window) is False
+
+
+def test_unspecified_plugin_rerenders_in_place_when_tabs_unchanged(reg):
+    card = SimpleNamespace(_welcome_mode="token-usage")
+    mw = _window(card, stale=False)
+    reg._window_main_widgets = {"w1": mw}
+
+    reg._refresh_welcome_cards(None)  # 未指定插件（旧调用方）→ 不按插件裁剪
+
+    # 未指定插件 + 页签集合没变：就地重渲染，仍不销毁整卡
+    mw._rerender_welcome_card.assert_called_once_with()
+    mw._invalidate_welcome_card.assert_not_called()
+
+
+def test_unspecified_plugin_still_invalidates_stale_card(reg):
+    card = SimpleNamespace(_welcome_mode="token-usage")
+    mw = _window(card, stale=True)
+    reg._window_main_widgets = {"w1": mw}
+
+    reg._refresh_welcome_cards(None)
+
+    mw._invalidate_welcome_card.assert_called_once_with()
+    mw._schedule_initial_welcome.assert_called_once_with()
+
+
+def test_tab_label_change_marks_card_stale(reg, qapp):
+    """key 不变但 label 变了（热重载改 tab 文案）→ 必须判陈旧走重建。"""
+    card = MessageCard("welcome", animate_entry=False)
+    window = SimpleNamespace(_window_id="w1", _welcome_card_cache={"w1": card})
+    assert WelcomeMixin._welcome_card_tabs_stale(window) is False
+
+    reg.register_welcome_tab(
+        plugin_name="token-usage",
+        mode_key="token-usage",
+        label="用量统计",
+        render_func=lambda ctx: "<div></div>",
+    )
+    assert WelcomeMixin._welcome_card_tabs_stale(window) is True
+    card.deleteLater()
+
+
+def test_schedule_flush_carries_plugin_names(reg, qapp):
+    seen = []
+    reg._refresh_welcome_cards = lambda target=None: seen.append(target)
+    reg._schedule_welcome_refresh("token-usage")
+    reg._schedule_welcome_refresh("assistant_hub")
+    qapp.processEvents()
+    assert seen == [{"token-usage", "assistant_hub"}]
+
+
+def test_schedule_without_plugin_flushes_as_full(reg, qapp):
+    seen = []
+    reg._refresh_welcome_cards = lambda target=None: seen.append(target)
+    reg._schedule_welcome_refresh("token-usage")
+    reg._schedule_welcome_refresh()
+    qapp.processEvents()
+    assert seen == [None]
+
+
+def _stub_event_bus(monkeypatch):
+    import drifox_zero.sdk as sdk
+
+    bus = Mock()
+    monkeypatch.setattr(sdk, "EV_WELCOME_TAB_REFRESHED", "welcome_tab_refreshed", raising=False)
+    monkeypatch.setattr(sdk, "UIEventBus", Mock(get_instance=Mock(return_value=bus)), raising=False)
+    return bus
+
+
+def test_assistant_hub_select_targets_window(monkeypatch, qapp):
+    bus = _stub_event_bus(monkeypatch)
+    from plugins.assistant_hub import ui as hub_ui
+
+    mod = Mock()
+    monkeypatch.setattr(hub_ui, "_welcome_panel_module", lambda: mod)
+    mgr = Mock()
+    mgr.has.return_value = True
+    monkeypatch.setattr(hub_ui, "_with_manager", lambda: mgr)
+
+    hub_ui._on_welcome_select("aid-1|", {"window_id": "w-1"})
+    qapp.processEvents()
+    bus.publish.assert_called_once_with("welcome_tab_refreshed", mode_key="assistants", window_id="w-1")
+
+
+def test_assistant_hub_global_toggle_broadcasts(monkeypatch, qapp):
+    """记忆/经验开关是全局配置 → 广播（不带 window_id），所有窗口回显。"""
+    bus = _stub_event_bus(monkeypatch)
+    from plugins.assistant_hub import ui as hub_ui
+
+    a = Mock(memory_enabled=True, experience_enabled=False)
+    mgr = Mock()
+    mgr.get.return_value = a
+    monkeypatch.setattr(hub_ui, "_with_manager", lambda: mgr)
+    monkeypatch.setattr(hub_ui, "_welcome_panel_module", lambda: Mock())
+
+    hub_ui._on_welcome_toggle("aid-1|memory", {"window_id": "w-1"})
+    qapp.processEvents()
+    bus.publish.assert_called_once_with("welcome_tab_refreshed", mode_key="assistants")
+
+
+def test_assistant_hub_global_primary_broadcasts(monkeypatch, qapp):
+    bus = _stub_event_bus(monkeypatch)
+    from plugins.assistant_hub import ui as hub_ui
+
+    mgr = Mock()
+    mgr.has.return_value = True
+    monkeypatch.setattr(hub_ui, "_with_manager", lambda: mgr)
+
+    hub_ui._on_welcome_primary("aid-1", {"window_id": "w-1"})
+    qapp.processEvents()
+    bus.publish.assert_called_once_with("welcome_tab_refreshed", mode_key="assistants")

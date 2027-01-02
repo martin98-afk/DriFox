@@ -513,7 +513,11 @@ def test_runtime_narrow_layout_dark_preview_and_stream_curve(qtbot, registry, mo
     qtbot.keyClick(label, Qt.Key_Space)
     tip = label._tip
     assert label.width() <= 115
-    assert tip.width() <= 220 and tip.height() <= 225
+    from plugins.qt_frontend.utils.design_tokens import scale_font_size
+
+    # 悬停卡画布按 216×224 设计并随界面字号等比缩放（基准 11px）。
+    scale = scale_font_size(11) / 11
+    assert tip.width() <= 220 * scale and tip.height() <= 225 * scale
     assert len(tip.stats["series"]) >= 2
     assert tip.grab().toImage().pixelColor(10, 40).lightness() < 128
     assert label.text() == "80.0 t/s  $—"
@@ -939,6 +943,25 @@ def test_runtime_styles_and_footer_preferences(qtbot, style, dark):
     options.update(show_cost=False, show_context=False, show_tokens=False, show_ttft=False)
     plugin.configure()
     assert plugin.footer(ctx) is None
+    plugin.close()
+
+
+@pytest.mark.parametrize(("delta", "size"), [(0, (216, 224)), (10, (413, 428))])
+def test_runtime_details_card_scales_with_ui_font(qtbot, monkeypatch, delta, size):
+    """悬停统计卡画布随界面字号等比缩放，不再固定 216×224。"""
+    from importlib import import_module
+
+    from plugins.qt_frontend.utils import design_tokens
+
+    monkeypatch.setattr(design_tokens, "_cached_font_size_key", str(delta))
+    monkeypatch.setattr(design_tokens, "_cached_font_size_delta", delta)
+    monkeypatch.setattr(design_tokens, "_cached_font_size_base", 14)
+    plugin = import_module("plugins.runtime-insights.ui").Insights({})
+    ctx = dict(role="assistant", card=_card(qtbot), streaming=False, elapsed=4)
+    tip = plugin.tooltip(ctx)
+    qtbot.addWidget(tip)
+    assert (tip.width(), tip.height()) == size
+    assert tip.ui_scale == pytest.approx((11 + delta) / 11)
     plugin.close()
 
 

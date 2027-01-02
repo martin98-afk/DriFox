@@ -257,18 +257,25 @@ def _render_assistants_welcome(ctx: Optional[dict] = None) -> str:
         return ""
 
 
-def _notify_welcome_refresh() -> None:
+def _notify_welcome_refresh(window_id: str = "") -> None:
     """让欢迎卡片重渲染当前 mode（选中态/开关变更后回显）。
 
     延迟到下一轮事件循环：点击回调处在 WebEngine 的 context-tag 分发栈里，
     栈内直接 innerHTML 替换欢迎卡片会重入同一张 WebEngine 视图。
+
+    ``window_id`` 非空时按窗口定向（事件契约 window_id 可选，缺省 = 全窗口）：
+    选中助手 / 预览分段是按窗口隔离的状态，只刷本窗口；开关（memory_enabled /
+    experience_enabled）与主助手是全局配置，必须省略 window_id 广播所有窗口回显。
     """
 
     def _emit() -> None:
         try:
             from drifox_zero.sdk import EV_WELCOME_TAB_REFRESHED, UIEventBus
 
-            UIEventBus.get_instance().publish(EV_WELCOME_TAB_REFRESHED, mode_key=_WELCOME_TAB_MODE)
+            payload = {"mode_key": _WELCOME_TAB_MODE}
+            if window_id:
+                payload["window_id"] = str(window_id)
+            UIEventBus.get_instance().publish(EV_WELCOME_TAB_REFRESHED, **payload)
         except Exception as e:
             logger.debug(f"[assistant_hub] 欢迎卡片刷新事件发送失败: {e}")
 
@@ -305,8 +312,9 @@ def _on_welcome_select(content: str, ctx: dict) -> None:
         mgr = _with_manager()
         if not mgr.has(aid):
             return
-        mod.remember_selection(str((ctx or {}).get("window_id") or ""), aid)
-        _notify_welcome_refresh()
+        window_id = str((ctx or {}).get("window_id") or "")
+        mod.remember_selection(window_id, aid)
+        _notify_welcome_refresh(window_id)
     except Exception as e:
         logger.warning(f"[assistant_hub] 欢迎卡片切换助手失败: {e}")
 
@@ -342,7 +350,7 @@ def _on_welcome_tab(content: str, ctx: dict) -> None:
     previous = mod.selected_tab(window_id)
     mod.remember_tab(window_id, (content or "").strip())
     if mod.selected_tab(window_id) != previous:
-        _notify_welcome_refresh()
+        _notify_welcome_refresh(window_id)
 
 
 def _on_welcome_toggle(content: str, ctx: dict) -> None:
@@ -363,8 +371,10 @@ def _on_welcome_toggle(content: str, ctx: dict) -> None:
         # 重渲后的新 DOM 没有旧状态可过渡，transition 不播；标记一次让
         # 下次渲染给该开关打 .anim 补出滑动过程。
         mod = _welcome_panel_module()
+        window_id = str((ctx or {}).get("window_id") or "")
         if mod is not None:
-            mod.mark_toggle(str((ctx or {}).get("window_id") or ""), aid, kind)
+            mod.mark_toggle(window_id, aid, kind)
+        # 开关是全局配置：其他窗口的欢迎卡片也要更新回显，省略 window_id 广播
         _notify_welcome_refresh()
     except Exception as e:
         logger.warning(f"[assistant_hub] 欢迎卡片切换 {kind} 开关失败: {e}")
@@ -426,6 +436,7 @@ def _on_welcome_primary(content: str, ctx: dict) -> None:
         if not mgr.has(aid):
             return
         mgr.set_primary(aid)
+        # 主助手是全局配置：其他窗口的欢迎卡片星标也要跟着变，广播
         _notify_welcome_refresh()
     except Exception as e:
         logger.warning(f"[assistant_hub] 欢迎卡片设主助手失败: {e}")

@@ -72,6 +72,8 @@ class SessionExecution:
         session_ticket=None,
         deferred_tools=(),
         runtime=None,
+        *,
+        message_turn_id: str | None = None,
     ) -> bool:
         """绑定运行时并启动本轮会话
 
@@ -126,6 +128,7 @@ class SessionExecution:
             "permission_cache": self._core.permission_cache,
             "initial_compaction_cache": getattr(session, "compaction_cache", None),
             "session_id": session_id,
+            "message_turn_id": message_turn_id,
             # 后台通道及支持断点恢复的单轮执行逐批保存完整结果。
             "checkpoint_tools": getattr(session, "checkpoint_tools", False) is True
             or bool((getattr(session, "metadata", None) or {}).get("background_owner")),

@@ -558,6 +558,57 @@ def test_idle_mail_reusing_persisted_input_starts_its_own_turn(live):
     assert not live.read()
 
 
+def test_idle_subagent_reply_footer_subscribes_to_the_delivery_not_previous_turn(live, qtbot, monkeypatch):
+    from importlib import import_module
+    from unittest.mock import Mock
+
+    from PyQt5.QtWidgets import QWidget
+
+    from plugins.runtime_service.services.observations import Observations
+
+    live.engine.cleanup()
+    session = live.session
+    sid = session.session_id
+    live.backend._handle_runner_event(sid, "stream_finished", ())
+    monkeypatch.setattr(live.engine._adapter, "build_messages", lambda *args, **kwargs: [])
+    for delivery, boundary in (("mail-head", {"starts_reply": True}), ("mail-tail", {"reply_group": "mail-head"})):
+        session.add_user_message(
+            "完成", _hook_event="SubAgentFinished", _hook_injected=True, _delivery_id=delivery,
+            _subagent_mail=dict(kind="final", body="完成", event_id=delivery, **boundary),
+        )
+    assert live.engine.send_message(
+        "完成", _hook_event="SubAgentFinished", _hook_injected=True, _delivery_id="mail-head",
+        _llm_config={"model": "test"},
+    )
+    port = live.engine.get_current_worker()
+    assert port is not None and port is not live.port
+    store = Observations(Mock(return_value={}))
+    runtime = SimpleNamespace(id="test", label="Test")
+    old = store.begin(runtime, dict(session_id=sid, message_turn_id="turn", temporary=True))
+    old.finish("completed")
+    observed = store.begin(runtime, dict(session_id=sid, message_turn_id=port.message_turn_id, temporary=True))
+    plugin = import_module("plugins.runtime-insights.ui").Insights({
+        "runtime.turn.subscribe": store.subscription(None, SimpleNamespace(scope=None)),
+        "runtime.turn.metrics": store.metrics,
+    })
+    card = QWidget()
+    qtbot.addWidget(card)
+    updates = []
+    ctx = dict(card=card, role="assistant", streaming=True, session_id=sid, turn_id="mail-head")
+    ctx["refresh_stats"] = lambda: updates.append(plugin.footer(ctx)["text"])
+    try:
+        assert store.metrics(sid, "mail-head") is not None
+        assert store.metrics(sid, "turn")["status"] == "completed"
+        assert store.metrics(sid, "mail-tail") is None
+        plugin.footer(ctx)
+        observed.request()
+        observed.stream_usage(dict(completion_tokens=24, cost_usd=0.25, cost_reported=True), 700, 200)
+        qtbot.waitUntil(lambda: any("48.0 t/s" in text and "$0.25" in text for text in updates))
+    finally:
+        plugin.close()
+        live.engine.cleanup()
+
+
 @pytest.mark.parametrize("finish", ["continue", "retire", "cancel"])
 def test_worker_waits_for_the_queued_batch_before_next_request(live, qtbot, finish):
     from concurrent.futures import ThreadPoolExecutor

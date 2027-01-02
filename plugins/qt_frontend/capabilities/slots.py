@@ -175,7 +175,7 @@ def _refresh(reg, plugin, slot):
             except RuntimeError, AttributeError:
                 continue
     elif slot == "welcome:tab":
-        reg._schedule_welcome_refresh()
+        reg._schedule_welcome_refresh(plugin)
     elif slot == "titlebar:widget":
         reg._sync_titlebar_widgets()
     elif slot == "message:content":

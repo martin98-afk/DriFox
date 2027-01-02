@@ -1189,6 +1189,8 @@ class UIPluginRegistry:
         # 避免 N 个 welcome tab 插件逐个触发 N 次欢迎卡片重建（QWebEngineView
         # 每次 100-500ms 主线程占用）导致启动/热重载卡顿
         self._welcome_refresh_pending: bool = False
+        # 本批次变更涉及的插件名（空串=未指定插件，全量口径）
+        self._welcome_refresh_plugins: set[str] = set()
         # 热重载恢复队列：unload 时记录「卸载前可见」的浮动卡片 (plugin_name, window_id, card_id)，
         # 重新加载成功后在对应窗口按新 widget_class 重建并恢复显示（否则旧标签页中
         # 已打开的卡片只能等用户手动重开才看到新版）。
@@ -6269,6 +6271,12 @@ class UIPluginRegistry:
         # 丢弃本插件残留的过期恢复条目（上一轮 standalone unload / 回滚失败的残留），
         # 仅保留其他插件的条目——避免跨插件泄漏导致已删除卡片的错误恢复。
         self._pending_card_restore = [e for e in self._pending_card_restore if e[0] != plugin_name]
+        # 刷新欢迎卡片：只要该插件注册过/注册着 welcome tab 就失效缓存——
+        # 仅改渲染函数实现（tab 集合不变）也须刷新已打开窗口的快照，
+        # 否则「热重载前打开的标签页」永远显示旧 tab 内容。
+        # 必须在 unload 前取快照：unload_plugin 会把本插件注册的 tab 清掉，
+        # 之后再算 before 恒为空集（reload 场景就只剩 after_tabs 起作用）。
+        prior_welcome_tabs = {k for k, v in self._welcome_tabs.items() if v.plugin_name == plugin_name}
         if previous or self.is_loaded(plugin_name):
             self.unload_plugin(plugin_name)
 
@@ -6287,10 +6295,6 @@ class UIPluginRegistry:
             register_func = getattr(module, "register_ui", None)
             if register_func is None:
                 raise ValueError(f"Plugin {plugin_name} ui/__init__.py missing register_ui(registry) function")
-            # 刷新欢迎卡片：只要该插件注册过/注册着 welcome tab 就失效缓存——
-            # 仅改渲染函数实现（tab 集合不变）也须刷新已打开窗口的快照，
-            # 否则「热重载前打开的标签页」永远显示旧 tab 内容。
-            before_tabs = {k for k, v in self._welcome_tabs.items() if v.plugin_name == plugin_name}
             if views:
                 self._native_views[plugin_name] = views.activate()
             with self._batch_workbench_registration():
@@ -6308,8 +6312,8 @@ class UIPluginRegistry:
             except Exception:
                 pass
             after_tabs = {k for k, v in self._welcome_tabs.items() if v.plugin_name == plugin_name}
-            if before_tabs or after_tabs:
-                self._schedule_welcome_refresh()
+            if prior_welcome_tabs or after_tabs:
+                self._schedule_welcome_refresh(plugin_name)
             # 热重载恢复：卸载前可见的浮动卡片 → 按新 widget_class 重建并恢复显示
             # （旧实例已在 unload 中销毁，_show_floating_card 会创建新实例 + toggle 显示）
             restore = [(win_id, cid) for (pname, win_id, cid) in self._pending_card_restore if pname == plugin_name]
@@ -6688,7 +6692,7 @@ class UIPluginRegistry:
         retire_ui_package(plugin_name)
         logger.debug(f"[UIPluginRegistry] Unloaded UI components for plugin: {plugin_name}")
         if had_welcome_tabs:
-            self._schedule_welcome_refresh()
+            self._schedule_welcome_refresh(plugin_name)
         return True
 
     # ── P2-2：热重载 last-known-good——静默写入兜底轮询 ──────────────
@@ -6753,7 +6757,7 @@ class UIPluginRegistry:
         return reloaded
 
 
-    def _schedule_welcome_refresh(self) -> None:
+    def _schedule_welcome_refresh(self, plugin_name: str = "") -> None:
         """延迟合并欢迎卡片刷新（debounce）
 
         插件批量加载/卸载（load_all_enabled_plugins / 插件市场批量操作）会逐个
@@ -6763,7 +6767,15 @@ class UIPluginRegistry:
 
         用 QTimer.singleShot(0) 把同一事件循环批次内的多次请求合并为一次刷新：
         同步 for 循环全部跑完后，事件循环才执行单次刷新回调。
+
+        ``plugin_name``：本次变更的插件。仅该插件的 tab 集合变化才重建整卡；
+        tab 集合不变（同 key 热重载换渲染函数）只就地重渲染该插件当前显示的卡片。
+        省略 / 空串 = 未指定插件，保持全量刷新口径（旧调用方兼容）。
         """
+        pending_plugins = getattr(self, "_welcome_refresh_plugins", None)
+        if pending_plugins is None:
+            pending_plugins = self._welcome_refresh_plugins = set()
+        pending_plugins.add(str(plugin_name or ""))
         if self._welcome_refresh_pending:
             return
         self._welcome_refresh_pending = True
@@ -6777,13 +6789,19 @@ class UIPluginRegistry:
 
     def _flush_welcome_refresh(self) -> None:
         """执行合并后的欢迎卡片刷新（singleShot 回调 / 同步兜底）"""
-        self._welcome_refresh_pending = False
-        try:
-            self._refresh_welcome_cards()
-        except Exception:
-            pass
+        from loguru import logger
 
-    def _refresh_welcome_cards(self) -> None:
+        self._welcome_refresh_pending = False
+        plugins = getattr(self, "_welcome_refresh_plugins", None) or set()
+        self._welcome_refresh_plugins = set()
+        # 空集 / 含空串（未指定插件）→ None = 全量口径（沿用旧行为）
+        target_plugins = None if (not plugins or "" in plugins) else set(plugins)
+        try:
+            self._refresh_welcome_cards(target_plugins)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[UIPluginRegistry] _flush_welcome_refresh failed: {e}")
+
+    def _refresh_welcome_cards(self, target_plugins: Optional[set[str]] = None) -> None:
         """插件 UI 加载/卸载后刷新所有窗口的欢迎卡片
 
         欢迎卡片的 tabs 在卡片创建时从 registry 一次性构建（
@@ -6792,6 +6810,13 @@ class UIPluginRegistry:
         此处对已缓存卡片的窗口：失效缓存（下次显示重建），当前正显示
         欢迎卡片的窗口立即重建。尚无缓存卡片的窗口（正常启动路径：
         卡片在插件加载后才创建）无需处理。
+
+        定向优化：``target_plugins``（flush 传入的变更插件集合）非空且卡片
+        的 tab 集合没有变化（``_welcome_card_tabs_stale()`` 为假）时，不销毁
+        整张卡 / 不重建 QWebEngineView——仅当当前 mode 属于变更插件时调用
+        ``_rerender_welcome_card()`` 就地换 body（返回 False 则回退整卡重建）。
+        避免「一个插件热重载 → 其他欢迎卡片跟着整卡刷新」。tab 集合真的变了
+        （新增/移除 tab / label 变更）才走重建。
 
         🛡️ DEBUG 日志（2026-08-23 bug fix）：原 except: pass 完全静默，
         invalidate 后重建链任何一环崩溃（QWebEngineView 初始化 / Settings 单例
@@ -6803,7 +6828,9 @@ class UIPluginRegistry:
         total = len(self._window_main_widgets)
         skipped_no_method = 0
         skipped_no_cache = 0
+        skipped_unchanged = 0
         invalidated = 0
+        rerendered = 0
         rescheduled = 0
         for mw in list(self._window_main_widgets.values()):
             try:
@@ -6831,6 +6858,37 @@ class UIPluginRegistry:
                 if window_id is None or window_id not in cache:
                     skipped_no_cache += 1
                     continue  # 尚无缓存卡片，正常启动路径无需刷新
+                # tab 集合没变（同 key 热重载换渲染函数）：不销毁整卡，避免
+                # QWebEngineView 重建闪一下；只有当前显示的 mode 属于本次变更插件
+                # 才就地重渲染该卡 body，其他 tab 保持不动（切过去自然用新代码渲染）。
+                stale = True
+                stale_check = getattr(mw, "_welcome_card_tabs_stale", None)
+                if callable(stale_check):
+                    try:
+                        stale = bool(stale_check())
+                    except Exception:
+                        stale = True
+                if not stale:
+                    if target_plugins is not None:
+                        card = cache.get(window_id)
+                        mode = str(getattr(card, "_welcome_mode", "") or "")
+                        info = self._welcome_tabs.get(mode)
+                        owner = str(getattr(info, "plugin_name", "") or "")
+                        if owner not in target_plugins:
+                            skipped_unchanged += 1
+                            continue
+                    rerender = getattr(mw, "_rerender_welcome_card", None)
+                    ok = False
+                    if callable(rerender):
+                        try:
+                            ok = bool(rerender())
+                        except Exception:
+                            ok = False
+                    if ok:
+                        rerendered += 1
+                        continue
+                    # _rerender_welcome_card 返回 False（异常/无有效卡片）→ 回退整卡重建
+                    stale = True
                 mw._invalidate_welcome_card()
                 invalidated += 1
                 if getattr(mw, "_displayed_session_id", None) is None:
@@ -6850,7 +6908,8 @@ class UIPluginRegistry:
         logger.debug(
             f"[UIPluginRegistry] _refresh_welcome_cards: total={total} "
             f"skipped_no_method={skipped_no_method} skipped_no_cache={skipped_no_cache} "
-            f"invalidated={invalidated} rescheduled={rescheduled}"
+            f"skipped_unchanged={skipped_unchanged} invalidated={invalidated} "
+            f"rerendered={rerendered} rescheduled={rescheduled}"
         )
 
     def _remove_widget_from_container(self, window_id: str, card_id: str, widget) -> None:
@@ -7406,6 +7465,7 @@ class UIPluginRegistry:
         self._window_main_widgets.clear()
         self._context_providers.clear()
         self._welcome_refresh_pending = False
+        self._welcome_refresh_plugins = set()
         for controller in self._isolated_ui.values():
             controller.close()
         self._isolated_ui.clear()

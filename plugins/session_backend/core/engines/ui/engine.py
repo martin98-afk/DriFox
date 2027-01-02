@@ -778,7 +778,11 @@ class UIEngine(BaseEngine):
                     messages[0] = {**messages[0], "content": (messages[0].get("content") or "") + "\n\n" + guidance}
                 else:
                     messages.insert(0, {"role": "system", "content": guidance})
-            return self._start_worker(worker._messages, llm_config, worker._available_tools, runtime=runtime)
+            # 内部唤醒没有普通用户轮次，统计必须与 RUN_STARTED 用同一个投递号。
+            return self._start_worker(
+                worker._messages, llm_config, worker._available_tools, runtime=runtime,
+                message_turn_id=delivery_id if hook_injected else None,
+            )
         finally:
             if self._presend is pending:
                 self._presend = None
@@ -1189,6 +1193,8 @@ class UIEngine(BaseEngine):
         tools: List[Dict],
         ticket=None,
         runtime=None,
+        *,
+        message_turn_id: str | None = None,
     ):
         """启动 Worker（委托 SessionExecution + UIConversationAdapter）"""
         token = self._callback_token = object()
@@ -1262,6 +1268,7 @@ class UIEngine(BaseEngine):
             tools=tools,
             callbacks=callbacks,
             **({"session_ticket": ticket} if ticket else {}),
+            **({"message_turn_id": message_turn_id} if message_turn_id else {}),
         )
 
     def _on_worker_finished(self, response: str):
