@@ -5513,11 +5513,9 @@ class TabPanel(QWidget):
         ⚠️ normpath/normcase 不能放在 _resolve_worktree 里逐条会话重算：那是
         O(会话数 × 已登记工作树数)，历史一多就把侧栏重建拖成秒级。
         """
-        out = []
-        for p in registered or ():
-            kn = os.path.normcase(os.path.normpath(p))
-            out.append((p, kn, kn.rstrip(os.sep) + os.sep))
-        return out
+        from ..dependencies import project_meta
+
+        return project_meta.registered_worktree_index(registered)
 
     @staticmethod
     def _resolve_worktree(wt: str, registered_norm) -> str:
@@ -5535,15 +5533,9 @@ class TabPanel(QWidget):
         4. .git 是**文件**且指向的 gitdir 存在（git worktree 特征）→ 原样
         5. 其余（主仓库根目录 / 临时工作目录 / 非 git 目录 / zombie worktree）→ 主仓库
         """
-        if not wt or not os.path.isdir(wt):
-            return ""
-        norm = os.path.normcase(os.path.normpath(wt))
-        for known, kn, kn_slash in registered_norm:
-            if norm == kn or norm.startswith(kn_slash):
-                return known
-        from ..dependencies import git_worktree
+        from ..dependencies import project_meta
 
-        return wt if git_worktree.GitWorktreeDetector.is_valid_worktree_link(wt) else ""
+        return project_meta.session_worktree_node(wt, registered_norm)
 
     def _rebuild_tree_layout(self):
         """树模式布局重建：把已打开的 Tab / 历史会话挂进 项目→会话 树里（v2 扁平）

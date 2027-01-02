@@ -111,6 +111,7 @@ def register(services):
         "extract_team_quote_meta",
         "team_mail_envelope",
         "team_mail_content",
+        "team_mail_hook_content",
         "unanswered_team_mail",
         "find_turn_index",
         "get_user_round_ranges",

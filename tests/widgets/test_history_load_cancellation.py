@@ -46,9 +46,8 @@ def test_displaced_load_finishes_without_stale_snapshot(monkeypatch, cancel, pre
     if prepared_open:
         window.history_manager.prepare_session_open = lambda sid: read(sid, cache_messages=False)
     window._gen_thread_pool.start = lambda task, _priority: callbacks.append(task)
-    storage = Mock()
-    storage.get.return_value = record
-    monkeypatch.setattr(dependencies, "session_hooks", SimpleNamespace(get_session_storage=lambda: storage))
+    # The former raw storage accessor on session_hooks is now absent from Qt.
+    assert not hasattr(dependencies, "session_hooks")
     monkeypatch.setattr(method_module("_kick_load_history_messages"), "create_session_from_record", restore)
     monkeypatch.setattr(ui_helpers, "prepare_history_display", prepare)
     main_widget.OpenAIChatToolWindow._kick_load_history_messages(window, {}, "doc")
@@ -56,7 +55,6 @@ def test_displaced_load_finishes_without_stale_snapshot(monkeypatch, cancel, pre
     callbacks.pop().run()
     stages = ["read", "restore", "display"]
     assert calls == (stages if cancel == "none" else stages[: stages.index(cancel) + 1])
-    storage.get.assert_not_called()
     if cancel == "none":
         window._history_load_ready.emit.assert_called_once_with(request, ({"session_id": "doc"}, restored, prepared))
     else:

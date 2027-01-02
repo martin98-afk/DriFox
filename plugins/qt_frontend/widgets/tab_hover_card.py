@@ -119,25 +119,9 @@ class TabHoverCard(QWidget):
     @staticmethod
     def git_labels(directory: str, project: str = "") -> tuple[str, str, str]:
         """返回 (branch, worktree, branch_label)：展开列表与折叠侧栏共用同一口径。"""
-        if not directory:
-            return "", "", "未设置工作目录"
-        import os
+        from ..dependencies import project_meta
 
-        from ..dependencies import git_worktree
-
-        detector = git_worktree.GitWorktreeDetector
-        root = detector.detect_git(directory)
-        if root:
-            branch = detector.get_current_branch(root) or "HEAD"
-            root_name = os.path.basename(str(root).rstrip("/\\")) or str(root)
-            if detector.is_worktree(root):
-                return branch, root_name, ""
-            if not project or root_name.casefold() == str(project).strip().casefold():
-                return branch, "主工作树", ""
-            return branch, f"{root_name} / 主工作树", ""
-        name = os.path.basename(str(directory).rstrip("/\\")) or str(directory)
-        label = "工作目录" if project and name.casefold() == str(project).strip().casefold() else name
-        return "", label, ""
+        return project_meta.workspace_git_labels(directory, project)
 
     def show_for_row(self, view: QWidget, top: int, bottom: int, payload: dict, directory: str = "") -> None:
         """Web 虚拟列表用视口内的行矩形定位，无需逐行创建 Qt 控件。"""

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 import traceback
 
@@ -122,3 +123,132 @@ def prepare_log_files(*, mem_diag_enabled: bool = False) -> None:
                 fh.write(f"\n=== {time.strftime('%Y-%m-%d %H:%M:%S')} ===\n{tb}")
         except Exception:
             pass
+
+
+# Login registration is a process-wide preference; multiple Qt settings cards
+# must not race or enter a second native consent dialog.
+_login_preference_lock = threading.Lock()
+
+
+def handle_login_startup_helper():
+    """Handle only the existing process-argument helper, before Qt initialization."""
+    from .startup_manager import maybe_handle_startup_helper
+
+    return maybe_handle_startup_helper(sys.argv[1:])
+
+
+def reconcile_login_startup() -> None:
+    """Read the device's login entry on startup; this never requests elevation."""
+    from .startup_manager import sync_auto_start_from_config
+
+    sync_auto_start_from_config()
+
+
+def apply_login_startup_preference(enabled: bool) -> bool:
+    """Apply an explicit user's preference; confirm native state, report cancellation.
+
+    No implicit registry writes or fallback commands. The native manager still
+    owns any required consent. A false result means no configuration commit.
+    """
+    from . import startup_manager as manager
+
+    if not isinstance(enabled, bool):
+        raise ValueError("Invalid login startup preference")
+    if not _login_preference_lock.acquire(blocking=False):
+        return False
+    try:
+        expected = manager.build_startup_command() if enabled else None
+        if manager.get_registered_command() == expected:
+            return True
+        try:
+            manager.request_auto_start_update(enabled)
+        except manager.AutoStartCancelled:
+            return False
+        if manager.get_registered_command() != expected:
+            raise RuntimeError("未能确认开机自启状态，请检查系统启动项。")
+        return True
+    finally:
+        _login_preference_lock.release()
+
+
+def renderer_pressure_high() -> bool:
+    """Use one cached system sample and the existing process memory soft gates.
+
+    This is only a pressure decision; the frontend decides which offscreen
+    rendered widgets are safe to release. It never terminates processes.
+    """
+    from ..infra.rss_sampler import rss_sampler
+
+    main_mb, web_mb = rss_sampler.cached_pressure_totals()
+    return not (main_mb < 1200 and web_mb < 800)
+
+
+def watchdog_block_metrics_enabled() -> bool:
+    from ..infra.telemetry.perf_jsonl import env_flag
+
+    return env_flag("DRIFOX_WATCHDOG_JSONL")
+
+
+def watchdog_latency_metrics_enabled() -> bool:
+    from ..infra.telemetry.perf_jsonl import env_flag
+
+    return env_flag("DRIFOX_EL_METRICS")
+
+
+def record_watchdog_block(gap_ms: float, threshold_ms: int, bare: bool, other_threads: int) -> None:
+    """Record only the fixed watchdog event, never a caller-selected event or path."""
+    from ..infra.telemetry.perf_jsonl import append_event
+
+    append_event("watchdog_block", round(gap_ms, 1), {
+        "threshold_ms": threshold_ms, "bare": bare, "other_threads": other_threads,
+    })
+
+
+def record_watchdog_latency(samples: list, bare_count: int, total_reports: int) -> None:
+    """Project raw local heartbeat samples to the structured diagnostic summary."""
+    from ..infra.telemetry.perf_jsonl import append_event
+
+    if not samples:
+        return
+    ordered = sorted(samples)
+
+    def percentile(q):
+        k = (len(ordered) - 1) * q
+        lo = int(k)
+        hi = min(lo + 1, len(ordered) - 1)
+        return round(ordered[lo] + (ordered[hi] - ordered[lo]) * (k - lo), 1)
+
+    p95 = percentile(0.95)
+    ratio = round(bare_count / total_reports, 4) if total_reports else 0.0
+    append_event("el_latency", p95, {
+        "p50": percentile(0.50), "p95": p95, "p99": percentile(0.99),
+        "max": round(ordered[-1], 1), "samples": len(ordered), "bare_ratio": ratio,
+    })
+
+
+def renderer_probe_enabled() -> bool:
+    from ..infra.telemetry.perf_jsonl import env_flag
+
+    return env_flag("DRIFOX_RENDER_PROBE")
+
+
+_renderer_terminated_count = 0
+
+
+def record_renderer_terminated(status: int, exit_code: int, pid: int) -> None:
+    """Record a renderer observation, not a process-control request."""
+    from ..infra.telemetry.perf_jsonl import append_event
+
+    global _renderer_terminated_count
+    _renderer_terminated_count += 1
+    append_event("renderer_terminated", _renderer_terminated_count, {
+        "status": status, "exit_code": exit_code, "pid": pid,
+    })
+
+
+def record_renderer_pid_change(old_pid: int, new_pid: int) -> None:
+    """Only a genuine change between known process IDs is diagnostic evidence."""
+    from ..infra.telemetry.perf_jsonl import append_event
+
+    if new_pid and old_pid and new_pid != old_pid:
+        append_event("renderer_pid_drift", new_pid, {"old": old_pid})

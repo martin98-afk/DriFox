@@ -5,7 +5,8 @@ from unittest.mock import Mock
 
 import pytest
 
-from plugins.qt_frontend.capabilities.local_provider import _local_profile, _sync
+from plugins.model_backend.core.modelmeta import local_provider
+from plugins.model_backend.core.modelmeta.local_provider import local_profile as _local_profile
 
 
 def _definition(**values):
@@ -41,7 +42,7 @@ def test_local_provider_rejects_bad_names(models):
         _local_profile("demo", _definition(), models)
 
 
-def _controller(saved):
+def _controller(saved, monkeypatch):
     cfg = SimpleNamespace(secrets_locked=False, llm_saved_providers=SimpleNamespace(value=saved), set=Mock())
     window = Mock()
     ctl = SimpleNamespace(cfg=cfg, _all_windows=lambda: [window])
@@ -49,21 +50,22 @@ def _controller(saved):
         compute_provider_config_id=lambda info: "demo-id",
         apply_provider_save=lambda data, info, name, is_new: data.update({"demo-id": info}),
     )
-    return ctl, profiles, window
+    monkeypatch.setattr(local_provider, "provider_profile", profiles)
+    return ctl, window
 
 
-def test_local_provider_sync_is_idempotent():
+def test_local_provider_sync_is_idempotent(monkeypatch):
     info = _local_profile("demo", _definition(), [" x ", "x", "y"])
     assert info["API_KEY"] == "" and info["模型列表"] == ["x", "y"]
-    ctl, profiles, window = _controller({})
-    assert _sync(ctl, profiles, info) == "created"
+    ctl, window = _controller({}, monkeypatch)
+    assert local_provider.sync_profile(ctl.cfg, info) == "created"
     assert not ctl.cfg.llm_saved_providers.value
     saved = ctl.cfg.set.call_args.args[1]
     ctl.cfg.llm_saved_providers.value = saved
-    assert _sync(ctl, profiles, info) == "unchanged"
-    window._load_model_configs.assert_called_once()
+    assert local_provider.sync_profile(ctl.cfg, info) == "unchanged"
+    window._load_model_configs.assert_not_called()
     saved["demo-id"] = {**info, "模型名称": "y", "name": "我选的", "temperature": 0.6}
-    assert _sync(ctl, profiles, {**info, "模型列表": ["z", "y"]}) == "updated"
+    assert local_provider.sync_profile(ctl.cfg, {**info, "模型列表": ["z", "y"]}) == "updated"
     assert ctl.cfg.set.call_args.args[1]["demo-id"] == {**saved["demo-id"], "模型列表": ["z", "y"]}
 
 
@@ -75,12 +77,30 @@ def test_local_provider_sync_is_idempotent():
         {"demo-id": {"provider_name": "another"}},
     ],
 )
-def test_local_provider_never_overwrites_or_unlocks(profile):
+def test_local_provider_never_overwrites_or_unlocks(profile, monkeypatch):
     info = _local_profile("demo", _definition(), ["x"])
-    ctl, profiles, window = _controller(profile)
-    assert _sync(ctl, profiles, info) == "manual"
+    ctl, window = _controller(profile, monkeypatch)
+    assert local_provider.sync_profile(ctl.cfg, info) == "manual"
     ctl.cfg.secrets_locked = True
     with pytest.raises(PermissionError):
-        _sync(ctl, profiles, info)
+        local_provider.sync_profile(ctl.cfg, info)
     ctl.cfg.set.assert_not_called()
     window._load_model_configs.assert_not_called()
+
+
+def test_local_provider_ui_only_refreshes_on_changed_status(monkeypatch):
+    from plugins.qt_frontend.capabilities.local_provider import connect_local
+    from plugins.qt_frontend import dependencies
+    from plugins.qt_frontend.widgets.cards import global_card_controller
+
+    controller, window = SimpleNamespace(), Mock()
+    controller._all_windows = lambda: [window]
+    command = Mock(side_effect=["created", "unchanged", "updated", "manual"])
+    monkeypatch.setattr(dependencies, "editor_settings", SimpleNamespace(sync_local_provider=command))
+    monkeypatch.setattr(global_card_controller, "get_global_card_controller", lambda: controller)
+    access = Mock()
+    scoped = connect_local(None, SimpleNamespace(plugin="demo", check_access=access))
+    assert [scoped("demo", ["model"]) for _ in range(4)] == ["created", "unchanged", "updated", "manual"]
+    assert window._load_model_configs.call_count == 2
+    assert access.call_count == 4
+    command.assert_called_with("demo", "demo", ["model"])

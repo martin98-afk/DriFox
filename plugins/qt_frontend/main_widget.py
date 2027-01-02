@@ -2117,16 +2117,6 @@ class OpenAIChatToolWindow(
         hm = self.history_manager
         if hm is None:
             return
-        try:
-            from .dependencies import base_settings
-            from .dependencies import session_auto_archive
-
-            days = session_auto_archive.resolve_auto_archive_days(base_settings().session_auto_archive_days.value)
-        except Exception as e:
-            logger.warning(f"[AutoArchive] 读取自动归档配置失败: {e}")
-            return
-        if not days:
-            return
         exclude: set = set()
         for win in window_registry.alive_window_instances():
             if getattr(win, "_is_destroyed", False):
@@ -2160,12 +2150,10 @@ class OpenAIChatToolWindow(
             logger.info(f"[AutoArchive] 已自动归档 {len(ids)} 个闲置会话")
 
         try:
-            candidates = hm.auto_archive_scan(days, exclude_ids=exclude, on_done=_on_archived)
+            hm.configured_auto_archive(exclude_ids=exclude, on_done=_on_archived)
         except Exception as e:
             logger.warning(f"[AutoArchive] 扫描失败: {e}")
             return
-        if candidates:
-            logger.info(f"[AutoArchive] 派发自动归档 {len(candidates)} 个闲置会话（>{days} 天）")
 
     def _safe_timer_call(self, func):
         """安全执行 QTimer.singleShot 回调，在 widget 已销毁时自动跳过

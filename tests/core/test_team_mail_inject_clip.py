@@ -33,3 +33,16 @@ def test_zero_limit_disables_clip(monkeypatch):
     monkeypatch.setattr(message_content, "_TEAM_MAIL_INJECT_MAX", 0)
     body = "x" * 20_000
     assert message_content._clip_team_mail_desc(body, MAIL) == body
+
+
+def test_team_mail_hook_projection_preserves_existing_envelope_and_format():
+    from plugins.session_backend.core.conversation.backend import _format_hook_output
+    from plugins.qt_frontend.dependencies import engine_messages
+
+    mail = {**MAIL, "from_agent": "build", "from_window": "w1", "body": "local test"}
+    expected = _format_hook_output("TeamMail", message_content.team_mail_content(mail, injected=True),
+                                   wrap_system_reminder=False)
+    actual = engine_messages.team_mail_hook_content(mail)
+    assert actual == expected
+    assert actual.startswith("<team-mail-hook>\n")
+    assert "<system-reminder>" not in actual

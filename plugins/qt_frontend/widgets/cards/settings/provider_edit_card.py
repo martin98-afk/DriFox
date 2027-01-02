@@ -13,7 +13,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from ....dependencies import constants, editor_settings, provider_catalog, provider_models, provider_profiles
+from ....dependencies import constants, editor_settings, provider_catalog
 from ....qt.controls import BodyLabel, LineEdit, PrimaryPushButton
 from ....utils.appearance import get_font_family_css
 from ....utils.design_tokens import Colors, font_size_css
@@ -24,9 +24,8 @@ from ...searchable_editable_combobox import SearchableEditableComboBox
 from .provider_form import ProviderForm
 from .provider_setting_card import ProviderIconWidget
 
-_is_text_chat_model = provider_models.is_text_chat_model
-filter_fetched_models = provider_models.filter_fetched_models
-fetch_provider_models = provider_models.fetch_provider_models
+filter_fetched_models = editor_settings.filter_fetched_models
+fetch_provider_models = editor_settings.fetch_provider_models
 
 
 class ProviderEditCard(ProviderForm):
@@ -670,7 +669,7 @@ class ProviderEditCard(ProviderForm):
         if mode == "merge":
             existing = self.modelListEditor.get_models()
             new_list = list(dict.fromkeys(existing + new_list))
-        self.modelListEditor.set_models(provider_profiles.recent_models(new_list, self.provider_info.get("模型名称")))
+        self.modelListEditor.set_models(editor_settings.editor_recent_models(new_list, self.provider_info.get("模型名称")))
 
     def _on_fetch_failed(self, reason: str = ""):
         """获取失败（主线程）；reason 为插件抛出的原因，空串走通用提示"""
@@ -697,8 +696,6 @@ class ProviderEditCard(ProviderForm):
         取值 / 判空 / 组字典 三段已抽到 provider_save_plan（纯函数可单测），
         本方法只负责 UI 交互（确认框）与发信号。
         """
-        from ....dependencies import provider_save_plan
-
         if self._fetch_running:
             self._notify("info", "尚未保存", "正在获取模型列表，请等列表更新后再保存。", 3000)
             return
@@ -712,13 +709,13 @@ class ProviderEditCard(ProviderForm):
         disabled_models = self.modelListEditor.get_disabled_models()
 
         # 套餐用量额外字段：显式管理键恒写入（含空串），详见 collect_extra_fields
-        extra_fields = provider_save_plan.collect_extra_fields(
-            provider_name,
-            self._extra_field_rows.items(),
-            lambda attr: getattr(self, attr, None),
-        )
+        extra_fields = {}
+        for (pname, config_key), (_row, edit_attr) in self._extra_field_rows.items():
+            editor = getattr(self, edit_attr, None)
+            if pname == provider_name and editor is not None:
+                extra_fields[config_key] = editor.text().strip()
 
-        plan = provider_save_plan.build_provider_save_plan(
+        plan = self._prepare_edit_plan(
             form_values={
                 "api_url": self.apiUrlCombo.currentText(),
                 "api_key": self.apiKeyEdit.text(),

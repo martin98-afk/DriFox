@@ -7,7 +7,7 @@ import time
 from loguru import logger
 from PyQt5.QtCore import QTimer
 
-from ...dependencies import base_paths, base_settings, base_state, engine_messages, provider_profiles
+from ...dependencies import base_paths, base_settings, base_state, engine_messages, model_selection
 from ..message_card import resolve_initial_welcome_mode
 from ..tab_manager_window import TabManagerWindow
 from ..ui_helpers import is_session_empty
@@ -65,7 +65,7 @@ class WelcomeMixin(ConversationHost):
         guide = self._first_run_guide
         if guide is not None:
             configs = self._valid_configs
-            has_provider = bool(provider_profiles.chat_fallback_candidate(configs))
+            has_provider = model_selection.frontend_has_chat_provider(configs)
             selected = configs.get(self._current_provider_name, {})
             model = self._current_model_name if selected and selected.get("capability_type", "chat") == "chat" else ""
             guide.update_progress(has_provider, model)

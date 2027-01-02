@@ -49,7 +49,7 @@ from ....utils.design_tokens import (
     scale_icon_size,
 )
 from ....utils.motion import HoverMotion, retarget
-from ....dependencies import startup_manager
+from ....dependencies import desktop_process
 from ....utils.theme_mode import apply_light
 from ....utils.scroll_tuning import install_fast_wheel
 from ....utils.appearance import get_font_family_css, get_icon, invalidate_font_family_css_cache
@@ -1245,7 +1245,7 @@ class _ProviderListBridge(QObject):
                 self._icon_timer.stop()
                 self._load_templates(registry)
                 return
-            self._icons_to_warm = [p.name for p in registry.all()]
+            self._icons_to_warm = list(registry.names())
         deadline = time.perf_counter() + 0.002
         while self._icons_to_warm and time.perf_counter() < deadline:
             self._card._provider_icon_uri(self._icons_to_warm.pop())
@@ -1288,46 +1288,17 @@ class _ProviderListBridge(QObject):
         if self.wall_pending and not self._icon_timer.isActive():
             self._icon_timer.start()
 
-    @staticmethod
-    def _provider_group_key(config_id: str, info: dict) -> str:
-        """供应商所属分组（与 _provider_schema 分组口径一致，用于限制组内排序）。"""
-        from ....dependencies import provider_profiles
-        from .provider_display import _group_of
-
-        cap = provider_profiles.resolve_capability_type(info)
-        if cap != "chat":
-            return f"cap:{cap}"
-        return _group_of(info.get("provider_name", config_id), info)
-
     def _move_provider_payload(self, payload) -> None:
-        """供应商列表拖拽排序：只允许同类分组内部移动，顺序写回配置字典。"""
+        """Forward the explicit drag intent; configuration order is model-owned."""
         if not isinstance(payload, dict):
             return
+        from ....dependencies import editor_settings
+
         name = str(payload.get("name") or "")
         target = str(payload.get("target") or "")
-        if not name or not target or name == target:
-            return
-        providers = self._providers()
-        if name not in providers or target not in providers:
-            return
-        if self._provider_group_key(name, providers[name]) != self._provider_group_key(
-            target, providers[target]
-        ):
-            return
-        before = bool(payload.get("before", True))
-        keys = list(providers.keys())
-        try:
-            keys.remove(name)
-            target_idx = keys.index(target)
-        except ValueError:
-            return
-        keys.insert(target_idx if before else target_idx + 1, name)
-        new_providers = {k: providers[k] for k in keys}
-        from ....qt.config import qconfig
-
-        qconfig.set(self.cfg.llm_saved_providers, new_providers, save=True)
-        self.providerChanged.emit(new_providers)
-        self._refresh_items()
+        if editor_settings.reorder_saved_providers(name, target, before=bool(payload.get("before", True))):
+            self.providerChanged.emit(self._providers())
+            self._refresh_items()
 
     def _select_provider(self, config_id: str) -> None:
         """点击行：设为默认服务商（写 llm_selected_model）"""
@@ -2655,7 +2626,6 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         },
     }
 
-    _autostart_toggling = False  # 类级防重入标志
     _last_change_type: str | None = None  # "theme" | "font_family" | "font_size" | None(=全部)
     # 隐藏期主题刷新补刷协议标记（见 showEvent / GlobalCardController.refresh_theme_styles）。
     # 类级默认值必需：门控方用 hasattr 探测协议，实例属性首次赋值前 hasattr 为 False，
@@ -2969,7 +2939,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 bar.setValue(0)
 
     def _provider_schema(self, *, include_wall: bool = True) -> dict:
-        from ....dependencies import provider_save_plan
+        from ....dependencies import editor_settings
 
         bridge = self._provider_bridge()
         providers = bridge._providers() if bridge is not None else {}
@@ -2983,22 +2953,13 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             is_default = (config_id == default_provider) or (
                 provider_name == default_provider
             )
+            summary = editor_settings.provider_model_rows(info)
             desc = ""
-            models = info.get("模型列表")
-            names = [name for name in models if isinstance(name, str) and name] if isinstance(models, list) else []
-            current = info.get("模型名称")
-            # 旧配置可能仅有当前模型。设置页也应能搜到已关闭的模型，便于重新启用。
-            enabled = provider_save_plan.filter_disabled_models(names, info)
-            if isinstance(models, list):
-                desc = f"{len(names)} 个模型 · {len(enabled)} 启用"
-            if isinstance(current, str) and current and current not in names:
-                names.append(current)
-                if not provider_save_plan.is_model_disabled(current, info):
-                    enabled.append(current)
-            enabled_names = set(enabled)
+            if summary["has_list"]:
+                desc = f'{summary["total"]} 个模型 · {summary["enabled_count"]} 启用'
             dot, dot_title = self._provider_dot(info)
-            if isinstance(models, list) and not enabled and capability == "chat":
-                desc = "尚未启用模型，点「编辑」打开模型开关" if names else "尚未添加模型，点「编辑」获取或手动添加"
+            if summary["has_list"] and not summary["any_enabled"] and capability == "chat":
+                desc = "尚未启用模型，点「编辑」打开模型开关" if summary["models"] else "尚未添加模型，点「编辑」获取或手动添加"
                 if info.get("模型刷新状态") == "ok":
                     dot, dot_title = "", ""
             return {
@@ -3013,7 +2974,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                 "dot_title": dot_title,
                 "default": is_default,
                 "search": f"{display_name} {provider_name}",
-                "search_models": [[name, name in enabled_names] for name in names],
+                "search_models": [list(row) for row in summary["models"]],
             }
 
         groups = [
@@ -3043,16 +3004,12 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     def _provider_wall_groups(self) -> list:
         """供应商墙数据：预置服务商按 OAuth / Coding Plan / 本地 / API / 能力分组。"""
-        from .provider_picker_card import _provider_caption
-
-        def _item(p, group_label: str) -> dict:
-            name = str(getattr(p, "name", "") or "")
-            api_url = str(getattr(p, "api_url", "") or "")
-            family = str(getattr(p, "family", "") or "")
+        def _item(row, group_label: str) -> dict:
+            name, caption = row
             return {
                 "name": name,
                 "raw_name": name,
-                "caption": _provider_caption(api_url, family, group_label),
+                "caption": caption or group_label,
                 "icon": self._provider_icon_uri(name),
                 "letter": self._provider_letter(name) or name[:1].upper() or "?",
                 "color": self._provider_color(name),
@@ -3544,13 +3501,12 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
         try:
             if key == "auto_start":
-                self._on_toggled(value)
+                if not self._on_toggled(value):
+                    self._sync_common_value(key, old)
+                    return
             elif key == "lock_screen_remote":
                 self._on_lock_remote_toggled(value)
             self.cfg.set(item, value, save=True)
-        except startup_manager.AutoStartCancelled:
-            self._sync_common_value(key, old)
-            return
         except Exception as exc:
             from ....qt.info_bar import InfoBar, InfoBarPosition
 
@@ -6505,19 +6461,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             self._theme_previews.replace(self._pending_previews)
 
     def _on_toggled(self, enabled: bool):
-        """仅用户操作允许请求提权，取消时交给通用页恢复原值。"""
-        if LLMSettingsCard._autostart_toggling:
-            raise startup_manager.AutoStartCancelled()
-        LLMSettingsCard._autostart_toggling = True
-        try:
-            expected = startup_manager.build_startup_command() if enabled else None
-            if startup_manager.get_registered_command() == expected:
-                return
-            startup_manager.request_auto_start_update(enabled)
-            if startup_manager.get_registered_command() != expected:
-                raise RuntimeError("未能确认开机自启状态，请检查系统启动项。")
-        finally:
-            LLMSettingsCard._autostart_toggling = False
+        """只有显式用户切换才请求原生系统操作，取消时恢复显示。"""
+        return desktop_process.apply_login_startup_preference(enabled)
 
     def _on_llm_api_enabled_changed(self, enabled):
         from ....dependencies import local_service

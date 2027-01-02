@@ -206,3 +206,87 @@ def _alpha_tint(rgba: str, ratio: float, fallback: str = "transparent") -> str:
         return f"rgba({r}, {g}, {b}, {int(round(255 * ratio))})"
     except Exception:
         return fallback
+
+
+# Read-only project/workspace presentation. Frontends receive named values for
+# their selectors, sidebar and recovery notices, not the Git detector or runner.
+
+
+def workspace_branch(path: str) -> str:
+    """Branch label for the selected workspace; failures render no branch."""
+    from .git_worktree import GitWorktreeDetector as detector
+
+    try:
+        if detector.detect_git(path):
+            return str(detector.get_current_branch(path) or "")
+    except Exception:
+        pass
+    return ""
+
+
+def workspace_git_labels(directory: str, project: str = "") -> tuple[str, str, str]:
+    """One branch/worktree label projection for both expanded and collapsed rails."""
+    import os
+
+    from .git_worktree import GitWorktreeDetector as detector
+
+    if not directory:
+        return "", "", "未设置工作目录"
+    root = detector.detect_git(directory)
+    if root:
+        branch = detector.get_current_branch(root) or "HEAD"
+        root_name = os.path.basename(str(root).rstrip("/\\")) or str(root)
+        if detector.is_worktree(root):
+            return branch, root_name, ""
+        if not project or root_name.casefold() == str(project).strip().casefold():
+            return branch, "主工作树", ""
+        return branch, f"{root_name} / 主工作树", ""
+    name = os.path.basename(str(directory).rstrip("/\\")) or str(directory)
+    label = "工作目录" if project and name.casefold() == str(project).strip().casefold() else name
+    return "", label, ""
+
+
+def registered_worktree_index(paths) -> list:
+    """Normalize the same known paths once, rather than for every sidebar row."""
+    import os
+
+    rows = []
+    for path in paths or ():
+        norm = os.path.normcase(os.path.normpath(path))
+        rows.append((path, norm, norm.rstrip(os.sep) + os.sep))
+    return rows
+
+
+def session_worktree_node(path: str, registered_index) -> str:
+    """Resolve existing session paths into the workspace tree without Git subprocesses."""
+    import os
+
+    from .git_worktree import GitWorktreeDetector as detector
+
+    if not path or not os.path.isdir(path):
+        return ""
+    norm = os.path.normcase(os.path.normpath(path))
+    for known, key, with_separator in registered_index:
+        if norm == key or norm.startswith(with_separator):
+            return known
+    return path if detector.is_valid_worktree_link(path) else ""
+
+
+def recover_workspace_location(path: str) -> str | None:
+    """Read-only resolution of the existing worktree fallback rule; no mkdir/write."""
+    from .git_worktree import GitWorktreeDetector as detector
+
+    return detector.resolve_workdir_or_main(path)
+
+
+def inside_workspace_roots(path: str, roots) -> bool:
+    """Confirm containment, not authority to write; reject symlink/traversal escapes."""
+    from pathlib import Path
+
+    if not path:
+        return False
+    try:
+        target = Path(path).expanduser().resolve()
+        return any(target.is_relative_to(Path(root).expanduser().resolve()) for root in roots)
+    except (OSError, RuntimeError, ValueError):
+        return False

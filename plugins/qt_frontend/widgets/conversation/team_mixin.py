@@ -1390,13 +1390,10 @@ class TeamConversationMixin(ConversationHost):
         复用 backend.deliver_internal_message（按 expected_session_id 定向；
         会话忙时进入可靠 hook 队列由该会话 worker 下一轮消费）。
         """
-        from ...dependencies import session_hooks
-
         tm = self._get_team_manager()
         mid = str(member_id or _mw_team_member_id(self))
 
-        content = engine_messages.team_mail_content(mail, injected=True)
-        hook_content = session_hooks.format_hook_output("TeamMail", content, wrap_system_reminder=False)
+        hook_content = engine_messages.team_mail_hook_content(mail)
 
         team_mail = engine_messages.team_mail_envelope(mail)
         delivery = getattr(self.backend, "deliver_internal_message", None)

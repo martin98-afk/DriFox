@@ -11,3 +11,5 @@ dispatch = link("service.foundation:dispatch")
 require_local = link("service.session_storage:require_local")
 active = link("service.session_storage:active")
 contracts = link("service.session_storage:storage")
+
+base_settings = link("service.foundation:settings")

@@ -32,7 +32,7 @@ from loguru import logger
 from PyQt5 import sip
 from PyQt5.QtCore import QTimer
 
-from ..dependencies import perf_jsonl
+from ..dependencies import desktop_process
 from ..dispatch import _OwnerCleanup
 
 _HEARTBEAT_INTERVAL_MS = 200  # 心跳间隔：事件循环正常调度抖动远小于此
@@ -68,24 +68,13 @@ _BARE_DUMP_FRAMES_PER_THREAD = 8
 
 # [O2a] 阻塞事件 JSONL 落盘门控（默认关）：loguru WARNING 路径逐字不变，
 # JSONL 只是增量旁路，供基线归档/自动化统计消费。
-_WATCHDOG_JSONL_ENABLED = perf_jsonl.env_flag("DRIFOX_WATCHDOG_JSONL")
+_WATCHDOG_JSONL_ENABLED = desktop_process.watchdog_block_metrics_enabled()
 # [O2b] 事件循环延迟指标门控（默认关）。bare_ratio 与延迟分位数同源、同一次
 # 落盘消费，故合并到这一个 env：分设 DRIFOX_BARE_RATIO 只会让同一行数据要配
 # 两个开关，且缺了它 el_latency 就少了「阻塞性质」维度。
-_EL_METRICS_ENABLED = perf_jsonl.env_flag("DRIFOX_EL_METRICS")
+_EL_METRICS_ENABLED = desktop_process.watchdog_latency_metrics_enabled()
 _EL_SAMPLE_MAXLEN = 1500  # 200ms × 1500 = 5min 滑窗
 _EL_REPORT_INTERVAL_S = 300.0  # 5min 落一行 el_latency
-
-
-def _percentile(samples: list, q: float) -> float:
-    """线性插值分位数（samples 非空）。"""
-    s = sorted(samples)
-    if len(s) == 1:
-        return s[0]
-    k = (len(s) - 1) * q
-    lo = int(k)
-    hi = min(lo + 1, len(s) - 1)
-    return s[lo] + (s[hi] - s[lo]) * (k - lo)
 
 
 def _stack_summary(frame, limit: int) -> traceback.StackSummary:
@@ -290,14 +279,8 @@ class MainThreadWatchdog:
 
         if _WATCHDOG_JSONL_ENABLED:
             try:
-                perf_jsonl.append_event(
-                    "watchdog_block",
-                    round(gap_s * 1000, 1),
-                    {
-                        "threshold_ms": int(self._threshold_s * 1000),
-                        "bare": is_bare,
-                        "other_threads": other_threads,
-                    },
+                desktop_process.record_watchdog_block(
+                    gap_s * 1000, int(self._threshold_s * 1000), is_bare, other_threads
                 )
             except Exception:  # noqa: BLE001 — 观测不得反噬看门狗主路径
                 pass
@@ -305,22 +288,8 @@ class MainThreadWatchdog:
     def _emit_metrics(self) -> None:
         """落一行 el_latency（5min 周期，监控线程调用；门控在调用侧）。"""
         try:
-            samples = list(self._el_samples)
-            if not samples:
-                return
-            p95 = _percentile(samples, 0.95)
-            bare_ratio = round(self._bare_count / self._total_reports, 4) if self._total_reports else 0.0
-            perf_jsonl.append_event(
-                "el_latency",
-                round(p95, 1),
-                {
-                    "p50": round(_percentile(samples, 0.50), 1),
-                    "p95": round(p95, 1),
-                    "p99": round(_percentile(samples, 0.99), 1),
-                    "max": round(max(samples), 1),
-                    "samples": len(samples),
-                    "bare_ratio": bare_ratio,
-                },
+            desktop_process.record_watchdog_latency(
+                list(self._el_samples), self._bare_count, self._total_reports
             )
         except Exception:  # noqa: BLE001 — 观测不得反噬看门狗主路径
             pass

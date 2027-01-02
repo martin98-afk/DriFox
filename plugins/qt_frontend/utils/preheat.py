@@ -270,9 +270,9 @@ def _advance(parent, steps, on_ready):
 
 
 def _preheat_session_store():
-    from ..dependencies import prepare_history
+    from ..dependencies import desktop_lifecycle
 
-    if not prepare_history():
+    if not desktop_lifecycle.storage_ready():
         raise RuntimeError("会话数据库初始化失败")
 
 

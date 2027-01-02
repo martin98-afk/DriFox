@@ -2017,6 +2017,19 @@ class HistoryManager:
             self._archive_snapshots(records), on_done=on_done, archived_by=archived_by
         )
 
+    def configured_auto_archive(self, *, exclude_ids=None, on_done=None):
+        """Apply the owner's archive policy; UI provides only currently displayed IDs."""
+        from ..dependencies import base_settings
+        from .session_auto_archive import resolve_auto_archive_days
+
+        days = resolve_auto_archive_days(base_settings().session_auto_archive_days.value)
+        if not days:
+            return []
+        candidates = self.auto_archive_scan(days, exclude_ids=exclude_ids, on_done=on_done)
+        if candidates:
+            logger.info(f"[AutoArchive] 派发自动归档 {len(candidates)} 个闲置会话（>{days} 天）")
+        return candidates
+
     def auto_archive_scan(
         self,
         days: int,

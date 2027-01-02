@@ -198,3 +198,205 @@ def subscribe_provider_refresh(on_changed):
 
     token = channel.connect(changed)
     return unsubscribe
+
+
+# Settings list and editor workflows share model/profile policy.  Results are
+# presentation values only; never return a saved provider definition or secret.
+def _provider_group(provider_name, info, definition=None):
+    from ...registries.provider_registry import ProviderRegistry
+
+    if definition is None:
+        try:
+            definition = ProviderRegistry.get_instance().get(provider_name)
+        except Exception:
+            pass
+    caps = getattr(definition, "capabilities", None) or {}
+    declared = str(caps.get("list_group", "") or "")
+    if declared in ("OAuth", "Coding Plan", "本地", "API"):
+        return declared
+    if caps.get("login_hook"):
+        return "OAuth"
+    if getattr(definition, "coding_plan_fetcher", None) or "-coding" in str(provider_name or "").lower():
+        return "Coding Plan"
+    api_url = str(info.get("API_URL", "") or "").lower()
+    if str(info.get("认证方式", "") or "").lower() == "none" or "localhost" in api_url:
+        return "本地"
+    return "API"
+
+
+def provider_group(provider_name, info):
+    return _provider_group(provider_name, info)
+
+
+def provider_group_key(config_id, info):
+    from .provider_profile import resolve_capability_type
+
+    capability = resolve_capability_type(info)
+    if capability != "chat":
+        return f"cap:{capability}"
+    return _provider_group(info.get("provider_name", config_id), info)
+
+
+def saved_provider_rows(providers):
+    """Group/suffix each configuration without returning the configuration itself."""
+    from .provider_profile import resolve_capability_type
+
+    counts = {}
+    rows = []
+    for config_id, info in providers.items():
+        name = info.get("provider_name", config_id)
+        suffix = counts.get(name, 0)
+        counts[name] = suffix + 1
+        cap = resolve_capability_type(info)
+        group = _provider_group(name, info) if cap == "chat" else cap
+        rows.append((config_id, suffix, cap, group))
+    return rows
+
+
+def provider_wall_projection():
+    """One registry snapshot of named display rows; no raw definition or URL secret."""
+    from urllib.parse import urlparse
+    from ...registries.provider_registry import ProviderRegistry
+
+    result = []
+    for p in ProviderRegistry.get_instance().all():
+        capability = str(getattr(p, "capability_type", "chat") or "chat")
+        info = {"认证方式": getattr(p, "auth_type", ""), "API_URL": getattr(p, "api_url", "")}
+        group = _provider_group(p.name, info, p) if capability == "chat" else capability
+        try:
+            caption = urlparse(info["API_URL"]).hostname or ""
+        except (TypeError, ValueError):
+            caption = ""
+        caption = caption or str(getattr(p, "family", "") or "")
+        result.append((p.name, capability, group, caption))
+    return result
+
+
+def reorder_saved_providers(name, target, *, before=True):
+    """Only a same-group move may change the authoritative configuration order."""
+    settings = base_settings()
+    if getattr(settings, "secrets_locked", False):
+        return False
+    providers = settings.llm_saved_providers.value or {}
+    if not name or not target or name == target or name not in providers or target not in providers:
+        return False
+    if provider_group_key(name, providers[name]) != provider_group_key(target, providers[target]):
+        return False
+    keys = list(providers)
+    keys.remove(name)
+    keys.insert(keys.index(target) + (0 if before else 1), name)
+    settings.set(settings.llm_saved_providers, {key: providers[key] for key in keys}, save=True)
+    return True
+
+
+def provider_model_rows(info):
+    """Enabled state for settings search, including old current-only configurations."""
+    from .provider_save_plan import filter_disabled_models, is_model_disabled
+
+    models = info.get("模型列表")
+    names = [name for name in models if isinstance(name, str) and name] if isinstance(models, list) else []
+    enabled = filter_disabled_models(names, info)
+    total = len(names)
+    enabled_count = len(enabled)
+    current = info.get("模型名称")
+    if isinstance(current, str) and current and current not in names:
+        names.append(current)
+        if not is_model_disabled(current, info):
+            enabled.append(current)
+    enabled_names = set(enabled)
+    return {
+        "has_list": isinstance(models, list), "total": total, "enabled_count": enabled_count,
+        "models": [(name, name in enabled_names) for name in names],
+        "any_enabled": bool(enabled),
+    }
+
+
+def provider_model_counts(info):
+    from .provider_save_plan import filter_disabled_models
+
+    models = info.get("模型列表")
+    if not isinstance(models, list):
+        return None
+    return len(models), len(filter_disabled_models(models, info))
+
+
+def prepare_provider_edit(form_values, old_info, disabled_models=None):
+    """Return a non-secret edit plan; the UI already owns its directly entered fields.
+
+    The outgoing plan cannot echo API_KEY, extra credentials, or an entire saved
+    provider record. The caller supplies only the old model list/config id for
+    clear confirmation and identity preservation.
+    """
+    from .provider_save_plan import build_provider_save_plan
+
+    plan = build_provider_save_plan(form_values, old_info, {}, disabled_models=disabled_models)
+    plan["payload"].pop("API_KEY", None)
+    return plan
+
+
+def editor_recent_models(models, selected=None, disabled=None):
+    return recent_models(models, selected, disabled)
+
+
+def sync_local_provider(plugin, provider_name, models):
+    from .local_provider import sync_local_provider as sync
+
+    return sync(plugin, provider_name, models)
+
+
+def _model_discovery_hook(provider_name):
+    from ...registries.provider_registry import ProviderRegistry
+
+    provider = ProviderRegistry.get_instance().get(provider_name)
+    return provider.capabilities.get("models_hook") if provider else None
+
+
+def model_discovery_missing_field(provider_name, api_url, has_key, auth):
+    """Form validation based on the provider's authoritative discovery mode."""
+    if _model_discovery_hook(provider_name) is not None:
+        return ""
+    if not api_url:
+        return "API URL"
+    if not has_key and auth.lower() != "none":
+        return "API Key"
+    return ""
+
+
+def normalize_model_discovery(result):
+    """A hook may return a list or the built-in (models, filtered, status) tuple."""
+    models, removed = result, ()
+    if isinstance(result, tuple):
+        models = result[0]
+        if len(result) > 1:
+            removed = result[1]
+    if any(isinstance(items, (str, bytes, dict)) for items in (models, removed)):
+        raise ValueError("模型接口未返回有效列表")
+    return list(models), list(removed)
+
+
+def fetch_model_preview(api_url, api_key, provider_name, auth, capability, current_model):
+    """Explicit desktop form preview. Resolve and invoke hooks here, never return them."""
+    hook = _model_discovery_hook(provider_name)
+    if hook is not None:
+        result = hook({
+            "API_URL": api_url, "API_KEY": api_key, "模型名称": current_model, "认证方式": auth,
+        })
+    else:
+        missing = model_discovery_missing_field(provider_name, api_url, bool(api_key), auth)
+        if missing:
+            raise ValueError(missing)
+        result = fetch_provider_models(api_url, api_key, provider_name, auth, capability)
+    return normalize_model_discovery(result)
+
+
+def fetch_provider_models(api_url, api_key, provider_name, auth_type="bearer", capability_type="chat"):
+    """Existing desktop compatibility entry for the built-in direct discovery."""
+    from .provider_models import fetch_provider_models as fetch
+
+    return fetch(api_url, api_key, provider_name, auth_type, capability_type)
+
+
+def filter_fetched_models(models, capability_type="chat"):
+    from .provider_models import filter_fetched_models as filter_models
+
+    return filter_models(models, capability_type)

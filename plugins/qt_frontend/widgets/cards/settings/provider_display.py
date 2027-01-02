@@ -2,7 +2,7 @@
 
 from loguru import logger
 
-from ....dependencies import provider_catalog, provider_profiles
+from ....dependencies import editor_settings, provider_catalog
 
 # 服务商列表分组顺序（首个命中判据即归该组）
 _GROUP_ORDER = ("OAuth", "Coding Plan", "本地", "API")
@@ -33,33 +33,8 @@ def capability_sections_for_wall() -> list:
 
 
 def _group_of(provider_name: str, info: dict, p=None) -> str:
-    """判定一条服务商配置所属分组
-
-    判据全部来自插件声明（零服务商硬编码）：
-      ⓪ 显式声明  ← capabilities["list_group"] ∈ 分组名（优先，覆盖自动判据；
-                    用于「有用量查询但非订阅制」的服务商，如 OpenCode Zen）
-      ① OAuth       ← capabilities["login_hook"] 存在
-      ② Coding Plan ← coding_plan_fetcher 非空，或名称含 "-coding"（自定义命名兜底）
-      ③ 本地        ← 认证方式 none 或 API_URL 含 localhost
-      ④ API         ← 其余
-    """
-    if p is None:
-        try:
-            p = provider_catalog.get(provider_name)
-        except Exception:
-            pass
-    caps = getattr(p, "capabilities", None) or {}
-    declared = str(caps.get("list_group", "") or "")
-    if declared in _GROUP_ORDER:
-        return declared
-    if caps.get("login_hook"):
-        return "OAuth"
-    if getattr(p, "coding_plan_fetcher", None) or "-coding" in str(provider_name or "").lower():
-        return "Coding Plan"
-    api_url = str(info.get("API_URL", "") or "").lower()
-    if str(info.get("认证方式", "") or "").lower() == "none" or "localhost" in api_url:
-        return "本地"
-    return "API"
+    """Compatibility for the native picker; model domain owns grouping."""
+    return editor_settings.provider_group(provider_name, info)
 
 
 def _ordered_groups(chat, capabilities):
@@ -78,35 +53,23 @@ def _ordered_groups(chat, capabilities):
 
 def saved_provider_groups(providers):
     """按配置插入顺序编同名后缀，再分组。搜索和分组不能改变后缀。"""
-    chat, capabilities, counts = {}, {}, {}
-    for config_id, info in providers.items():
-        name = info.get("provider_name", config_id)
-        suffix = counts.get(name, 0)
-        counts[name] = suffix + 1
-        capability = provider_profiles.resolve_capability_type(info)
-        if capability == "chat":
-            rows = chat.setdefault(_group_of(name, info), [])
-        else:
-            rows = capabilities.setdefault(capability, [])
-        rows.append((config_id, info, suffix, capability))
+    chat, capabilities = {}, {}
+    for config_id, suffix, capability, group in editor_settings.saved_provider_rows(providers):
+        rows = (chat if capability == "chat" else capabilities).setdefault(group, [])
+        rows.append((config_id, providers[config_id], suffix, capability))
     return _ordered_groups(chat, capabilities)
 
 
 def provider_wall_groups():
-    """模板直接使用本次取到的定义，避免每项重新查询注册表。"""
+    """Provider wall consumes a single backend display snapshot; no hook objects."""
     try:
-        definitions = provider_catalog.all()
+        projection = editor_settings.provider_wall_projection()
     except Exception:
-        definitions = []
+        projection = []
     chat, capabilities = {}, {}
-    for provider in definitions:
-        capability = str(getattr(provider, "capability_type", "chat") or "chat")
-        if capability != "chat":
-            capabilities.setdefault(capability, []).append(provider)
-            continue
-        info = {"认证方式": getattr(provider, "auth_type", ""), "API_URL": getattr(provider, "api_url", "")}
-        group = _group_of(provider.name, info, provider)
-        chat.setdefault(group, []).append(provider)
+    for name, capability, group, caption in projection:
+        rows = (chat if capability == "chat" else capabilities).setdefault(group, [])
+        rows.append((name, caption))
     return _ordered_groups(chat, capabilities)
 
 

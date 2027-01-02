@@ -20,6 +20,8 @@
     "service.foundation:bind_preferences",
     "service.session_storage:session_records",
     "service.session_storage:bind_desktop",
+    "service.session_storage:prepare",
+    "service.session_storage:finish",
     "service.frontend-gateway:serve"
   ],
   "system_services": {

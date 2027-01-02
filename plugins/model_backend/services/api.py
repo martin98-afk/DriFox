@@ -58,6 +58,9 @@ def register(services):
         "frontend_model_options",
         "frontend_selector_projection",
         "approval_model_tree",
+        "frontend_new_session_selection",
+        "frontend_has_chat_provider",
+        "frontend_send_model_status",
     )
     publish_module(
         "provider_models",
@@ -107,6 +110,21 @@ def register(services):
         "start_provider_refresh",
         "stop_provider_refresh",
         "subscribe_provider_refresh",
+        "provider_group",
+        "provider_group_key",
+        "saved_provider_rows",
+        "provider_wall_projection",
+        "reorder_saved_providers",
+        "provider_model_rows",
+        "provider_model_counts",
+        "prepare_provider_edit",
+        "editor_recent_models",
+        "sync_local_provider",
+        "model_discovery_missing_field",
+        "normalize_model_discovery",
+        "fetch_model_preview",
+        "fetch_provider_models",
+        "filter_fetched_models",
     )
     publish_module(
         "model_discovery",

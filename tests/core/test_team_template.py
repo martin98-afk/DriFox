@@ -1209,6 +1209,7 @@ class TestLoadMissingDegradation:
             input_area=Mock(),
             _schedule_busy_send=Mock(),
             _get_session_model_config=Mock(return_value={"模型名称": "test-model"}),
+            _valid_configs={"test-provider": {"模型名称": "test-model"}},
         )
 
         def execute(command, remainder):

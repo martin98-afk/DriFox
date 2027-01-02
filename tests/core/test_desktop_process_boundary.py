@@ -93,7 +93,7 @@ def test_actual_frontend_runtime_service_routes_to_authority(monkeypatch):
 
 def test_retired_frontend_grants_and_direct_callers_are_absent():
     frontend = ROOT / "plugins/qt_frontend"
-    retired = {"ca_bundle", "logging_setup", "memory_governor", "perf_probe", "startup", "veh_minidump"}
+    retired = {"ca_bundle", "logging_setup", "memory_governor", "perf_probe", "startup", "veh_minidump", "startup_manager", "rss_sampler", "perf_jsonl"}
     manifest = json.loads((frontend / ".drifox-plugin/plugin.json").read_bytes())
     assert not {f"service.foundation:{name}" for name in retired} & set(manifest["capabilities"])
     assert "service.foundation:desktop_process" in manifest["capabilities"]
@@ -103,3 +103,83 @@ def test_retired_frontend_grants_and_direct_callers_are_absent():
         if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("dependencies"):
             assert not {a.name for a in node.names} & retired_bindings
     assert "desktop_process" in {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+
+
+def test_login_preference_only_writes_after_explicit_change_and_returns_cancel(monkeypatch):
+    from plugins.foundation.utils import startup_manager as startup
+
+    monkeypatch.setattr(startup, "build_startup_command", lambda: "expected")
+    registered = Mock(return_value="expected")
+    monkeypatch.setattr(startup, "get_registered_command", registered)
+    request = Mock()
+    monkeypatch.setattr(startup, "request_auto_start_update", request)
+    assert process.apply_login_startup_preference(True) is True
+    request.assert_not_called()
+    registered.return_value = None
+    request.side_effect = startup.AutoStartCancelled()
+    assert process.apply_login_startup_preference(True) is False
+    request.assert_called_once_with(True)
+    request.side_effect = None
+    with pytest.raises(RuntimeError, match="未能确认"):
+        process.apply_login_startup_preference(True)
+    # The lock must be released after failed confirmation or cancellation.
+    registered.side_effect = [None, "expected"]
+    assert process.apply_login_startup_preference(True) is True
+    with pytest.raises(ValueError):
+        process.apply_login_startup_preference("false")
+
+
+def test_login_preference_reentrant_request_reports_cancel_without_native_write(monkeypatch):
+    from plugins.foundation.utils import startup_manager as startup
+
+    monkeypatch.setattr(startup, "build_startup_command", lambda: "expected")
+    monkeypatch.setattr(startup, "get_registered_command", Mock(side_effect=[None, "expected"]))
+    def reenter(enabled):
+        assert process.apply_login_startup_preference(enabled) is False
+
+    request = Mock(side_effect=reenter)
+    monkeypatch.setattr(startup, "request_auto_start_update", request)
+    assert process.apply_login_startup_preference(True) is True
+    request.assert_called_once_with(True)
+
+
+@pytest.mark.parametrize("main_mb, web_mb, expected", [(1199, 799, False), (1200, 0, True), (0, 800, True)])
+def test_renderer_pressure_policy_uses_one_cached_sample(monkeypatch, main_mb, web_mb, expected):
+    from plugins.foundation.infra.rss_sampler import rss_sampler
+
+    samples = Mock(return_value=(main_mb, web_mb))
+    monkeypatch.setattr(rss_sampler, "cached_pressure_totals", samples)
+    assert process.renderer_pressure_high() is expected
+    samples.assert_called_once_with()
+
+
+def test_fixed_diagnostic_records_preserve_schema_and_filter_pid_changes(monkeypatch):
+    from plugins.foundation.infra.telemetry import perf_jsonl
+
+    append = Mock()
+    monkeypatch.setattr(perf_jsonl, "append_event", append)
+    monkeypatch.setattr(process, "_renderer_terminated_count", 0)
+    process.record_watchdog_block(785.53, 500, True, 2)
+    append.assert_called_once_with("watchdog_block", 785.5, {
+        "threshold_ms": 500, "bare": True, "other_threads": 2,
+    })
+    append.reset_mock()
+    process.record_watchdog_latency([], 0, 0)
+    append.assert_not_called()
+    process.record_watchdog_latency([20, 10, 0], 1, 3)
+    append.assert_called_once_with("el_latency", 19.0, {
+        "p50": 10.0, "p95": 19.0, "p99": 19.8, "max": 20,
+        "samples": 3, "bare_ratio": 0.3333,
+    })
+    append.reset_mock()
+    process.record_renderer_pid_change(0, 1)
+    process.record_renderer_pid_change(2, 2)
+    process.record_renderer_pid_change(2, 0)
+    append.assert_not_called()
+    process.record_renderer_pid_change(2, 3)
+    append.assert_called_once_with("renderer_pid_drift", 3, {"old": 2})
+    append.reset_mock()
+    process.record_renderer_terminated(1, 2, 3)
+    process.record_renderer_terminated(1, 2, 4)
+    assert append.call_args_list[0].args == ("renderer_terminated", 1, {"status": 1, "exit_code": 2, "pid": 3})
+    assert append.call_args_list[1].args == ("renderer_terminated", 2, {"status": 1, "exit_code": 2, "pid": 4})

@@ -64,6 +64,7 @@ _HISTORY_COMMANDS = frozenset(
         "archive_project_async",
         "archive_sessions_by_run_id_async",
         "auto_archive_scan",
+        "configured_auto_archive",
         "scan_archives_async",
         "export_project_archive",
         "import_project_archive",
@@ -357,6 +358,7 @@ class _HistoryView(_Port):
             "archive_session_ids_async",
             "archive_sessions_by_run_id_async",
             "auto_archive_scan",
+            "configured_auto_archive",
             "scan_archives_async",
             "delete_project",
         }:

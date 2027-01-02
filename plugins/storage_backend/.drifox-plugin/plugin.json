@@ -18,6 +18,7 @@
     "service.session_service:messages",
     "service.foundation:dispatch",
     "service.foundation:paths",
+    "service.foundation:settings",
     "service.foundation:resources",
     "service.foundation:tokens",
     "service.tool_service:teams",

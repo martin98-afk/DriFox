@@ -127,8 +127,6 @@ def freeze_startup_objects() -> int:
 # 主进程或网页宿主承压时按页释放，受保护的批次由聊天窗口判断。
 # macOS 按 phys_footprint 判断以覆盖 Servo 的 Metal / IOSurface 图形内存。
 # 其它平台的采样器会退回 RSS。阈值均为软回收起点，不会终止进程。
-_MAIN_MEMORY_GATE_SOFT_MB = 1200
-RENDERER_MEMORY_GATE_SOFT_MB = 800
 _MAX_PRESSURE_BATCHES = 12
 
 
@@ -176,11 +174,10 @@ def enforce_renderer_rss_gate(host, active: bool) -> None:
 
 def enforce_renderer_pressure_for_windows(targets) -> None:
     """每轮只采样一次，超限时才遍历各窗口，并统一清空闲渲染器池。"""
-    from ..dependencies import rss_sampler
+    from ..dependencies import desktop_process
     from ..widgets.webview_pool import WebViewPool
 
-    main_mb, web_mb = rss_sampler.rss_sampler.cached_pressure_totals()
-    if main_mb < _MAIN_MEMORY_GATE_SOFT_MB and web_mb < RENDERER_MEMORY_GATE_SOFT_MB:
+    if not desktop_process.renderer_pressure_high():
         return
     for host, active in targets:
         if not _is_sip_deleted(host):

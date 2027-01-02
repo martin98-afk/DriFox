@@ -1631,6 +1631,17 @@ def team_mail_content(mail: dict, *, injected: bool = False) -> str:
     return f"{text}\n\n{_TEAM_INSTRUCTION}" if injected else text
 
 
+
+def team_mail_hook_content(mail: dict) -> str:
+    """Canonical projection of a team mail already authorized for an active turn.
+
+    This is deliberately not a generic hook formatter or a delivery operation.
+    """
+    from .backend import _format_hook_output
+
+    return _format_hook_output("TeamMail", team_mail_content(mail, injected=True), wrap_system_reminder=False)
+
+
 def team_mail_envelope(mail: Any) -> dict:
     """保留会话路由和任务类型。模型仍收到原来的短标签，正文不在信封里重复落库。"""
     if not isinstance(mail, dict):

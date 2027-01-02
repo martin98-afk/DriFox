@@ -9,7 +9,7 @@ from typing import Callable, Dict, List, Optional
 from loguru import logger
 from PyQt5.QtCore import Qt, QTimer
 
-from ...dependencies import engine_messages, model_metadata, provider_profiles
+from ...dependencies import engine_messages, model_metadata, model_selection
 from ...qt.info_bar import InfoBar, InfoBarPosition
 from ...utils import memory_governor
 from ...utils.appearance import get_icon
@@ -393,15 +393,13 @@ class ModelSelectionMixin(ConversationHost):
         if not self.current_model_btn.isVisible() or self._input_draft_key() != draft:
             return
         if setup_id:
-            from ...dependencies import provider_save_plan
             from ..cards.global_card_controller import get_global_card_controller
 
             # 绑定原配置。提示尚未消失时，用户也可能已经删除配置或在原供应商选好了模型。
             config = self._get_session_model_config(self._current_session_id) or {}
             if config.get("config_id") != setup_id or setup_id not in self._valid_configs:
                 return
-            current = str(config.get("模型名称") or "").strip()
-            if current and not provider_save_plan.is_model_disabled(current, config):
+            if model_selection.frontend_send_model_status(config, self._valid_configs)["ready"]:
                 return
             controller = get_global_card_controller()
             if controller is not None:
@@ -619,10 +617,7 @@ class ModelSelectionMixin(ConversationHost):
         configs = _mw_attr(self, "_valid_configs")
         if not configs:
             return
-        cid = self.cfg.llm_selected_model.value
-        if cid not in configs:
-            cid = provider_profiles.chat_fallback_candidate(configs)
-        model = configs.get(cid, {}).get("模型名称", "")
+        cid, model = model_selection.frontend_new_session_selection(configs, self.cfg.llm_selected_model.value)
         if (cid, model) != (self._current_provider_name, self._current_model_name):
             self._current_provider_name, self._current_model_name = cid, model
             self._update_model_selector_btn()

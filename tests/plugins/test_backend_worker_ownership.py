@@ -17,7 +17,7 @@ def _host():
     configure(Path.cwd(), mode="desktop")
     from drifox_zero.process_pool import start_process
     from plugins.backend_host.dependencies import bind_desktop, dispatch
-    from plugins.qt_frontend.dependencies import finish_history, prepare_history
+    from plugins.qt_frontend.dependencies import desktop_lifecycle
     from plugins.qt_frontend.dispatch import install_dispatcher
     from PyQt5.QtWidgets import QApplication
 
@@ -32,14 +32,14 @@ def _host():
         if not hub.ready:
             result.write_text(json.dumps({"ready": False}), encoding="utf-8")
             return
-        assert prepare_history()
+        assert desktop_lifecycle.storage_ready()
         result.write_text(json.dumps({"ready": True, "pid": hub.process.pid}), encoding="utf-8")
         if sys.argv[3] == "hold":
             sentinel = result.with_suffix(".stop")
             assert dispatch.wait_for(sentinel.exists, 60000)
         elif sys.argv[3] == "crash":
             # 前端最后一次提交已完成，并不代表执行进程最终正常退出。
-            assert finish_history()
+            assert desktop_lifecycle.flush()
             assert not (Path(os.environ["DRIFOX_DATA_DIR"]) / "clean_shutdown.flag").exists()
             hub.process.kill()
             hub.process.wait(5)

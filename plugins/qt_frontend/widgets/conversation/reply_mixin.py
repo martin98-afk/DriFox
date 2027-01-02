@@ -694,23 +694,15 @@ class ReplyMixin(ConversationHost):
 
         # ---- 检查模型配置（用于后续判断图片支持）----
         # 历史会话仍可能携带已停用的模型名。和模型选择器共用停用规则，保留原草稿和附件。
-        from ...dependencies import provider_save_plan
+        from ...dependencies import model_selection
 
         llm_config = self._get_session_model_config(str(getattr(self, "_current_session_id", "") or "")) or {}
-        _model_name = str(llm_config.get("模型名称") or "").strip()
-        if not _model_name or provider_save_plan.is_model_disabled(_model_name, llm_config):
-            setup_id = str(llm_config.get("config_id") or "")
-            models = llm_config.get("模型列表")
-            if (
-                setup_id
-                and setup_id in self._valid_configs
-                and isinstance(models, list)
-                and not provider_save_plan.filter_disabled_models(
-                    [name for name in models if isinstance(name, str) and name], llm_config
-                )
-            ):
-                self._show_missing_model_warning(setup_id=setup_id)
-            elif _model_name:
+        status = model_selection.frontend_send_model_status(llm_config, self._valid_configs)
+        _model_name = status["model"]
+        if not status["ready"]:
+            if status["setup_id"]:
+                self._show_missing_model_warning(setup_id=status["setup_id"])
+            elif status["disabled"]:
                 self._show_missing_model_warning(disabled=True)
             else:
                 self._show_missing_model_warning()

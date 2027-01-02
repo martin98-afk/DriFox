@@ -79,7 +79,7 @@ def test_bad_hook_output_releases_button_without_installing_bad_models(local_pro
 
 
 def test_native_local_provider_uses_declared_auth_without_key(local_provider, qtbot, monkeypatch):
-    from plugins.qt_frontend.widgets.cards.settings import provider_edit_card
+    from plugins.model_backend.core.modelmeta import provider_models
 
     card = _native(qtbot)
     calls = []
@@ -88,7 +88,7 @@ def test_native_local_provider_uses_declared_auth_without_key(local_provider, qt
         calls.append(args)
         return ["one"]
 
-    monkeypatch.setattr(provider_edit_card, "fetch_provider_models", fetch)
+    monkeypatch.setattr(provider_models, "fetch_provider_models", fetch)
     with qtbot.waitSignal(card.fetchSuccess, timeout=1500):
         card._on_fetch_models()
         card._on_fetch_models()

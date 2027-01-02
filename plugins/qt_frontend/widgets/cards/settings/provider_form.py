@@ -9,7 +9,7 @@ from loguru import logger
 from PyQt5.QtCore import pyqtBoundSignal, pyqtSignal
 from PyQt5.QtWidgets import QWidget
 
-from ....dependencies import constants, provider_catalog
+from ....dependencies import constants, editor_settings, provider_catalog
 from ....utils.provider_ui_meta import recover_provider_login
 
 
@@ -81,23 +81,14 @@ class ProviderForm(QWidget):
     def _request_models(self, provider_name, api_url, api_key, auth, capability):
         if self._disposed or self._fetch_running:
             return
-        provider = provider_catalog.get(provider_name)
-        hook = provider.capabilities.get("models_hook") if provider else None
-        if hook is not None:
-            config = {
-                "API_URL": api_url,
-                "API_KEY": api_key,
-                "模型名称": str(self.provider_info.get("模型名称", "") or ""),
-                "认证方式": auth,
-            }
-            args = (hook, config)
-        else:
-            if not api_url or (not api_key and auth.lower() != "none"):
-                self._missing_fetch_field("API URL" if not api_url else "API Key")
-                return
-            from .provider_edit_card import fetch_provider_models
-
-            args = (fetch_provider_models, api_url, api_key, provider_name, auth, capability)
+        missing = editor_settings.model_discovery_missing_field(provider_name, api_url, bool(api_key), auth)
+        if missing:
+            self._missing_fetch_field(missing)
+            return
+        args = (
+            editor_settings.fetch_model_preview, api_url, api_key, provider_name, auth, capability,
+            str(self.provider_info.get("模型名称", "") or ""),
+        )
 
         self._fetch_generation += 1
         self._set_fetch_running(True)
@@ -108,16 +99,7 @@ class ProviderForm(QWidget):
             generation = self._fetch_generation
         try:
             result = fetch_func(*args)
-            # 内置接口返回 (models, filtered_out, status)，插件可只返回模型列表。
-            models, removed = result, ()
-            if isinstance(result, tuple):
-                models = result[0]
-                if len(result) > 1:
-                    removed = result[1]
-            # 防止把接口错误文本拆成单个字符，或把错误对象的键装进模型目录。
-            if any(isinstance(items, (str, bytes, dict)) for items in (models, removed)):
-                raise ValueError("模型接口未返回有效列表")
-            models, removed = list(models), list(removed)
+            models, removed = editor_settings.normalize_model_discovery(result)
         except Exception as exc:
             logger.warning(f"获取模型列表失败（{type(exc).__name__}）")
             self._emit_if_alive("_fetchDone", generation, [], [], str(exc))
@@ -240,6 +222,17 @@ class ProviderForm(QWidget):
             self.loginSuccess.emit(api_key, info)
         else:
             self.loginFailed.emit(info)
+
+    def _prepare_edit_plan(self, form_values, old_info, extra_fields, disabled_models):
+        """Only submit non-secret edit data for planning; keep entered credentials local."""
+        public_values = {k: v for k, v in form_values.items() if k != "api_key"}
+        public_old = {k: old_info.get(k) for k in ("config_id", "模型列表")}
+        plan = editor_settings.prepare_provider_edit(public_values, public_old, disabled_models)
+        # The existing desktop save signal carries the fields entered in this form,
+        # not credentials returned by a new backend projection.
+        plan["payload"]["API_KEY"] = str(form_values.get("api_key") or "").strip()
+        plan["payload"].update(extra_fields)
+        return plan
 
     def _save_plan(self, provider_name, plan):
         if plan["confirm_clear"]:

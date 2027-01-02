@@ -259,7 +259,7 @@ class ProviderPickerCard(QWidget):
         for i, (_, label, color, items) in enumerate(provider_wall_groups()):
             self._add_group_header(label, len(items), color or None, first=i == 0)
             self._add_flow_row(
-                [(p.name, _provider_caption(getattr(p, "api_url", ""), getattr(p, "family", ""), label)) for p in items]
+                [(name, caption or label) for name, caption in items]
             )
 
         # 「+ 自定义」入口（固定末位）。color=None → 用主题 TEXT_MUTED（refresh 时重算）

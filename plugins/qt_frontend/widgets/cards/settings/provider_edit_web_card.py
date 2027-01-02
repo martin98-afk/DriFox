@@ -11,7 +11,7 @@ import weakref
 from loguru import logger
 from PyQt5.QtWidgets import QVBoxLayout
 
-from ....dependencies import constants, editor_settings, model_metadata, provider_catalog, provider_profiles
+from ....dependencies import constants, editor_settings, model_metadata, provider_catalog
 from ....utils.provider_ui_meta import get_auth_type, get_preset_urls
 from ...capability_badges import effort_values_of
 from .provider_display import provider_icon_uri
@@ -401,7 +401,7 @@ class ProviderEditWebCard(ProviderForm):
         seen = set(self._models)
         candidates = []
         combined = [*self._models, *merged, *self._fetched_models, *self._filtered_out_models]
-        for name in provider_profiles.recent_models(combined):
+        for name in editor_settings.editor_recent_models(combined):
             if name and name not in seen:
                 seen.add(name)
                 candidates.append({"name": name, "reason": ""})
@@ -653,8 +653,6 @@ class ProviderEditWebCard(ProviderForm):
 
     def _on_save(self) -> None:
         """保存：取值/判空/组字典交给 provider_save_plan（与原卡同一链路）"""
-        from ....dependencies import provider_save_plan
-
         if self._fetch_running:
             self._section.call_js("__setStatus", "pe:fetch_result", "正在获取模型列表，请等列表更新后再保存。")
             return
@@ -669,7 +667,7 @@ class ProviderEditWebCard(ProviderForm):
             InfoBar.warning("尚未保存", "请填写自定义供应商的 API URL。", parent=self.window())
             return
 
-        plan = provider_save_plan.build_provider_save_plan(
+        plan = self._prepare_edit_plan(
             form_values={
                 "api_url": self._form["api_url"],
                 "api_key": self._form["api_key"],

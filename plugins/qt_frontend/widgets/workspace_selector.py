@@ -64,12 +64,10 @@ class _WorkspaceRow(QStyledItemDelegate):
 def _workspace_branch(path: str) -> str:
     """工作区当前检出分支（非 git 目录返回空串，不附带）。"""
     try:
-        from ..dependencies import git_worktree
+        from ..dependencies import project_meta
 
-        if not git_worktree.GitWorktreeDetector.detect_git(path):
-            return ""
-        return str(git_worktree.GitWorktreeDetector.get_current_branch(path) or "")
-    except Exception:  # noqa: BLE001 - 探测失败按无分支处理
+        return project_meta.workspace_branch(path)
+    except Exception:
         return ""
 
 

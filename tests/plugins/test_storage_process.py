@@ -72,8 +72,7 @@ def _desktop(restore):
         backend_connect,
         dispatch,
         engine_memory,
-        finish_history,
-        prepare_history,
+        desktop_lifecycle,
         shared_history,
         token_usage_stats,
     )
@@ -116,7 +115,9 @@ def _desktop(restore):
         history = clients[0].history_manager
         assert not hasattr(clients[1], "session_store")
         assert history is clients[1].history_manager
-        assert engine.is_initialized and prepare_history()
+        assert engine.is_initialized and desktop_lifecycle.storage_ready()
+        # Default owner policy is off; the frontend supplies no archive threshold.
+        assert history.configured_auto_archive(exclude_ids={"keep"}) == []
         clients[1].cleanup_subagent_history()
         with pytest.raises(PermissionError):
             DatabaseManager().connect(str(Path.home() / "sessions.db"))
@@ -303,7 +304,7 @@ def _desktop(restore):
         for client in clients:
             client.cleanup()
         if not restore:
-            assert finish_history()
+            assert desktop_lifecycle.flush()
     finally:
         hub.close()
     assert worker.returncode == 0

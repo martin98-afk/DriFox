@@ -146,3 +146,66 @@ def test_approval_model_tree_is_names_only_and_preserves_fallback(monkeypatch):
         llm_saved_providers=SimpleNamespace(value={"a": {
             "provider_name": "A", "模型名称": "old", "API_KEY": "secret"}})))
     assert selection.approval_model_tree() == [("A", [("old", False)])]
+
+
+def test_provider_editor_view_does_not_echo_credentials():
+    info = {"config_id": "demo", "provider_name": "custom", "API_KEY": "SECRET-OLD", "模型列表": ["old"]}
+    plan = editor_settings.prepare_provider_edit(
+        {"api_url": "http://127.0.0.1:1234", "api_key": "SECRET-NEW", "models": [], "name": "demo"}, info,
+    )
+    assert plan["confirm_clear"] and plan["payload"]["config_id"] == "demo"
+    assert "API_KEY" not in plan["payload"] and "SECRET" not in repr(plan)
+    rows = editor_settings.saved_provider_rows({"demo": info})
+    assert rows == [("demo", 0, "chat", "API")]
+    models = editor_settings.provider_model_rows({**info, "模型名称": "legacy", "模型关闭列表": ["old"]})
+    assert models["models"] == [("old", False), ("legacy", True)]
+    assert models["total"] == 1 and models["enabled_count"] == 0
+    assert "SECRET" not in repr((rows, models))
+
+
+def test_explicit_reorder_obeys_authoritative_group_and_locked_state(monkeypatch):
+    providers = {
+        "a": {"provider_name": "Demo A", "API_KEY": "SECRET"},
+        "b": {"provider_name": "Demo B"},
+        "local": {"provider_name": "Demo Local", "认证方式": "none"},
+    }
+    cfg, writes = _cfg(monkeypatch, providers=providers)
+    assert not editor_settings.reorder_saved_providers("a", "local")
+    assert not writes
+    assert editor_settings.reorder_saved_providers("b", "a") is True
+    assert list(cfg.llm_saved_providers.value) == ["b", "a", "local"]
+    assert cfg.llm_saved_providers.value["a"]["API_KEY"] == "SECRET"
+    cfg.secrets_locked = True
+    assert not editor_settings.reorder_saved_providers("a", "b")
+    assert len(writes) == 1
+
+
+def test_discovery_preview_owns_hook_and_default_fields(monkeypatch):
+    from plugins.model_backend.core.modelmeta import provider_models
+
+    monkeypatch.setattr(editor_settings, "_model_discovery_hook", lambda name: None)
+    assert editor_settings.model_discovery_missing_field("demo", "", False, "bearer") == "API URL"
+    assert editor_settings.model_discovery_missing_field("demo", "http://127.0.0.1:9", False, "bearer") == "API Key"
+    assert not editor_settings.model_discovery_missing_field("demo", "http://127.0.0.1:9", False, "none")
+    calls = []
+    monkeypatch.setattr(provider_models, "fetch_provider_models", lambda *a: calls.append(a) or (["one"], ["audio"], "ok"))
+    assert editor_settings.fetch_model_preview("http://127.0.0.1:9", "", "demo", "none", "chat", "old") == (["one"], ["audio"])
+    assert len(calls) == 1
+    captured = []
+    monkeypatch.setattr(editor_settings, "_model_discovery_hook", lambda name: lambda conf: captured.append(conf) or ["hook"])
+    assert not editor_settings.model_discovery_missing_field("demo", "", False, "bearer")
+    assert editor_settings.fetch_model_preview("", "entered", "demo", "bearer", "chat", "old") == (["hook"], [])
+    assert captured == [{"API_URL": "", "API_KEY": "entered", "模型名称": "old", "认证方式": "bearer"}]
+    assert len(calls) == 1
+
+
+def test_provider_wall_snapshot_uses_host_only_and_never_return_hooks(monkeypatch):
+    from plugins.model_backend.registries import provider_registry
+
+    provider = SimpleNamespace(name="demo", capability_type="chat", api_url="https://user:SECRET@example.invalid/v1?token=SECRET",
+                               auth_type="bearer", capabilities={"login_hook": lambda: None}, family="local")
+    registry = SimpleNamespace(all=lambda: [provider])
+    monkeypatch.setattr(provider_registry, "ProviderRegistry", SimpleNamespace(get_instance=lambda: registry))
+    rows = editor_settings.provider_wall_projection()
+    assert rows == [("demo", "chat", "OAuth", "example.invalid")]
+    assert "SECRET" not in repr(rows)

@@ -62,7 +62,7 @@ from PyQt5.QtWidgets import (
 
 from .long_message import LONG_MESSAGE_CHARS, LongMessageEdit, ReadingScrollBar
 from .rounded_menu import ActionMenu
-from ..dependencies import perf_jsonl as _perf_jsonl_service
+from ..dependencies import desktop_process
 from .servo_view import ServoView, chat_servo_owner
 from .card_skeleton import CardSkeletonMixin, _fence_assets_for_skeleton as _fence_assets_for_skeleton
 from .message_png_export import CaptureStep
@@ -187,8 +187,7 @@ def _render_v2_enabled() -> bool:
 
 
 # [O5] renderer 假死探测：仅观测（DRIFOX_RENDER_PROBE=1），关闭时零行为。
-_RENDER_PROBE = _perf_jsonl_service.env_flag("DRIFOX_RENDER_PROBE")
-_RENDER_TERMINATED_N = 0
+_RENDER_PROBE = desktop_process.renderer_probe_enabled()
 _NONZERO_PIXEL = re.compile(rb"[^\x00]")
 
 
@@ -395,21 +394,12 @@ class ConsoleMonitorPage(QObject):
 
     def _on_render_process_terminated(self, status, exit_code):
         """Servo 宿主退出时通知卡片恢复页面。"""
-        global _RENDER_TERMINATED_N
-
         logger.warning(f"WebEngine renderer 崩溃: status={status} exit_code={exit_code}")
         # [O5] 假死探测：只累计与写盘，自愈链（renderCrashed.emit）语义不变
         if _RENDER_PROBE:
             try:
-                _RENDER_TERMINATED_N += 1
-                _perf_jsonl_service.append_event(
-                    "renderer_terminated",
-                    _RENDER_TERMINATED_N,
-                    {
-                        "status": int(status),
-                        "exit_code": int(exit_code),
-                        "pid": int(getattr(self, "_renderer_pid", 0) or 0),
-                    },
+                desktop_process.record_renderer_terminated(
+                    int(status), int(exit_code), int(getattr(self, "_renderer_pid", 0) or 0)
                 )
             except Exception:  # noqa: BLE001 - 观测不得反噬自愈链
                 pass
@@ -3658,10 +3648,7 @@ class CodeWebViewer(ServoView, CardSkeletonMixin):
                 # [O5-FIX] 回填 page：renderer 终止时 ConsoleMonitorPage 记录真实旧 pid
                 self.page()._renderer_pid = self._renderer_pid
                 _probe_new_pid = int(self._renderer_pid or 0)
-                if _probe_new_pid and _probe_old_pid and _probe_new_pid != _probe_old_pid:
-                    _perf_jsonl_service.append_event(
-                        "renderer_pid_drift", _probe_new_pid, {"old": _probe_old_pid}
-                    )
+                desktop_process.record_renderer_pid_change(_probe_old_pid, _probe_new_pid)
             except Exception:  # noqa: BLE001 - 观测不得反噬主流程
                 pass
 

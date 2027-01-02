@@ -328,7 +328,9 @@ def test_unsupported_options_and_cancel_are_not_saved(cfg, monkeypatch):
     monkeypatch.setattr(llm_settings_card, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr("plugins.foundation.utils.startup_manager.get_registered_command", lambda: None)
     monkeypatch.setattr("plugins.foundation.utils.startup_manager.build_startup_command", lambda: "drifox")
-    request = Mock(side_effect=llm_settings_card.startup_manager.AutoStartCancelled())
+    from plugins.foundation.utils.startup_manager import AutoStartCancelled
+
+    request = Mock(side_effect=AutoStartCancelled())
     monkeypatch.setattr("plugins.foundation.utils.startup_manager.request_auto_start_update", request)
     card._write_common_value("auto_start", "true")
     request.assert_called_once_with(True)
@@ -610,12 +612,15 @@ def test_archive_scan_obeys_disabled_and_excludes_current_window(cfg, monkeypatc
     chat._current_session_id = "current"
     chat._displayed_session_id = "displayed"
     chat.history_manager = Mock()
-    chat.history_manager.auto_archive_scan.return_value = []
+    chat.history_manager.configured_auto_archive.return_value = []
     monkeypatch.setattr(window_registry, "alive_window_instances", lambda: [chat])
     chat.trigger_auto_archive_check()
-    chat.history_manager.auto_archive_scan.assert_not_called()
     cfg.session_auto_archive_days.value = "14"
     chat.trigger_auto_archive_check()
-    scan = chat.history_manager.auto_archive_scan
-    assert scan.call_args.args == (14,)
-    assert scan.call_args.kwargs["exclude_ids"] == {"current", "displayed"}
+    # The backend owns the setting and threshold. No days or storage options leave Qt.
+    scan = chat.history_manager.configured_auto_archive
+    assert scan.call_count == 2
+    for receipt in scan.call_args_list:
+        assert receipt.args == ()
+        assert receipt.kwargs["exclude_ids"] == {"current", "displayed"}
+    chat.history_manager.auto_archive_scan.assert_not_called()

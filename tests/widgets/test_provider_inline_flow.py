@@ -128,7 +128,7 @@ def test_custom_provider_is_independent_of_first_template(qtbot, monkeypatch):
 
 
 def test_fetch_button_tracks_current_connection(qtbot, monkeypatch):
-    from plugins.qt_frontend.widgets.cards.settings import provider_edit_card
+    from plugins.model_backend.core.modelmeta import provider_models
 
     card = _provider_card(monkeypatch)
     qtbot.addWidget(card)
@@ -138,7 +138,7 @@ def test_fetch_button_tracks_current_connection(qtbot, monkeypatch):
         calls.append(args)
         return ["example-model"]
 
-    monkeypatch.setattr(provider_edit_card, "fetch_provider_models", fetch)
+    monkeypatch.setattr(provider_models, "fetch_provider_models", fetch)
     card._write_value("pe:field:api_key", "sample")
     with qtbot.waitSignal(card.fetchSuccess):
         card._on_fetch_models()
@@ -832,7 +832,7 @@ def test_system_web_drag_sort_shared_by_start_page_and_models():
 
 
 def test_provider_list_move_only_within_same_group(monkeypatch, qapp):
-    from plugins.qt_frontend.qt import config as desktop_ui
+    from plugins.model_backend.core.modelmeta import editor_settings
     from PyQt5.QtCore import QObject
 
     from plugins.foundation.utils.config import Settings
@@ -850,9 +850,9 @@ def test_provider_list_move_only_within_same_group(monkeypatch, qapp):
 
     monkeypatch.setattr(Settings.get_instance(), "llm_saved_providers", ProviderItem())
     monkeypatch.setattr(
-        _ProviderListBridge,
-        "_provider_group_key",
-        staticmethod(lambda cid, info: "OAuth" if info["provider_name"] == "OAuthOne" else "API"),
+        editor_settings,
+        "provider_group_key",
+        lambda cid, info: "OAuth" if info["provider_name"] == "OAuthOne" else "API",
     )
     saved = []
 
@@ -860,8 +860,10 @@ def test_provider_list_move_only_within_same_group(monkeypatch, qapp):
         @staticmethod
         def set(item, value, save=False):
             saved.append((item, list(value.keys()), save))
+            item.value = value
 
-    monkeypatch.setattr(desktop_ui, "qconfig", _QConfig())
+    monkeypatch.setattr(Settings.get_instance(), "set", _QConfig.set)
+    monkeypatch.setattr(Settings, "secrets_locked", property(lambda self: False))
 
     bridge = _ProviderListBridge(QObject())
     refreshed = []

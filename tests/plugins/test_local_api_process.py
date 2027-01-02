@@ -63,7 +63,7 @@ def _run():
     from plugins.backend_host.dependencies import bind_desktop
     from plugins.integrations.local_service.api_server import LLMAPIService
     from plugins.integrations.local_service.session_handler import APISessionHandler
-    from plugins.qt_frontend.dependencies import backend_connect, dispatch, prepare_history, shared_history
+    from plugins.qt_frontend.dependencies import backend_connect, dispatch, desktop_lifecycle, shared_history
     from plugins.qt_frontend.dispatch import install_dispatcher
     from importlib import import_module
 
@@ -78,7 +78,7 @@ def _run():
     pool = bridge = views = token = None
     shared, errors = {}, []
     try:
-        assert dispatch.wait_for(lambda: hub.ready, 15000) and prepare_history()
+        assert dispatch.wait_for(lambda: hub.ready, 15000) and desktop_lifecycle.storage_ready()
         LLMAPIService.set_session_handler(handler)
         api.start()
         assert dispatch.wait_for(lambda: api.server is not None and api.server.started, 10000)

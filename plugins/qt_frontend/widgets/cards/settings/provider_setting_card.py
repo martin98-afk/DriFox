@@ -12,7 +12,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from ....dependencies import provider_catalog, provider_save_plan
+from ....dependencies import editor_settings, provider_catalog
 from ....qt.cards import ExpandSettingCard
 from ....qt.config import ConfigItem, qconfig
 from ....qt.controls import PushButton, SearchLineEdit, ToolButton
@@ -161,10 +161,10 @@ class ProviderItem(QWidget):
         默认模型语义已随星标退役（「模型名称」由保存链自动维护，对用户无意义），
         不再展示；无「模型列表」键（词典兜底态）返回空串。
         """
-        models = self.provider_info.get("模型列表")
-        if isinstance(models, list):
-            enabled = len(provider_save_plan.filter_disabled_models(models, self.provider_info))
-            return f"{len(models)} 个模型 · {enabled} 启用"
+        counts = editor_settings.provider_model_counts(self.provider_info)
+        if counts is not None:
+            total, enabled = counts
+            return f"{total} 个模型 · {enabled} 启用"
         return ""
 
     def _has_refresh_capability(self) -> bool:

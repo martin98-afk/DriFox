@@ -61,9 +61,9 @@ if len(sys.argv) == 3 and sys.argv[1] == "--drifox-startup-animation":
 # 必须放在 Qt 导入之前：helper 进程无需也不应加载 GUI 栈。
 if os.name == "nt" and any(arg.startswith("--configure-auto-start=") for arg in sys.argv[1:]):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from .dependencies import startup_manager
+    from .dependencies import desktop_process
 
-    sys.exit(startup_manager.maybe_handle_startup_helper(sys.argv[1:]) or 0)
+    sys.exit(desktop_process.handle_login_startup_helper() or 0)
 
 warnings.filterwarnings("ignore")
 
@@ -445,9 +445,9 @@ def main(*, runtime, instance="Drifox"):
 
         # 同步本机登录启动项状态
         try:
-            from .dependencies import startup_manager
+            from .dependencies import desktop_process
 
-            startup_manager.sync_auto_start_from_config()
+            desktop_process.reconcile_login_startup()
         except Exception:
             logger.exception("[DeferredStartup] sync_auto_start_from_config 失败")
 
@@ -604,10 +604,10 @@ def main(*, runtime, instance="Drifox"):
     _guard.show_requested.connect(activation.request)
 
     # 通过单实例检查后才启动执行进程；重复启动只唤起已经运行的窗口。
-    from .dependencies import activate_desktop, stop_desktop
+    from .dependencies import desktop_lifecycle
 
     try:
-        activate_desktop()
+        desktop_lifecycle.start()
     except BaseException:
         _guard.cleanup()
         raise
@@ -966,7 +966,6 @@ def main(*, runtime, instance="Drifox"):
         QTimer.singleShot(0, _deferred_startup)
 
     # 单实例锁保留到最后一次会话提交完成，避免新实例先读到旧快照。
-    from .dependencies import finish_history
 
     # ── M2 修复：全 app 退出（托盘退出等）不走任何 MainWidget.closeEvent ──
     # _quit_application 直接 quit()，TabManagerWindow.cleanup() 从未被执行：
@@ -1100,7 +1099,7 @@ def main(*, runtime, instance="Drifox"):
     qt_done = time.perf_counter()
     try:
         try:
-            if not finish_history():
+            if not desktop_lifecycle.flush():
                 code = code or 1
         except Exception:
             logger.exception("[Exit] 最后一次会话提交失败")
@@ -1112,7 +1111,7 @@ def main(*, runtime, instance="Drifox"):
     finally:
         # 保留桌面单实例锁，直到执行进程完成最后提交和退出。
         try:
-            stop_desktop()
+            desktop_lifecycle.stop()
         finally:
             _guard.cleanup()
     end = time.perf_counter()

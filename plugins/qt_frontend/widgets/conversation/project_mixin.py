@@ -1663,9 +1663,9 @@ class ProjectMixin(ConversationHost):
         if not workdir:
             return workdir
         try:
-            from ...dependencies import git_worktree
+            from ...dependencies import project_meta
 
-            recovered = git_worktree.GitWorktreeDetector.resolve_workdir_or_main(workdir)
+            recovered = project_meta.recover_workspace_location(workdir)
         except Exception as e:
             logger.warning(f"[MainWidget] 工作目录有效性检查失败，保持原值: {e}")
             return workdir
@@ -1854,11 +1854,10 @@ class ProjectMixin(ConversationHost):
         判两处：当前生效根（可能是用户自定义）与内置默认根。后者覆盖「用户先
         改了默认目录、旧项目还指在内置 workspaces 下」的场景。
         """
-        if not path:
-            return False
+        from ...dependencies import project_meta
+
         try:
-            target = Path(os.path.expanduser(str(path))).absolute()
             roots = {self._default_workspaces_dir(), base_paths.get_default_workspaces_dir("")}
-            return any(target == root or root in target.parents for root in roots)
+            return project_meta.inside_workspace_roots(path, roots)
         except OSError, ValueError:
             return False

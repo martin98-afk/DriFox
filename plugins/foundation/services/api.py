@@ -91,6 +91,17 @@ def register(services):
         "start_pressure_monitor",
         "startup_milestone",
         "prepare_log_files",
+        "handle_login_startup_helper",
+        "reconcile_login_startup",
+        "apply_login_startup_preference",
+        "renderer_pressure_high",
+        "watchdog_block_metrics_enabled",
+        "watchdog_latency_metrics_enabled",
+        "record_watchdog_block",
+        "record_watchdog_latency",
+        "renderer_probe_enabled",
+        "record_renderer_terminated",
+        "record_renderer_pid_change",
     )
     publish_module(
         "configuration",
@@ -190,6 +201,12 @@ def register(services):
         "extract_project_initials",
         "get_project_color",
         "invalidate_color_cache",
+        "workspace_branch",
+        "workspace_git_labels",
+        "registered_worktree_index",
+        "session_worktree_node",
+        "recover_workspace_location",
+        "inside_workspace_roots",
         alpha_tint="_alpha_tint",
     )
     publish_module(

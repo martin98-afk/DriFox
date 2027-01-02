@@ -127,3 +127,21 @@ def test_archive_session_ids_async_passes_archived_by(monkeypatch, tmp_path):
     mgr._dispatch_archive_task = fake_dispatch
     assert mgr.archive_session_ids_async(["old"], archived_by="auto") == 1
     assert calls == {"archived_by": "auto", "count": 1}
+
+
+def test_configured_archive_reads_authoritative_owner_policy(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from plugins.storage_backend import dependencies
+
+    manager = _make_manager(monkeypatch, tmp_path)
+    setting = SimpleNamespace(value="off")
+    monkeypatch.setattr(dependencies, "base_settings", lambda: SimpleNamespace(session_auto_archive_days=setting))
+    scan = Mock(return_value=["old"])
+    monkeypatch.setattr(manager, "auto_archive_scan", scan)
+    callback = Mock()
+    assert manager.configured_auto_archive(exclude_ids={"cur"}, on_done=callback) == []
+    scan.assert_not_called()
+    setting.value = "14"
+    assert manager.configured_auto_archive(exclude_ids={"cur"}, on_done=callback) == ["old"]
+    scan.assert_called_once_with(14, exclude_ids={"cur"}, on_done=callback)

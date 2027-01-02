@@ -354,3 +354,29 @@ class ModelSelection:
     def _resolve_model_config_by_query(self, query, *, show_error=False, capability_type="chat"):
         cid, model, _ = query_target(self._valid_configs, self._current_provider_name, query, capability_type)
         return self._resolve_model_config_for(cid, model) if cid and model else None
+
+
+def frontend_new_session_selection(configs, preferred):
+    cid = preferred if preferred in configs else provider_profile.chat_fallback_candidate(configs)
+    return cid, configs.get(cid, {}).get("模型名称", "")
+
+
+def frontend_has_chat_provider(configs):
+    return bool(provider_profile.chat_fallback_candidate(configs))
+
+
+def frontend_send_model_status(config, known_provider_ids):
+    """One decision for missing/disabled models and empty configured providers."""
+    name = str(config.get("模型名称") or "").strip()
+    if name and not provider_save_plan.is_model_disabled(name, config):
+        return {"ready": True, "model": name, "setup_id": "", "disabled": False}
+    cid = str(config.get("config_id") or "")
+    models = config.get("模型列表")
+    if (
+        cid and cid in known_provider_ids and isinstance(models, list)
+        and not provider_save_plan.filter_disabled_models(
+            [item for item in models if isinstance(item, str) and item], config
+        )
+    ):
+        return {"ready": False, "model": name, "setup_id": cid, "disabled": False}
+    return {"ready": False, "model": name, "setup_id": "", "disabled": bool(name)}

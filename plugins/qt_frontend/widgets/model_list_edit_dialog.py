@@ -1646,9 +1646,9 @@ class ModelListEditorWidget(QWidget):
         for m in self._candidate_models:
             _push(m)
 
-        from ..dependencies import provider_profiles
+        from ..dependencies import editor_settings
 
-        kept = set(provider_profiles.recent_models([*in_main, *ordered]))
+        kept = set(editor_settings.editor_recent_models([*in_main, *ordered]))
         ordered = [name for name in ordered if name in kept]
         self.set_candidate_models(ordered, folded_hint="其他")
         # set_candidate_models 会重置折叠态，展开要求在其后补（候选为空时无意义）

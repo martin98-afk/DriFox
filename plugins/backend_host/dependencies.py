@@ -8,3 +8,6 @@ resources = link("service.foundation:resources")
 paths = link("service.foundation:paths")
 dispatch = link("service.foundation:dispatch")
 plugin_host = link("service.extension_host:host_service")
+
+prepare_storage = link("service.session_storage:prepare")
+finish_storage = link("service.session_storage:finish")
