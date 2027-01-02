@@ -189,3 +189,10 @@ class TestCreatePathLazyOrder:
         order, _ = _run(win, 8)
 
         assert len(order) == len(set(id(c) for c in order)), "队列出现重复卡片"
+
+
+def test_create_path_passes_authoritative_batch_index(fake_message_card, no_qt_timer):
+    win = _make_window()
+    _wire_create_path(win)
+    _run(win, 4, batch_offset=7)
+    assert [call.kwargs["batch_index"] for call in win._restore_meta_from_batch.call_args_list] == [8, 10]

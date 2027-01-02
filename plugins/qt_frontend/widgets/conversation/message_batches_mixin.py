@@ -3694,7 +3694,6 @@ class MessageBatchMixin(ConversationHost):
         )
 
     @staticmethod
-    @staticmethod
     def _batch_segment_context(batches, batch, batch_index=None):
         """找到当前批次所在运行段的前一批累计 turn_cost 与所属普通提问的轮次 ID。
 
@@ -3842,7 +3841,7 @@ class MessageBatchMixin(ConversationHost):
                 try:
                     if card.role != "assistant" or not card.isVisible():
                         continue
-                    self._restore_meta_from_batch(card, batch)
+                    self._restore_meta_from_batch(card, batch, batch_index=batch_idx)
                 except RuntimeError:
                     continue  # 卡片 C++ 侧已销毁（回收竞态）
 
@@ -4097,7 +4096,7 @@ class MessageBatchMixin(ConversationHost):
                     # 逐卡串行补渲。
                     render_batch_to_assistant_card(assistant_card, batch, immediate_render=False)
                     # 从 batch 中恢复元信息（耗时和 token）
-                    self._restore_meta_from_batch(assistant_card, batch)
+                    self._restore_meta_from_batch(assistant_card, batch, batch_index=global_batch_index)
                     event_bus().publish(
                         "assistant_card.restored",
                         host=self,
