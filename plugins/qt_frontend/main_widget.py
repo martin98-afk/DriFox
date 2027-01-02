@@ -3994,7 +3994,7 @@ class OpenAIChatToolWindow(
         if session_intents.handles(name):
             return True
         # 硬编码内置命令
-        if name in ("new", "new-window", "branch"):
+        if name in ("new", "branch"):
             return True
         return False
 
@@ -4069,8 +4069,8 @@ class OpenAIChatToolWindow(
             if command_name == "new":
                 self._new_chat_action()
                 return True
-            elif command_name in ("new-window", "branch"):
-                self._duplicate_window(branch=command_name == "branch")
+            elif command_name == "branch":
+                self._duplicate_window(branch=True)
                 return True
             else:
                 # 无 Python 处理器注册 → 降级到 prompt 注入（缺处理器语义）

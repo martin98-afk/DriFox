@@ -3,7 +3,7 @@
 from importlib import import_module
 
 import pytest
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QPoint, QRect, Qt
 from PyQt5.QtWidgets import QLabel, QScrollArea
 
 from plugins.qt_frontend.utils.design_tokens import Animations
@@ -179,15 +179,34 @@ def test_shortcuts_jump_during_load(ui_app, qtbot, monkeypatch):
     card._render_list()
     assert not card._fill_timer.isActive()
     host.show()
-    bar = host.verticalScrollBar()
-    assert bar is not None
-    qtbot.waitUntil(lambda: bar.maximum() > 2000)
-    bar.setValue(bar.maximum())
-    assert card._rows[-1].ready
-    qtbot.waitUntil(lambda: not card._pending_rows)
-    assert all(row.ready for row in card._rows)
-    assert card._rows[98]._cmd_name == "command-099"
-    assert card._rows[-1].edit_btn.isVisible()
+    def rel(w, ancestor):
+        return QRect(w.mapTo(ancestor, QPoint(0, 0)), w.size())
+
+    inner_view = card._scroll.viewport()
+    bar = card._scroll.verticalScrollBar()
+    outer_bar = host.verticalScrollBar()
+    search_rect = rel(card._search, card)
+    category_rect = rel(card._category_bar, card)
+    qtbot.waitUntil(lambda: bar.maximum() > 1500)
+    assert outer_bar.maximum() == 0
+
+    # 从搜索框按 Up，焦点落到列表底部行，内层滚动条滚到底；搜索框、分类条和外层滚动区都不动。
     card._search.setFocus()
     qtbot.keyClick(card._search, Qt.Key.Key_Up)
     assert host.focusWidget() is card._rows[-1].edit_btn
+    qtbot.waitUntil(lambda: bar.value() > 0)
+    qtbot.waitUntil(lambda: card._rows[-1].ready)
+    assert rel(card._search, card) == search_rect
+    assert rel(card._category_bar, card) == category_rect
+    assert outer_bar.value() == 0 and outer_bar.maximum() == 0
+
+    # 直接跳到接近末尾的内层滚动位置，未实例化的尾部行立即补建。
+    bar.setValue(bar.maximum())
+    qtbot.waitUntil(lambda: card._rows[-1].ready)
+    qtbot.waitUntil(lambda: not card._pending_rows)
+    assert all(row.ready for row in card._rows)
+    assert card._rows[98]._cmd_name == "command-099"
+    assert rel(card._search, card) == search_rect
+    assert rel(card._category_bar, card) == category_rect
+    assert inner_view.height() > 0
+

@@ -15,13 +15,19 @@ pytestmark = [
 ]
 
 
-def test_shared_host_releases_closed_views(qtbot, monkeypatch):
-    monkeypatch.setenv("DRIFOX_SERVO_GRAPHICS", "warp")
+@pytest.mark.parametrize(("graphics", "canvas"), [("warp", False), ("warp", True), ("accelerated", True)])
+def test_shared_host_releases_closed_views(qtbot, monkeypatch, graphics, canvas):
+    class ChatCanvas(ServoView):
+        _canvas_candidate = True
+        _paired_canvas = True
+
+    monkeypatch.setenv("DRIFOX_SERVO_GRAPHICS", graphics)
+    monkeypatch.setenv("DRIFOX_SERVO_SHARED_CANVAS", "1")
     owner = QWidget()
     qtbot.addWidget(owner)
 
-    def open_view(color):
-        view = ServoView(owner, transparent=True, chat_owner=owner)
+    def open_view(color, view_type=ServoView):
+        view = view_type(owner, transparent=True, chat_owner=owner)
         view.resize(1000, 800)
         with qtbot.waitSignal(view.loadFinished, timeout=15000) as loaded:
             view.setHtml(f"<body style='background:{color}'>会话测试</body>")
@@ -35,11 +41,18 @@ def test_shared_host_releases_closed_views(qtbot, monkeypatch):
 
     def cycle(count):
         for _ in range(count):
-            temporary = open_view("#0066ff")
-            assert temporary._process is host
+            temporary = open_view("#0066ff", ChatCanvas if canvas else ServoView)
+            renderer = temporary._process
+            shared_canvas = temporary._shared_canvas
             temporary.shutdownRenderer()
             temporary.deleteLater()
-        # 通过同一条命令管道确认宿主已处理最后一个 close_view。
+            assert shared_canvas == canvas
+            assert (renderer is not host) == canvas
+            if renderer is not host:
+                qtbot.waitUntil(
+                    lambda: sip.isdeleted(renderer) or renderer.state() == renderer.NotRunning, timeout=5000
+                )
+        # 常驻的侧栏页仍可用，所有临时画布都必须已释放。
         results = []
         kept.requestDebugStats(results.append)
         qtbot.waitUntil(lambda: bool(results), timeout=5000)

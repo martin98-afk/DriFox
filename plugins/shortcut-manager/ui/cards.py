@@ -388,7 +388,6 @@ _CATEGORY_ORDER = ("会话", "界面", "浏览器", "编程", "智能体", "工�
 # 已知系统命令直接归类，避免描述调整后落进错误分区。
 _EXACT_CATEGORY = {
     "new": "会话",
-    "new-window": "会话",
     "clear": "会话",
     "history": "会话",
     "share": "会话",
@@ -870,6 +869,20 @@ class _CommandRow(QFrame):
             vly.addWidget(cmd_lb)
             self._secondary_labels.append(cmd_lb)
 
+    def apply_colors(self, tc: str, secondary_c: str):
+        from PyQt5.QtGui import QPalette
+
+        secondary_set = set(self._secondary_labels)
+        for label in (self._name_lb, *self._secondary_labels):
+            target = _to_qcolor(secondary_c if label in secondary_set else tc, QColor(0, 0, 0, 217))
+            lpal = label.palette()
+            lpal.setColor(QPalette.ColorRole.WindowText, target)
+            label.setPalette(lpal)
+            if label.objectName() == "cmdRowScope":
+                label.setStyleSheet("background: rgba(128,128,128,0.10); border-radius: 5px; padding: 1px 7px;")
+            else:
+                label.setStyleSheet("background: transparent;")
+
     def apply_fonts(self, name: QFont, shortcut: QFont, secondary: QFont):
         self._name_lb.setFont(name)
         self._shortcut_lb.setFont(shortcut)
@@ -879,6 +892,9 @@ class _CommandRow(QFrame):
 
     def apply_theme(self, palette: Optional[dict]):
         self._shortcut_lb.apply_theme(palette)
+        tc = self.property("_tc") or _text_color(False)
+        tcs = self.property("_tcs") or _text_color(True)
+        self.apply_colors(tc, tcs)
 
 
 class _CategoryBar(QWidget):
@@ -935,15 +951,19 @@ class _CategoryBar(QWidget):
         count_width = 0
         if self._count_lb is not None:
             self._count_lb.ensurePolished()
-            count_width = self._count_lb.sizeHint().width() if self._count_lb.text() else 0
+            if self._count_lb.text():
+                count_width = self._count_lb.fontMetrics().horizontalAdvance(self._count_lb.text()) + 4
+            self._count_lb.setGeometry(0, 0, count_width, self._ROW_HEIGHT)
         reserved = count_width + 10 if count_width else 0
         available = max(88, width - self._MARGIN_LEFT - self._MARGIN_RIGHT - reserved)
         x = self._MARGIN_LEFT
         y = 0
         for button in self._buttons:
             button.ensurePolished()
-            text_width = button.fontMetrics().horizontalAdvance(button.text()) + 30
-            button_width = max(44, button.sizeHint().width(), text_width)
+            # 不取 sizeHint().width()：QSS 的 min/max-height 和 padding 会让 Qt5 样式表引擎
+            # 把按钮 sizeHint 宽撑成上百像素，导致胶囊变成长条且圆角边框/选中填充画错。
+            text_width = button.fontMetrics().horizontalAdvance(button.text())
+            button_width = max(44, text_width + 30)
             if x > self._MARGIN_LEFT and x + button_width > self._MARGIN_LEFT + available:
                 x = self._MARGIN_LEFT
                 y += self._ROW_HEIGHT + self._GAP_V
@@ -1014,31 +1034,24 @@ class ShortcutManagerCard(QWidget):
         self._apply_plugin_icon()
 
     def _apply_content_surface(self):
-        """给列表内容层刷不透明实底以启用 Qt 滚动 blit。
+        """给列表内容层设置底色。
 
-        嵌入设置页时表面是卡片表面（CARD_BG 230 叠 CONTENT_BG），不能直接套浮动
-        卡 246 实底，否则列表底色会比上方搜索栏灰一块。
+        独立浮动卡刷浮动卡等价实底以启用 Qt 滚动 blit；嵌入系统设置页时直接透明叠加在
+        宿主外层已刷实底的滚动面板上，既保留外层滚动 blit，又保证与搜索/分类栏底色完全
+        一致（原先用 230 alpha 公式另算一版实底，会出现上下两块灰白不一致）。
         """
         if self._scroll is None:
             return
         content = self._content
-        if not self._embedded:
-            from drifox_zero.sdk import Colors, make_card_content_opaque
-
-            Colors.refresh()
-            make_card_content_opaque(content, 246)
+        if self._embedded:
+            # 必须清掉非嵌入路径或主题重放写入的 autoFillBackground 与 palette 实底
+            content.setAutoFillBackground(False)
+            self._scroll.viewport().setAutoFillBackground(False)
             return
-        from drifox_zero.sdk import Colors, opaque_surface_color
+        from drifox_zero.sdk import Colors, make_card_content_opaque
 
         Colors.refresh()
-        color = opaque_surface_color(Colors.CARD_BG.format(alpha=255), 230, Colors.CONTENT_BG)
-        pal = content.palette()
-        if content.autoFillBackground() and pal.color(content.backgroundRole()) == color:
-            return
-        pal.setColor(content.backgroundRole(), color)
-        content.setPalette(pal)
-        content.setAutoFillBackground(True)
-        self._scroll.viewport().setAutoFillBackground(False)
+        make_card_content_opaque(content, 246)
 
     def show_card(self):
         self.refresh_style()
@@ -1090,6 +1103,10 @@ class ShortcutManagerCard(QWidget):
         if theme == getattr(self, "_theme", None):
             return
         self._theme = theme
+        self._tc = tc
+        self._tcs = tcs
+        self._font_family = font_family
+        self._font_size = font_size
         self._cached_font_size = font_size
         self._shortcut_palette = _shortcut_palette(tc, tcs, border_c, accent, isDarkTheme())
         # 换字号只更新文字，不让所有行和按钮重新解析样式表。
@@ -1098,14 +1115,20 @@ class ShortcutManagerCard(QWidget):
             name = QFont(font_family)
             shortcut = QFont(font_family)
             secondary = QFont(font_family)
-            # 字号与全局 UI 基准一致（主标题=基准字号、副说明小 3px、分组头小 6px），主标题用中黑度凸显层级。
-            name.setPixelSize(font_size)
+            # 主标题比基准大 1px 用中黑体，副说明小 4px 常规体，分组头小 6px 粗体弱色，层级对齐设置页。
+            name.setPixelSize(font_size + 1)
             name.setWeight(QFont.Weight.Medium)
+            shortcut = QFont(font_family)
             shortcut.setPixelSize(font_size)
             shortcut.setWeight(QFont.Weight.Normal)
+            secondary = QFont(font_family)
             secondary.setPixelSize(max(11, font_size - 3))
             secondary.setWeight(QFont.Weight.Normal)
+            section_font = QFont(font_family)
+            section_font.setPixelSize(max(11, font_size - 5))
+            section_font.setWeight(QFont.Weight.Bold)
             self._row_fonts = (name, shortcut, secondary)
+            self._section_title_font = section_font
             # 先按单行说明保留位置，未轮到的行也可滚动定位。布局完成后由实际换行撑高。
             line = max(24, QFontMetrics(name).height())
             self._row_heights = (14 + line, 16 + line + QFontMetrics(secondary).height())
@@ -1115,66 +1138,66 @@ class ShortcutManagerCard(QWidget):
                 else:
                     row.setMinimumHeight(self._row_heights[bool(row.data.description)])
         for row in self._rows:
+            row.setProperty("_tc", tc)
+            row.setProperty("_tcs", tcs)
             if row.ready:
                 row.apply_theme(self._shortcut_palette)
+        for header in self._section_headers.values():
+            self._style_section_header(header)
         family = f"font-family: '{font_family}';" if font_family else ""
-        hint_style = f"color: {tcs}; {family} font-size: {max(11, font_size - 6)}px; background: transparent;"
-        for label in (self._edit_hint, self._count_lb, self._empty):
-            f = label.font()
-            f.setFamily(font_family)
+        hint_size = max(11, font_size - 6)
+        hint_style = f"color: {tcs}; font-size: {hint_size}px; background: transparent;"
+        for label, sz in ((self._edit_hint, hint_size), (self._count_lb, hint_size), (self._empty, font_size - 2)):
+            f = QFont(font_family)
+            f.setPixelSize(max(11, sz))
             label.setFont(f)
         self._edit_hint.setStyleSheet(hint_style)
         self._count_lb.setStyleSheet(hint_style)
-        self._empty.setStyleSheet(hint_style + f" padding: 28px 12px; font-size: {font_size - 2}px;")
+        self._empty.setStyleSheet(hint_style + f" font-size: {max(11, font_size - 2)}px; padding: 28px 12px;")
         if not self._embedded:
-            self._title.setStyleSheet(f"color: {tc}; {family} font-size: {font_size}px; background: transparent;")
-            self._title.setFont(QFont(font_family, font_size))
+            title_font = QFont(font_family)
+            title_font.setPixelSize(font_size)
+            self._title.setFont(title_font)
+            self._title.setStyleSheet(f"color: {tc}; background: transparent;")
         search_secondary = QColor(255, 255, 255, 150) if isDarkTheme() else QColor(0, 0, 0, 120)
         self._search_action.setIcon(icons.SEARCH.icon(color=search_secondary))
-        search_px = max(12, font_size - 4)
-        self._search.setFont(QFont(font_family))
-        self._search.style().unpolish(self._search)
-        self._search.style().polish(self._search)
-        self._search.setStyleSheet(f"""
-            QLineEdit {{ background: rgba(128,128,128,0.06); border: 1px solid {border_c};
-                border-radius: 17px; padding: {self._search_padding}; color: {tc}; {family} font-size: {search_px}px;
+        search_font = QFont(font_family)
+        search_font.setPixelSize(max(12, font_size - 2))
+        self._search.setFont(search_font)
+        search_css = f"""
+            QLineEdit {{ {family} background: rgba(128,128,128,0.06); border: 1px solid {border_c};
+                border-radius: 17px; padding: {self._search_padding}; color: {tc}; font-size: {search_font.pixelSize()}px;
                 selection-background-color: {accent}; }}
             QLineEdit:hover {{ border-color: {accent}; }}
             QLineEdit:focus {{ border-color: {accent}; background: rgba(128,128,128,0.03); }}
-        """)
+        """
+        if self._search.styleSheet() != search_css:
+            self._search.setStyleSheet(search_css)
         pill_active_bg = "#f2f2f7" if isDarkTheme() else "#1c1c1e"
         pill_active_fg = "#1c1c1e" if isDarkTheme() else "#ffffff"
-        pill_px = max(11, font_size - 6)
-        self._category_bar.setStyleSheet(f"""
+        pill_px = max(12, font_size - 5)
+        pill_css = f"""
             QPushButton#categoryPill {{ background: transparent; border: 1px solid {border_c};
-                border-radius: 14px; padding: 0 14px; min-height: 27px; max-height: 27px;
-                color: {tcs}; {family} font-size: {pill_px}px; font-weight: 500; }}
+                border-radius: 14px; padding: 0 6px; color: {tcs}; {family} font-size: {pill_px}px; }}
             QPushButton#categoryPill:hover {{ background: rgba(128,128,128,0.08); color: {tc}; }}
             QPushButton#categoryPill:focus {{ border-color: {accent}; }}
             QPushButton#categoryPill:checked {{ background: {pill_active_bg};
-                border-color: {pill_active_bg}; color: {pill_active_fg}; font-weight: 600; }}
-        """)
-        self._category_bar.refresh_layout()
-        for button in self._category_buttons.values():
-            f = QFont(font_family)
-            f.setPixelSize(pill_px)
-            button.setFont(f)
+                border-color: {pill_active_bg}; color: {pill_active_fg}; }}
+        """
+        if self._category_bar.styleSheet() != pill_css:
+            self._category_bar.setStyleSheet(pill_css)
         self._separator.setStyleSheet(f"background: {border_c}; border: none;")
-        section_px = max(11, font_size - 6)
-        # 只有内容区接收行样式，录入浮层与标题栏不受影响。
-        style = f"""
-            QFrame#cmdRow {{ background: transparent; border: 1px solid transparent; border-radius: 10px; }}
-            QFrame#cmdRow:hover {{ background: rgba(128,128,128,0.07); }}
-            QFrame#cmdRow[conflict="true"] {{ background: rgba(224,82,82,0.055);
-                border-color: rgba(224,82,82,0.16); }}
-            QFrame#cmdRow[conflict="true"]:hover {{ background: rgba(224,82,82,0.09); }}
-            QLabel {{ background: transparent; color: {tc}; {family} }}
-            QLabel#cmdRowName {{ {family} font-size: {font_size}px; font-weight: 500; }}
-            QLabel#cmdRowCommand {{ color: {tcs}; {family} font-size: {max(12, font_size - 4)}px; font-weight: normal; }}
-            QLabel#cmdRowScope {{ color: {tcs}; background: rgba(128,128,128,0.10);
-                border-radius: 5px; padding: 1px 7px; {family} font-size: {max(11, font_size - 5)}px; }}
-            QLabel#cmdSectionTitle {{ color: {tcs}; {family} font-size: {section_px}px; font-weight: 600;
-                padding: 12px 14px 5px 14px; border-bottom: 1px solid {border_c}; }}
+        for button in self._category_buttons.values():
+            self._apply_pill_font(button)
+        self._category_bar.refresh_layout()
+        # 只有内容区接收行样式，录入浮层与标题栏不受影响。文字字族/字号/字重全部走 QFont.apply_fonts，
+        # 此处只给样式选择器所需的背景色，避免 QSS QLabel {{ font-family }} 在 windowsvista 样式下回落宋体。
+        style = """
+            QFrame#cmdRow { background: transparent; border: 1px solid transparent; border-radius: 10px; }
+            QFrame#cmdRow:hover { background: rgba(128,128,128,0.07); }
+            QFrame#cmdRow[conflict="true"] { background: rgba(224,82,82,0.055);
+                border-color: rgba(224,82,82,0.16); }
+            QFrame#cmdRow[conflict="true"]:hover { background: rgba(224,82,82,0.09); }
         """
         if self._content.styleSheet() != style:
             self._content.setStyleSheet(style)
@@ -1284,10 +1307,12 @@ class ShortcutManagerCard(QWidget):
         self._scroll.setWidget(self._content)
         self._apply_content_surface()
         if self._embedded:
-            # 与宿主其他设置页一致的滚轮手感，并接管列表滚动条样式。
+            # 与宿主其他设置页一致的滚轮手感（install_fast_wheel 内部同时接管统一滚动条样式），
+            # 并把列表自身设为透明让外层设置页的承托底色完整透出，上下不偏色。
             from drifox_zero.sdk import install_fast_wheel
 
             install_fast_wheel(self._scroll)
+            self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         root.addWidget(self._scroll, 1)
 
         # 空状态
@@ -1360,6 +1385,7 @@ class ShortcutManagerCard(QWidget):
                         if not row.isHidden():
                             self._prepare_row(row)
                             row.edit_btn.setFocus(Qt.FocusReason.TabFocusReason)
+                            self._focus_row_in_viewport(row)
                             return True
             elif isinstance(obj, QPushButton) and obj in self._category_buttons.values():
                 if key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
@@ -1395,6 +1421,7 @@ class ShortcutManagerCard(QWidget):
                         if not self._layout_rows[index].isHidden():
                             self._prepare_row(self._layout_rows[index])
                             self._layout_rows[index].edit_btn.setFocus(Qt.FocusReason.TabFocusReason)
+                            self._focus_row_in_viewport(self._layout_rows[index])
                             return True
                         index += step
                     if step < 0:
@@ -1441,6 +1468,15 @@ class ShortcutManagerCard(QWidget):
         self._on_search(self._search.text(), reorder=True)
         self._scroll.verticalScrollBar().setValue(0)
 
+    def _apply_pill_font(self, button: QPushButton):
+        font_family = getattr(self, "_font_family", "") or _global_font_family()
+        theme = getattr(self, "_theme", None)
+        base = theme[5] if theme and len(theme) > 5 and theme[5] else 14
+        pill_font = QFont(font_family)
+        pill_font.setPixelSize(max(12, base - 5))
+        pill_font.setWeight(QFont.Weight.Normal)
+        button.setFont(pill_font)
+
     def _refresh_categories(self):
         """按当前命令重新生成分类胶囊；只保留实际有命令的分类。"""
         present = {row.category for row in self._rows}
@@ -1451,6 +1487,7 @@ class ShortcutManagerCard(QWidget):
         if categories == getattr(self, "_category_order", None):
             for name, button in self._category_buttons.items():
                 button.setChecked(name == self._active_category)
+                self._apply_pill_font(button)
             self._category_bar.refresh_layout()
             return
         self._category_order = categories
@@ -1469,8 +1506,27 @@ class ShortcutManagerCard(QWidget):
             button.clicked.connect(lambda _checked=False, name=category: self._set_category(name))
             button.installEventFilter(self)
             self._category_group.addButton(button)
+            self._apply_pill_font(button)
             self._category_bar.add_button(button)
             self._category_buttons[category] = button
+
+    def _style_section_header(self, header: QLabel):
+        from PyQt5.QtGui import QPalette
+
+        theme = getattr(self, "_theme", None)
+        family = getattr(self, "_font_family", "") or (theme[0] if theme else "") or _global_font_family()
+        tcs = getattr(self, "_tcs", "") or _text_color(True)
+        border_c = theme[2] if theme else "rgba(128,128,128,0.18)"
+        font = QFont(getattr(self, "_section_title_font", QFont(family, 14)))
+        header.setFont(font)
+        pal = header.palette()
+        pal.setColor(QPalette.WindowText, _to_qcolor(tcs, QColor(tcs)))
+        header.setPalette(pal)
+        px = font.pixelSize() if font.pixelSize() > 0 else max(11, (theme[5] if theme else 14) - 5)
+        header.setStyleSheet(
+            f"font-family: '{family}'; font-size: {px}px; font-weight: bold; "
+            f"background: transparent; padding: 12px 10px 5px 10px; border-bottom: 1px solid {border_c};"
+        )
 
     def _rebuild_content_layout(self):
         """按分类插入分组标题并排列行，顺序变化只在结构刷新时重建。"""
@@ -1492,9 +1548,12 @@ class ShortcutManagerCard(QWidget):
                 header.setObjectName("cmdSectionTitle")
                 header.setTextFormat(Qt.TextFormat.PlainText)
                 self._section_headers[category] = header
+            self._style_section_header(header)
             self._content_layout.addWidget(header)
             for row in self._layout_rows:
                 if row.category == category:
+                    row.setProperty("_tc", getattr(self, "_tc", _text_color(False)))
+                    row.setProperty("_tcs", getattr(self, "_tcs", _text_color(True)))
                     self._content_layout.addWidget(row)
 
     def _on_search(self, text: str, *, reorder=False):
@@ -1552,6 +1611,8 @@ class ShortcutManagerCard(QWidget):
             return
         row._setup_ui()
         row.apply_fonts(*self._row_fonts)
+        row.setProperty("_tc", getattr(self, "_tc", _text_color(False)))
+        row.setProperty("_tcs", getattr(self, "_tcs", _text_color(True)))
         row.apply_theme(getattr(self, "_shortcut_palette", None))
         row.edit_clicked.connect(self._on_edit)
         row.restore_clicked.connect(self._on_restore)
@@ -1561,6 +1622,34 @@ class ShortcutManagerCard(QWidget):
         if row.data.customized:
             row.restore_btn.installEventFilter(self)
             row.restore_btn.show()
+
+    def _focus_row_in_viewport(self, row):
+        if self._scroll is None or row is None or not row.isVisible():
+            return
+
+        def _place():
+            from PyQt5 import sip
+
+            try:
+                if sip.isdeleted(self) or sip.isdeleted(row) or sip.isdeleted(self._scroll) or not row.isVisible():
+                    return
+                self._content_layout.activate()
+                self._content.updateGeometry()
+                viewport = self._scroll.viewport()
+                bar = self._scroll.verticalScrollBar()
+                top = row.mapTo(self._content, QPoint(0, 0)).y()
+                bottom = top + row.height()
+                current = bar.value()
+                if top < current:
+                    bar.setValue(max(0, top - 4))
+                elif bottom > current + viewport.height():
+                    bar.setValue(max(0, bottom - viewport.height() + 4))
+                self._fill_viewport()
+            except RuntimeError:
+                return
+
+        _place()
+        QTimer.singleShot(0, _place)
 
     def _fill_viewport(self):
         # 拖动滚动条时优先创建目标区域，不必等前面的批次。
@@ -1845,6 +1934,7 @@ class ShortcutManagerPage(QWidget):
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
+        self.setStyleSheet("ShortcutManagerPage { background: transparent; }")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)

@@ -103,10 +103,15 @@ class WebViewPool:
         return self._idle.setdefault((kind, bool(light)), [])
 
     @staticmethod
+    def _owner_process(viewer, chat_owner):
+        # Windows 画布与普通文档共用属主，但各自独立退出和重建。
+        return getattr(chat_owner, viewer.__dict__.get("_servo_process_slot", "_chat_servo_process"), None)
+
+    @staticmethod
     def _matches_owner(viewer, chat_owner):
         if not getattr(viewer, "_view_id", 0):
             return chat_owner is None
-        process = getattr(chat_owner, "_chat_servo_process", None)
+        process = WebViewPool._owner_process(viewer, chat_owner)
         return process is not None and getattr(viewer, "_process", None) is process
 
     def _find(self, kind, light, chat_owner, allow_raster, *, take):
@@ -174,7 +179,7 @@ class WebViewPool:
         if not self.enabled or not self._is_usable(viewer):
             self._stats["rejected"] += 1
             return False
-        process = getattr(chat_owner, "_chat_servo_process", None)
+        process = self._owner_process(viewer, chat_owner)
         view_id = getattr(viewer, "_view_id", 0)
         if view_id and chat_owner is not None and getattr(viewer, "_process", None) is not process:
             self._stats["rejected"] += 1

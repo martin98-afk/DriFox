@@ -600,7 +600,7 @@ def _finish_servo_processes():
 
 
 class _GlobalChatServoOwner(QObject):
-    """进程级 Servo 宿主属主：全应用的会话标签共用同一个渲染进程。"""
+    """进程级 Servo 宿主属主。Windows 的聊天画布与普通文档分别共享进程。"""
 
     # 设置后共享进程用该目录作为持久 profile（Cookie / localStorage 跨会话保留），
     # 否则每次新建进程都用一次性临时目录。
@@ -890,7 +890,7 @@ class _ChatServoProcess(_ServoProcess):
             pass
         logger.info(
             "[servo-diag] pid={} remote={} views={} private={:.1f}MiB ws={:.1f}MiB "
-            "readback={:.1f}MiB frame={:.1f}MiB attached_total={} handles={}".format(
+            "readback={:.1f}MiB frame={:.1f}MiB attached_total={} handles={} canvases={}".format(
                 pid if pid is not None else "?",
                 self.remote,
                 len(views),
@@ -900,6 +900,7 @@ class _ChatServoProcess(_ServoProcess):
                 frame,
                 self.next_id,
                 handles if handles is not None else "-",
+                sum(bool(v.get("shared_canvas")) for v in views),
             )
         )
         for item in views:
@@ -1064,9 +1065,18 @@ class ServoView(QWidget):
         else:
             if not remote and not transparent:
                 raise ValueError("共享宿主仅接受本地透明页面或远程页面")
-            process = getattr(chat_owner, "_chat_servo_process", None)
+            self._canvas_transport = {}
+            if not remote and getattr(self, "_canvas_candidate", False):
+                self._canvas_transport = _canvas_options(
+                    sys.platform, os.getenv("DRIFOX_SERVO_SHARED_CANVAS"), os.getenv("DRIFOX_CANVAS_GL_READ") == "1"
+                )
+            # Windows 最后一张画布关闭后，ANGLE 仍保留设备，但下一张画布已无法借用。
+            # 让画布随最后一页退出，避免常驻的侧栏、设置页把历次设备留在进程里。
+            persistent = getattr(chat_owner, "profile_dir", None)
+            split_canvas = sys.platform == "win32" and self._canvas_transport and not persistent
+            self._servo_process_slot = "_canvas_servo_process" if split_canvas else "_chat_servo_process"
+            process = getattr(chat_owner, self._servo_process_slot, None)
             if process is None or sip.isdeleted(process) or process.retiring:
-                persistent = getattr(chat_owner, "profile_dir", None)
                 if persistent:
                     profile = _PersistentProfile(persistent)
                 else:
@@ -1074,7 +1084,8 @@ class ServoView(QWidget):
                     root.mkdir(parents=True, exist_ok=True)
                     _sweep_stale_profiles_once()
                     profile = QTemporaryDir(str(root / "chat-XXXXXX"))
-                process = chat_owner._chat_servo_process = _ChatServoProcess(profile, remote=remote)
+                process = _ChatServoProcess(profile, remote=remote)
+                setattr(chat_owner, self._servo_process_slot, process)
                 chat_owner.destroyed.connect(process.close_view)
             elif process.remote != remote:
                 raise ValueError("共享宿主不接受与已建进程不同类型的页面")
@@ -1421,11 +1432,8 @@ class ServoView(QWidget):
     def _open_shared_page(self):
         self._page_created = True
         # 仅本地助手卡片声明分区能力。旧宿主忽略附加字段，仍按独立视图收帧。
-        options = {}
-        if not self._remote and getattr(self, "_canvas_candidate", False):
-            options = _canvas_options(
-                sys.platform, os.getenv("DRIFOX_SERVO_SHARED_CANVAS"), os.getenv("DRIFOX_CANVAS_GL_READ") == "1"
-            )
+        # 建页与进程选择共用同一份配置，重启时重新计算分区选项。
+        options = self._canvas_transport.copy()
         canvas = self._canvas_requested = bool(options)
         if canvas and getattr(self, "_compact_canvas", False):
             options["compact_canvas"] = True

@@ -433,3 +433,83 @@ def test_category_bar_wraps_on_narrow_width(qtbot, monkeypatch):
     card.resize(1000, 400)
     qtbot.wait(30)
     assert bar.height() == wide_height
+
+
+def test_embedded_shortcuts_sticky_header_and_unified_font(qtbot, monkeypatch):
+    """搜索框与分类筛选固定在顶部不参与滚动；内嵌页文字跟随全局 UI 字族而非回落宋体。"""
+    from PyQt5.QtCore import QPoint, QRect
+    from PyQt5.QtGui import QFontInfo
+
+    cards = _load_cards()
+
+    from importlib import import_module
+
+    captured = {}
+
+    def _record(action, **kwargs):
+        if action == "register":
+            captured.update(kwargs)
+
+    import_module("plugins.shortcut-manager.ui").register_ui({"ui.slots": _record})
+    assert captured["metadata"].get("fill_height") is True
+
+    monkeypatch.setattr(cards, "_caps", lambda *_: None)
+    page = cards.ShortcutManagerPage()
+    qtbot.addWidget(page)
+    card = page._card
+    monkeypatch.setattr(card, "_get_customized_names", lambda: set())
+    card._all_commands = [
+        {"name": f"new-{i}", "description": f"新建会话 {i}", "shortcut": f"Ctrl+{i:x}"}
+        for i in range(60)
+    ] + [{"name": "settings", "description": "打开设置", "shortcut": "Ctrl+,"}]
+    card._context_provider = None
+    page.resize(760, 380)
+    page.show()
+    card._render_list()
+
+    bar = card._scroll.verticalScrollBar()
+    qtbot.waitUntil(lambda: bar.maximum() > 400)
+
+    def rel(widget, ancestor):
+        return QRect(widget.mapTo(ancestor, QPoint(0, 0)), widget.size())
+
+    inner_view = card._scroll.viewport()
+    search_before = rel(card._search, card)
+    category_before = rel(card._category_bar, card)
+    header_before_y = rel(card._section_headers["会话"], inner_view).y()
+
+    bar.setValue(bar.maximum())
+    qtbot.wait(50)
+
+    assert rel(card._search, card) == search_before
+    assert rel(card._category_bar, card) == category_before
+    assert rel(card._section_headers["会话"], inner_view).y() != header_before_y
+
+    expected_family = cards._global_font_family()
+    assert expected_family and expected_family not in ("SimSun", "宋体")
+    first_row = card._rows[0]
+    card._prepare_row(first_row)
+    for widget in (
+        card._search,
+        card._count_lb,
+        next(iter(card._category_buttons.values())),
+        first_row._name_lb,
+        first_row._shortcut_lb,
+        first_row.findChild(type(first_row._name_lb), "cmdRowCommand"),
+        card._section_headers["会话"],
+    ):
+        resolved = QFontInfo(widget.font()).family()
+        assert widget.font().family() == expected_family, (
+            widget.objectName(), widget.font().family(), resolved, expected_family,
+        )
+        # 非 offscreen 无字体目录时（resolved 为空说明是离屏字体库限制而非界面字体），额外核对真实匹配族
+        if resolved:
+            assert resolved == expected_family, (widget.objectName(), resolved, expected_family)
+    pill_btn = next(iter(card._category_buttons.values()))
+    assert pill_btn.width() < 140 and pill_btn.height() == 29, pill_btn.geometry()
+    assert f"font-family: '{expected_family}'" in card._search.styleSheet()
+
+    card._set_category("会话")
+    assert bar.value() == 0
+    assert rel(card._search, card) == search_before
+    assert rel(card._category_bar, card) == category_before
