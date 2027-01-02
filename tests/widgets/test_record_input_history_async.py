@@ -3,8 +3,8 @@
 
 == 目标语义 ==
 _record_input_history 主线程不再同步执行 4~5 次 SQL 往返（add 去重 SELECT +
-INSERT + COUNT(+DELETE) + get_all LIMIT 50）：UI 缓存由内存镜像维护（与
-InputHistoryRepository 相邻去重/最新在前/50 条上限同口径），落账转后台
+INSERT + COUNT(+DELETE) + get_all LIMIT 100）：UI 缓存由内存镜像维护（与
+InputHistoryRepository 相邻去重/最新在前/100 条上限同口径），落账转后台
 daemon 线程；镜像未就绪时回退原同步路径。
 
 == 等价性验证 ==
@@ -89,7 +89,7 @@ class TestRecordInputHistoryZeroSql:
 class TestMergeCacheEquivalence:
     """内存镜像演化 与 真库 add+get_all 演化 逐条一致（写入/读取等价性）"""
 
-    def _merge(self, cache, text, attachments=None, limit=50):
+    def _merge(self, cache, text, attachments=None, limit=100):
         from plugins.qt_frontend.main_widget import OpenAIChatToolWindow
 
         return OpenAIChatToolWindow._merge_input_history_cache(cache, text, attachments, limit)
@@ -109,12 +109,14 @@ class TestMergeCacheEquivalence:
         assert merged[0] == {"text": "a", "attachments": ["y"]}
         # 空白 text 跳过
         assert self._merge(cache, "   ") is cache
-        # 截断 50
-        big = [{"text": f"t{i}", "attachments": []} for i in range(60)]
+        # 截断 100（与存储层 MAX_COUNT 同口径）
+        big = [{"text": f"t{i}", "attachments": []} for i in range(120)]
         merged = self._merge(big, "new")
-        assert len(merged) == 50
+        assert len(merged) == 100
         assert merged[0] == {"text": "new", "attachments": []}
         assert merged[1] == big[0]
+        # 显式 limit 仍按传入值截断
+        assert len(self._merge(big, "new", limit=20)) == 20
         # 旧形态（纯字符串）兼容
         merged = self._merge(["old"], "new")
         assert merged == [{"text": "new", "attachments": []}, "old"]
@@ -208,7 +210,7 @@ def test_scheduled_history_keeps_submission_order_and_first_send(monkeypatch, in
     assert host._input_history_cache == rows
 
 
-def test_input_history_sqlite_delayed_writer_keeps_latest_fifty(tmp_path, monkeypatch):
+def test_input_history_sqlite_delayed_writer_keeps_latest_hundred(tmp_path, monkeypatch):
     from threading import Event
     from types import SimpleNamespace
 
@@ -228,7 +230,7 @@ def test_input_history_sqlite_delayed_writer_keeps_latest_fifty(tmp_path, monkey
             started.set()
             release.wait(5)
         writes.append(store.add_input_history(text, paths))
-        if len(writes) == 60:
+        if len(writes) == 120:
             completed.set()
         return writes[-1]
 
@@ -238,7 +240,7 @@ def test_input_history_sqlite_delayed_writer_keeps_latest_fifty(tmp_path, monkey
         _merge_input_history_cache=AttachmentInputMixin._merge_input_history_cache,
     )
     try:
-        for i in range(60):
+        for i in range(120):
             AttachmentInputMixin._record_input_history(host, str(i), [f"{i}.txt"])
             if not i:
                 assert started.wait(2)
@@ -246,7 +248,7 @@ def test_input_history_sqlite_delayed_writer_keeps_latest_fifty(tmp_path, monkey
         release.set()
         assert completed.wait(10)
         assert all(writes)
-        assert [x["text"] for x in host._input_history_cache] == [str(i) for i in range(59, 9, -1)]
+        assert [x["text"] for x in host._input_history_cache] == [str(i) for i in range(119, 19, -1)]
         assert store.get_input_history() == host._input_history_cache
     finally:
         release.set()

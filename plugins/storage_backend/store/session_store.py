@@ -1338,7 +1338,7 @@ class SessionStore:
             return self._input_history_repo.add(content, attachments, session_refs=session_refs)
         return False
 
-    def get_input_history(self, limit: int = 50) -> Optional[list]:
+    def get_input_history(self, limit: int = 100) -> Optional[list]:
         """获取输入历史列表（最新在前）
 
         Returns:

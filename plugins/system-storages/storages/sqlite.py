@@ -231,7 +231,7 @@ class SqliteStorageEngine:
     def get_session_counts(self) -> Dict[str, int]:
         return self._store.get_session_counts()
 
-    def get_input_history(self, limit: int = 50) -> List[Dict[str, Any]]:
+    def get_input_history(self, limit: int = 100) -> List[Dict[str, Any]]:
         return self._store.get_input_history(limit=limit)
 
     def add_input_history(self, content: str, attachments: Optional[list] = None, *, session_refs=None) -> bool:

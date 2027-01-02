@@ -138,17 +138,17 @@ class AttachmentInputMixin:
             apply(history)
 
     @staticmethod
-    def _merge_input_history_cache(cache, text, attachments=None, limit=50, *, session_refs=None):
+    def _merge_input_history_cache(cache, text, attachments=None, limit=100, *, session_refs=None):
         return storage.merge_history(cache, text, attachments, limit, session_refs=session_refs)
 
     def _record_input_history(self, text: str, attachments: Optional[list] = None):
         """记录用户输入（含附件路径）到历史数据库
 
         [I12] 发送路径主线程零 SQL：原实现同步 add_input_history（去重
-        SELECT + INSERT + COUNT(+DELETE)）+ get_input_history（LIMIT 50）
+        SELECT + INSERT + COUNT(+DELETE)）+ get_input_history（LIMIT 100）
         共 4~5 次锁往返。现在：
         - UI 缓存由内存镜像维护（_merge_input_history_cache，与存储层
-          相邻去重/最新在前/50 条上限同口径），即时更新零等待
+          相邻去重/最新在前/100 条上限同口径），即时更新零等待
         - 后台线程按实例串行提交输入记录，由后端写入
         - 镜像未就绪时远端查询异步补种；仅旧本地引擎使用同步兼容路径
         """

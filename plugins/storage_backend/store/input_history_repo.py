@@ -27,7 +27,7 @@ def _normalized(item):
     return _entry(str(item))
 
 
-def merge_history(cache, text, paths=None, limit=50, *, session_refs=None):
+def merge_history(cache, text, paths=None, limit=100, *, session_refs=None):
     """与仓储共用相邻去重键。引用身份不同的同名会话不能合并。"""
     item = _entry(text or "", paths, session_refs)
     if (not item["text"] and not paths) or (cache and _normalized(cache[0]) == item):
@@ -50,7 +50,7 @@ class InputHistoryRepository:
     """用户输入历史数据仓储"""
 
     TABLE_NAME = "input_history"
-    MAX_COUNT = 50
+    MAX_COUNT = 100
 
     def __init__(self, db_manager):
         self._db = db_manager
@@ -115,7 +115,7 @@ class InputHistoryRepository:
             return result[0]
         return None
 
-    def get_all(self, limit: int = 50) -> Optional[List[dict]]:
+    def get_all(self, limit: int = 100) -> Optional[List[dict]]:
         """获取最近的输入历史（最新在前）
 
         Returns:
