@@ -1907,8 +1907,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         # 当前展开是否由程序自动触发（diff/撤销/网页等）：内容页签全关时自动收起
         self._wb_auto_expanded_by_scope: Dict[str, bool] = {}
         # 左侧边栏折叠意图按会话独立（scope=session_id 回退 window_id）：
-        # 无记录默认展开；启动首会话从 ui_sidebar_collapsed 恢复
+        # 无记录继承最近一次人工开关状态；启动首会话从 ui_sidebar_collapsed 恢复
         self._sidebar_collapsed_by_scope: Dict[str, bool] = {}
+        # 最近一次用户手动开关/拖拽落定的侧栏终态：新建会话 scope 无记录时
+        # 继承它，不因新会话没有记录而被强制展开（挤压/让位等程序折叠不写）
+        self._last_manual_sidebar_collapsed: Optional[bool] = None
         self._wb_width_memory: int = 0
         # 侧栏重开时工作台临时让出的宽度（对齐 codefox workPanelYieldedWidth）
         self._wb_yielded_width: Optional[int] = None
@@ -2902,11 +2905,26 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         return self._wb_visible_by_scope.setdefault(scope, False) if scope else False
 
     def _sidebar_collapsed_for_scope(self, scope: str) -> bool:
-        """左侧边栏默认展开，启动首会话的偏好由 _bind_session 写入。"""
-        return self._sidebar_collapsed_by_scope.setdefault(scope, False) if scope else False
+        """左侧边栏折叠意图按会话记忆；无记录继承最近一次人工开关状态。
+
+        启动首会话的持久化偏好由 _bind_session 写入；之后新建会话没有自己的
+        记录时沿用用户最后一次手动开关/拖拽落定的终态（缺省回退持久化偏好，
+        默认展开），不再硬编码展开。
+        """
+        if not scope:
+            return False
+        if scope not in self._sidebar_collapsed_by_scope:
+            collapsed = self._last_manual_sidebar_collapsed
+            if collapsed is None:
+                collapsed = bool(base_settings().ui_sidebar_collapsed.value)
+                if (state := getattr(self, "_desktop_state", None)) is not None:
+                    collapsed = state.sidebar_collapsed(collapsed)
+            self._sidebar_collapsed_by_scope[scope] = bool(collapsed)
+        return self._sidebar_collapsed_by_scope[scope]
 
     def _remember_sidebar_collapsed(self, collapsed: bool) -> None:
         """记录当前会话的用户侧栏折叠意图（挤压自动折叠/程序让位不写）。"""
+        self._last_manual_sidebar_collapsed = bool(collapsed)
         scope = self._wb_scope_key()
         if scope:
             self._sidebar_collapsed_by_scope[scope] = bool(collapsed)

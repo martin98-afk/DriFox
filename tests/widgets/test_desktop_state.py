@@ -402,3 +402,29 @@ def test_stop_desktop_state_allows_duplicate_or_partial_teardown(desktop, qtbot,
     assert storage == {}
     qtbot.waitUntil(lambda: sip.isdeleted(state))
     state.stop()
+
+
+def test_new_session_scope_inherits_manual_sidebar_state(desktop, monkeypatch):
+    """新建会话（无记录的 scope）保持人工侧栏开关状态，不强制展开。"""
+    _, launch = desktop
+    window = launch()
+    assert window._last_manual_sidebar_collapsed is None
+    monkeypatch.setattr(window, "_wb_scope_key", lambda: "old")
+    window._remember_sidebar_collapsed(True)
+    assert window._sidebar_collapsed_for_scope("fresh") is True
+    window._remember_sidebar_collapsed(False)
+    assert window._sidebar_collapsed_for_scope("fresh2") is False
+    # 已有记录的会话仍按自己的记忆，不被后续全局人工状态覆盖
+    assert window._sidebar_collapsed_for_scope("fresh") is True
+
+
+def test_new_session_scope_falls_back_to_saved_sidebar_preference(desktop, monkeypatch):
+    """首次手动开关前的新会话沿用持久化偏好，默认展开。"""
+    from plugins.qt_frontend.widgets import tab_manager_window
+
+    _, launch = desktop
+    window = launch()
+    cfg = tab_manager_window.base_settings()
+    monkeypatch.setattr(cfg.ui_sidebar_collapsed, "value", True)
+    assert window._last_manual_sidebar_collapsed is None
+    assert window._sidebar_collapsed_for_scope("never-seen") is True

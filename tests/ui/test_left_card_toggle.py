@@ -718,3 +718,38 @@ def test_compact_sidebar_plugin_interactions(ui_app, qtbot, monkeypatch, operati
         if panel._collapsed != initial:
             panel._toggle_sidebar()
         qtbot.waitUntil(lambda: not panel._animating)
+
+
+@pytest.mark.ui
+def test_new_session_keeps_manual_collapsed_sidebar(ui_app, qtbot, monkeypatch):
+    """手动收起侧栏后切到无记录的新会话，不得被强制展开。"""
+    from plugins.qt_frontend.utils.design_tokens import Animations
+    from plugins.qt_frontend.widgets import tab_panel as tab_panel_module
+    from tests.ui.test_history_first_paint import _make_messages, _seed_history
+
+    tm, chat = ui_app["tm"], ui_app["chat_window"]
+    qtbot.waitUntil(lambda: not chat._initialization_in_progress, timeout=30000)
+    monkeypatch.setattr(Animations, "motion_enabled", lambda: False)
+    cfg = tab_panel_module.base_settings()
+    saved_pref = cfg.ui_sidebar_collapsed.value
+    previous = tm._current_view_session_id()
+    panel = tm._tab_panel
+    manual, fresh = [_seed_history(chat, _make_messages(1, False), f"manual-sidebar-{n}") for n in range(2)]
+    try:
+        assert tm._bind_session(manual) is chat
+        qtbot.wait(80)
+        if panel._collapsed:
+            panel._toggle_sidebar()  # 先展开，构造「手动操作」前态
+            qtbot.wait(80)
+        panel._toggle_sidebar()  # 手动收起侧栏
+        qtbot.waitUntil(lambda: not panel._animating)
+        assert panel._collapsed and tm._last_manual_sidebar_collapsed is True
+        assert fresh not in tm._sidebar_collapsed_by_scope
+        assert tm._bind_session(fresh) is chat
+        qtbot.wait(120)
+        assert panel._collapsed, "新会话 scope 无记录时不得强制展开人工收起的侧栏"
+        assert tm._sidebar_collapsed_by_scope[fresh] is True
+    finally:
+        cfg.ui_sidebar_collapsed.value = saved_pref
+        if previous:
+            tm._bind_session(previous)
