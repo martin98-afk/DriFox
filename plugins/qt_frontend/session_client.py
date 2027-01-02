@@ -284,9 +284,9 @@ class SessionClient(QObject):
     set_session_model = partialmethod(_send, "set_session_model")
     bind_ui_session = partialmethod(_send, "select")
 
-    def bind_ui_session_async(self, sid, session, settled):
+    def bind_ui_session_async(self, sid, session, settled, **options):
         self.__dict__.pop("_activation_projection", None)
-        return self._transport.command(self._key, "submit_select_session", settled, sid, session)
+        return self._transport.command(self._key, "submit_select_session", settled, sid, session, **options)
 
     ensure_session_runner = partialmethod(_send, "ensure_runner")
     reload_global_hooks = partialmethod(_send, "reload_hooks")
@@ -406,6 +406,12 @@ class SessionClient(QObject):
                 self._team_view = (sid, snapshot)
             settled(snapshot, error)
         return self._transport.command(self._key, "query_team_view", save, sid)
+
+    def sync_startup_workdir_async(self, project, sid, hint, settled):
+        return self._transport.command(self._key, "submit_startup_workdir", settled, project, sid, hint)
+
+    def query_session_todos(self, sid, settled):
+        return self._transport.command(self._key, "query_session_todos", settled, sid)
 
     def query_workspace_team_scope(self, sid, settled):
         return self._transport.command(self._key, "query_workspace_team_scope", settled, sid)

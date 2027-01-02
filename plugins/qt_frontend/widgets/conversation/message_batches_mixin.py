@@ -2532,17 +2532,18 @@ class MessageBatchMixin(ConversationHost):
         if self.__dict__.get("_message_search_query") or (bar is not None and not bar.isHidden()):
             self._close_message_search()
 
-    def _park_or_cache_current_session_cards(self, *, previous_session=None) -> bool:
+    def _park_or_cache_current_session_cards(self, *, previous_session=None, running_hint=None, known_ids=None) -> bool:
         """离开当前会话前调用：可驻留（运行中 / 保留期）则保留卡片树，否则走原销毁链。"""
         # 新建、分支和切换都在驻留前清除高亮，避免旧查询跟随缓存卡片回来。
         self._reset_search_on_session_leave()
         try:
-            if self._keep_previous_session_tab():
+            if (self._keep_previous_session_tab() if running_hint is None and known_ids is None else
+                    self._keep_previous_session_tab(running_hint=running_hint, known_ids=known_ids)):
                 return True
         except Exception:  # noqa: BLE001 - 驻留失败退回原销毁链
             logger.exception("[KeptSession] 驻留当前会话卡片失败，退回销毁链")
-        if previous_session is not None:
-            self._cache_current_session_cards(previous_session=previous_session)
+        if previous_session is not None or known_ids is not None:
+            self._cache_current_session_cards(previous_session=previous_session, known_ids=known_ids)
         else:
             self._cache_current_session_cards()
         return False
@@ -3139,9 +3140,13 @@ class MessageBatchMixin(ConversationHost):
                 return cached
             self._welcome_card_cache.pop(self._window_id, None)
 
-        agent = self.backend.get_agent(self._current_agent)
-        agent_name = agent.name if agent else ""
-        agent_desc = agent.description if agent else ""
+        scope = self.__dict__.get("_new_session_context")
+        if scope and scope[0] == self._current_session_id and scope[1]["agent"] == self._current_agent:
+            agent_name, agent_desc = self._current_agent, scope[1]["agent_description"]
+        else:
+            agent = self.backend.get_agent(self._current_agent)
+            agent_name = agent.name if agent else ""
+            agent_desc = agent.description if agent else ""
 
         welcome_card = create_welcome_card(
             self,

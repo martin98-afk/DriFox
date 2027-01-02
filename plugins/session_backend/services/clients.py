@@ -221,6 +221,82 @@ def _activation_workspace(backend, record, hint, *, previous_temp=False):
     return str(directory), "", True
 
 
+def _prepare_new_session_scope(backend, sid, setup):
+    from pathlib import Path
+
+    from ..dependencies import base_paths
+
+    project, temporary = setup["project"], bool(setup.get("temporary"))
+    session = backend.get_current_session()
+    if session is None or session.session_id != sid:
+        raise LookupError("新会话已切换")
+    resources, memory = backend.tool_resources, backend.memory_manager
+    if resources is None:
+        raise RuntimeError("工作目录服务未就绪")
+    if temporary:
+        workdir = str((Path(base_paths.get_app_data_dir()) / "tmp-sessions" / backend._window_id).resolve())
+        Path(workdir).mkdir(parents=True, exist_ok=True)
+        roots = [workdir]
+    else:
+        workdir, _, persist = _activation_workspace(backend, {"project": project}, setup.get("workdir_hint"), previous_temp=True)
+        if persist and memory:
+            memory.set_working_directory(project, workdir)
+        roots = [workdir, *(memory.additional_workspaces(project, workdir) if memory else ())]
+    session.is_temp = temporary
+    if model := setup.get("model"):
+        set_session_model(backend, sid, model["config_id"], model["model_name"], model["provider_name"])
+    backend._current_project = project
+    resources.set_current_project(project)
+    resources.set_workdir(workdir)
+    return {"project": project, "workdir": workdir, "temporary": temporary, "workspace_roots": roots}
+
+
+def _sync_startup_workdir(backend, project, sid, hint):
+    """启动请求只写当前会话/项目，目录检查和存储访问均在执行进程。"""
+    from pathlib import Path
+
+    from ..dependencies import base_paths, base_settings, git_worktree
+
+    if (backend.current_project or "默认项目") != project or (backend._ui_session_id and backend._ui_session_id != sid):
+        return None
+    resources = backend.tool_resources
+    if resources is None:
+        return None
+    # 首窗可先建镜像、后挂 runner；此期间 SessionManager 的选择仍是权威。
+    session = backend.get_current_session()
+    selected = backend._ui_session_id or getattr(session, "session_id", "")
+    if str(selected or "") != sid or (session is not None and session.is_temp):
+        return None
+    memory = backend.memory_manager
+    workdir = str(hint or (memory.get_working_directory(project) if memory else "") or "")
+    base = Path(base_paths.get_default_workspaces_dir(str(base_settings().default_workspaces_dir.value or "")))
+    persist = False
+    if workdir:
+        recovered = git_worktree.GitWorktreeDetector.resolve_workdir_or_main(workdir)
+        if recovered and recovered != workdir:
+            workdir, persist = str(recovered), True
+        elif not recovered:
+            directory = Path(workdir).expanduser().absolute()
+            roots = (base, Path(base_paths.get_default_workspaces_dir("")))
+            if any(root in directory.parents or root == directory for root in roots):
+                directory.mkdir(exist_ok=True, parents=True)
+    else:
+        directory = base / project
+        if not project or project in (".", "..") or directory.parent != base or directory.resolve().parent != base.resolve():
+            raise ValueError("无效的项目目录")
+        directory.mkdir(exist_ok=True, parents=True)
+        workdir, persist = str(directory), True
+    if persist and memory:
+        memory.set_working_directory(project, workdir)
+    previous = resources.get_workdir()
+    resources.set_workdir(workdir)
+    return {
+        "workdir": workdir,
+        "changed": previous != resources.get_workdir(),
+        "workspace_roots": [workdir, *(memory.additional_workspaces(project, workdir) if memory else ())],
+    }
+
+
 class Client:
     """只为绑定的会话保留订阅。无活动接收者时，模型由已保存的选择解析。"""
 
@@ -510,12 +586,12 @@ class Client:
                 supplied = kwargs.get("permission_snapshot")
                 # 普通会话也要恢复用户权限；旧团队记录的正文可能尚未带 team metadata。
                 team_context = bool(target_team or previous_team or (isinstance(supplied, dict) and supplied.get("agent")))
-                previous_agent = None
+                previous_agent = backend._ui_agent
                 previous_permissions = None
                 active_agent = None
                 team_manager = None
                 if team_context:
-                    from ..dependencies import teams, base_settings
+                    from ..dependencies import teams
 
                     team_manager = teams()
                     if target_team:
@@ -527,13 +603,6 @@ class Client:
                         if not role or not backend.get_agent(role):
                             return {"status": "incompatible", "navigation": navigation}
                         active_agent = role
-                    else:
-                        active_agent = base_settings().llm_primary_agent.value or "build"
-                        if not backend.get_agent(active_agent):
-                            agents = backend.get_primary_agents()
-                            if not agents:
-                                return {"status": "incompatible", "navigation": navigation}
-                            active_agent = agents[0].name
                     controller = backend.tool_permission_controller
                     if controller is None:
                         return {"status": "incompatible", "navigation": navigation}
@@ -620,6 +689,12 @@ class Client:
             if activation:
                 from loguru import logger
 
+                from ..dependencies import base_settings
+
+                if not target_team:
+                    active_agent = base_settings().llm_primary_agent.value or "build"
+                    if not backend.get_agent(active_agent) and (agents := backend.get_primary_agents()):
+                        active_agent = agents[0].name
                 try:
                     # 旧后台 run 自己持有显式会话/工作目录，不随着前台 executor 切换。
                     backend._current_project = project
@@ -635,9 +710,10 @@ class Client:
                                 raise RuntimeError("成员角色权限未就绪")
                         else:
                             controller.restore_user()
+                    if active_agent and backend._ui_agent != active_agent:
                         backend.switch_agent(active_agent)
-                        if target_team:
-                            backend.ensure_team_start(sid)
+                    if target_team:
+                        backend.ensure_team_start(sid)
                     if persist_workdir and not target_worktree and backend.memory_manager:
                         backend.memory_manager.set_working_directory(project, target_workdir)
                 except Exception:
@@ -652,6 +728,7 @@ class Client:
                         backend.bind_ui_session(expected, previous_session)
                         if team_context:
                             controller.restore_snapshot(previous_permissions)
+                        if previous_agent and backend._ui_agent != previous_agent:
                             backend.switch_agent(previous_agent)
                         return {"status": "rolled_back", "navigation": navigation}
                     except Exception:
@@ -716,6 +793,7 @@ class Client:
                         if backend.memory_manager and not target_worktree and not temporary else [])],
                     "team_context": {"identity": target_team, "agent": active_agent, "title": title,
                                      "permissions": controller.snapshot()} if team_context else None,
+                    "ordinary_agent": active_agent if not target_team else None,
                     "previous_saved": previous_saved,
                     "previous_running": bool(old_running and backend._is_session_pinned(expected)),
                     "previous_worker_messages": old_worker.get("messages") if old_worker else None,
@@ -736,11 +814,37 @@ class Client:
             return self.initialize(*args, **kwargs)
         if name == "set_session_model":
             return set_session_model(backend, *args, **kwargs)
+        if name == "sync_startup_workdir":
+            return _sync_startup_workdir(backend, *args)
         if name == "select":
             # 旁听时只保留 set_current_session 已建立的订阅，不能再 attach_runner 抢走后台队列。
             if args and self._background_runner(args[0]) is not None:
                 return True
-            return backend.bind_ui_session(*args, **kwargs) is not None
+            setup = kwargs.pop("new_session_setup", None)
+            scope = None
+            if setup and "project" in setup:
+                scope = _prepare_new_session_scope(backend, args[0], setup)
+            runner = backend.bind_ui_session(*args, **kwargs)
+            if setup is None:
+                return runner is not None
+            sid = args[0]
+            agent = setup["default_agent"]
+            if not backend.get_agent(agent) and (agents := backend.get_primary_agents()):
+                agent = agents[0].name
+            backend.set_session_context(sid)
+            if backend._ui_agent != agent:
+                backend.switch_agent(agent)
+            backend.set_current_agent(agent)
+            ids = self.state("session_ids")
+            if setup.get("release_history") and backend.history_manager:
+                backend.history_manager.release_messages_except(set(ids))
+            result = {"agent": agent, "session_ids": ids, "old_pinned": backend._is_session_pinned(setup["previous_sid"])}
+            if scope is not None:
+                if current := backend.get_current_session(sid):
+                    backend.trigger_session_start_hook(current)
+                record = backend.get_agent(agent)
+                result.update(scope, agent_description=record.description if record else "")
+            return result
         if name == "ensure_runner":
             return backend.ensure_session_runner(*args, **kwargs) is not None
         if name == "set_project":
@@ -814,6 +918,7 @@ class Client:
             "selected": selected,
             "engine": self.state("engine"),
             "owns": backend.owns_session(sid),
+            "pinned": backend._is_session_pinned(sid),
             "archiving": bool(history and history.is_archiving(sid)),
             "run": {k: status[k] for k in ("seq", "running", "queued", "request_id") if k in status},
         }
@@ -871,6 +976,12 @@ class Client:
                     from_api=True,
                 )
             return True, _READS["get_context_usage_snapshot"](backend, session, *rest, **kwargs)
+        if name == "session_todos":
+            sid, = args
+            resources = backend.tool_resources
+            if not sid or sid != backend._ui_session_id or resources is None:
+                return []
+            return resources.window_state_get(f"todo:{sid}", []) or []
         if name == "workspace_team_scope":
             from ..dependencies import teams
 

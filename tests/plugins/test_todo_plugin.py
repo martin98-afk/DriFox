@@ -186,3 +186,24 @@ def test_project_current_reads_window_state_per_session(monkeypatch):
     host._current_assistant_card = card2
     bridge.project_current("win-1", "s1")
     assert card2.ensured == []
+
+
+def test_async_todo_projection_deduplicates_and_rejects_late_reply(monkeypatch):
+    mod = _load_bridge()
+    host = _FakeHost("win-1", "s1")
+    host._current_assistant_card = card = _FakeCard()
+    pending = []
+    host.backend = SimpleNamespace(query_session_todos=lambda sid, done: pending.append((sid, done)))
+    monkeypatch.setattr(mod, "_find_host", lambda wid: host)
+    bridge = mod.TodoBridge()
+    bridge.project_current("win-1", "s1")
+    bridge.project_current("win-1", "s1")
+    assert [sid for sid, _ in pending] == ["s1"]
+    assert not card.ensured
+    host._current_session_id = "s2"
+    host._current_assistant_card = other = _FakeCard()
+    pending[0][1](_todos("old"), None)
+    assert not other.ensured
+    bridge.project_current("win-1", "s2")
+    pending[1][1](_todos("current"), None)
+    assert other.panels["todo"].updated[-1] == _todos("current")

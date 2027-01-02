@@ -58,6 +58,31 @@ class BottomToolbarModule(UIModule):
             edit.insertFromMimeData(mime)
         edit.setFocus()
 
+    @staticmethod
+    def _choose_attachment_folder(host) -> None:
+        from PyQt5.QtCore import QDir, QMimeData, QUrl
+        from PyQt5.QtWidgets import QFileDialog
+
+        draft = host._input_draft_key()
+        path = QFileDialog.getExistingDirectory(host, "添加文件夹")
+        if host._input_draft_key() != draft:
+            return
+        if not path:
+            return
+        edit = host.input_area
+        existing = {QDir.toNativeSeparators(p) for p in host._attachments}
+        native = QDir.toNativeSeparators(path)
+        if native in existing:
+            return
+        urls = [QUrl.fromLocalFile(native)]
+        cursor = edit.textCursor()
+        cursor.setPosition(cursor.selectionEnd())
+        edit.setTextCursor(cursor)
+        mime = QMimeData()
+        mime.setUrls(urls)
+        edit.insertFromMimeData(mime)
+        edit.setFocus()
+
     def build(self, host) -> None:
         from PyQt5.QtCore import Qt
         from PyQt5.QtGui import QColor
@@ -214,6 +239,10 @@ class BottomToolbarModule(UIModule):
         # 固定入口不加入插件重建列表，热重载后仍可使用。
         host.attachment_btn = AttachmentButton(host._toolbar_capsule)
         host.attachment_btn.clicked.connect(lambda: self._choose_attachments(host))
+        host.attachment_btn.setContextMenuPolicy(Qt.CustomContextMenu)
+        host.attachment_btn.customContextMenuRequested.connect(
+            lambda: self._choose_attachment_folder(host)
+        )
         capsule_layout.addWidget(host.attachment_btn)
 
         # 新建对话从侧栏进入。旧的宿主属性保留空值。

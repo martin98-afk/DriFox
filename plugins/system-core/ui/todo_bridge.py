@@ -153,12 +153,14 @@ class TodoBridge(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._active = True
+        self._pending_reads = {}
         # (window_id, session_id) -> weakref(card)
         self._buckets: Dict[Tuple[str, str], Any] = {}
 
     def stop(self) -> None:
         self._active = False
         self._buckets.clear()
+        self._pending_reads.clear()
 
     # ── 事件入口 ──
 
@@ -174,6 +176,7 @@ class TodoBridge(QObject):
         sid = str(event.get("session_id") or getattr(host, "_current_session_id", "") or "")
         if not sid:
             return
+        self._pending_reads.pop((id(host), sid), None)
         if not todos:
             removed = self._detach(host, sid)
             if _alive(card) and card is not removed:
@@ -199,10 +202,7 @@ class TodoBridge(QObject):
             return
         if latest_card(host) is not card:
             return
-        todos = read_todos(host, sid)
-        if not todos:
-            return
-        project_todos(host, sid, card, todos, self._buckets)
+        self._project_todos_for_session(host, sid)
 
     def on_session_bound(self, event: dict) -> None:
         """切会话：延后一拍（等同步的会话重建/驻留恢复落地）再按新会话投影"""
@@ -223,13 +223,33 @@ class TodoBridge(QObject):
         sid = str(session_id or current)
         if not sid or (current and sid != current):
             return
-        todos = read_todos(host, sid)
-        if not todos:
+        self._project_todos_for_session(host, sid)
+
+    def _project_todos_for_session(self, host, sid):
+        if latest_card(host) is None:
             return
-        card = latest_card(host)
-        if card is None:
+        query = getattr(getattr(host, "backend", None), "query_session_todos", None)
+        if not callable(query):
+            if todos := read_todos(host, sid):
+                project_todos(host, sid, latest_card(host), todos, self._buckets)
             return
-        project_todos(host, sid, card, todos, self._buckets)
+        key = (id(host), sid)
+        if key in self._pending_reads:
+            return
+        request = self._pending_reads[key] = object()
+
+        def settled(todos, error):
+            if self._pending_reads.get(key) is not request:
+                return
+            self._pending_reads.pop(key)
+            if (self._active and error is None and todos and _alive(host)
+                    and str(getattr(host, "_current_session_id", "") or "") == sid):
+                project_todos(host, sid, latest_card(host), todos, self._buckets)
+
+        try:
+            query(sid, settled)
+        except Exception:
+            self._pending_reads.pop(key, None)
 
     # ── 内部 ──
 

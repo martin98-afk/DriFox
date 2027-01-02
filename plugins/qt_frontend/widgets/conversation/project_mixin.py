@@ -666,6 +666,13 @@ class ProjectMixin(ConversationHost):
 
     def _on_project_selected(self, project: str):
         """切换到选中的项目"""
+        # 团队共享项目保持原广播协议，普通项目选择复用异步导航。
+        if (not self.__dict__.get("_team_run_id") and not self.__dict__.get("_team_agent_name")
+                and callable(getattr(self.backend, "bind_ui_session_async", None))):
+            tm = TabManagerWindow.get_instance()
+            if tm is not None and tm.get_current_window() is self:
+                self._collapse_project_selector_panel()
+                return tm.enter_new_chat(project=project, interactive=True)
         # 切项目 = 普通项目会话：先退出临时态（对齐 _select_welcome_project），
         # 否则新建会话继承临时态，项目抽屉仍显示「临时会话」。
         if getattr(self, "_is_temp_scope", False):
@@ -1631,6 +1638,58 @@ class ProjectMixin(ConversationHost):
         logger.info(f"[MainWidget] 工作目录已失效，回落到主仓库: project={project} {workdir} → {recovered}")
         return recovered
 
+    def _sync_startup_working_directory(self):
+        """启动时只提交执行端工作，不阻塞 Qt；旧回执不能覆盖切换后的视图。"""
+        if self.__dict__.get("_is_destroyed") or self.__dict__.get("_is_temp_scope"):
+            return
+        if self.__dict__.get("_history_activation_pending"):
+            return  # 会话激活回执自带目录。
+        submit = getattr(self.backend, "sync_startup_workdir_async", None)
+        if not callable(submit):
+            return self._sync_working_directory()
+        from weakref import ref
+
+        project = self._current_project or "默认项目"
+        sid = str(self.__dict__.get("_current_session_id") or "")
+        hint = self._current_workdir.get(project)
+        if hint and self.__dict__.get("_last_synced_wd_key") == (project, hint):
+            return
+        key = (project, sid, hint)
+        current = self.__dict__.get("_startup_workdir_pending")
+        if current is not None and current[0] == key:
+            return
+        ticket = (key, object())
+        self._startup_workdir_pending = ticket
+        owner = ref(self)
+
+        def settled(receipt, error):
+            view = owner()
+            if view is None or view.__dict__.get("_startup_workdir_pending") is not ticket:
+                return
+            view._startup_workdir_pending = None
+            if error is not None:
+                logger.warning(f"启动工作目录同步失败: {error}")
+                return
+            if (not receipt or view.__dict__.get("_is_destroyed") or view.__dict__.get("_is_temp_scope")
+                    or view.__dict__.get("_history_activation_pending")
+                    or (view._current_project or "默认项目") != project
+                    or str(view.__dict__.get("_current_session_id") or "") != sid
+                    or view._current_workdir.get(project) != hint):
+                return
+            workdir = receipt["workdir"]
+            view._current_workdir[project] = workdir
+            view._last_synced_wd_key = (project, workdir)
+            if receipt["changed"]:
+                view._rerender_welcome_card()
+            view._update_branch(workspace_roots=receipt["workspace_roots"])
+            view._push_workbench_project(project, workdir)
+            view._publish_project_changed(project, workdir)
+
+        try:
+            submit(project, sid, hint, settled)
+        except Exception as exc:
+            settled(None, exc)
+
     def _sync_working_directory(self):
         """切换项目时自动加载并同步工作目录
 
@@ -1639,6 +1698,7 @@ class ProjectMixin(ConversationHost):
         """
         if getattr(self, "_is_destroyed", False):
             return
+        self._startup_workdir_pending = None
         if not self.backend or not self.backend.tool_resources:
             return
         project = self._current_project

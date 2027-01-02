@@ -229,6 +229,17 @@ class _Port:
 class _EngineView(_Port):
     project_workdir = _Port("workdirs")
 
+    def schedule_subagent_cleanup_async(self, days):
+        def settled(reply):
+            try:
+                reply.result()
+            except Exception:
+                from loguru import logger
+
+                logger.exception("后台子智能体日志清理提交失败")
+
+        submit(gateway, settled, "store", "schedule_subagent_cleanup", (days,), {})
+
     @property
     def history(self):
         return history()

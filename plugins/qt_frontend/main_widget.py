@@ -872,7 +872,7 @@ class OpenAIChatToolWindow(
         # T7 的 tool_resources_ready 信号兜底保留（双通道，showEvent 处连接）。
         q.register(
             "resync_workdir_after_executor",
-            lambda: self._safe_timer_call(self._sync_working_directory),
+            lambda: self._safe_timer_call(self._sync_startup_working_directory),
             priority="critical",
             delay_ms=0,
         )
@@ -1876,7 +1876,7 @@ class OpenAIChatToolWindow(
             # 批4 N1：早同步（executor 未就绪时判空空转，真正同步由 N21 承担）
             q.register(
                 "sync_working_directory",
-                lambda: self._safe_timer_call(self._sync_working_directory),
+                lambda: self._safe_timer_call(self._sync_startup_working_directory),
                 priority="critical",
                 delay_ms=0,
             )
@@ -1952,7 +1952,7 @@ class OpenAIChatToolWindow(
         循环，让创建批收尾（set_llm_config_getter 等后续装配）先行完成。
         receiver=self，窗口销毁时 Qt 自动断开连接。
         """
-        QTimer.singleShot(0, lambda: self._safe_timer_call(self._sync_working_directory))
+        QTimer.singleShot(0, lambda: self._safe_timer_call(self._sync_startup_working_directory))
 
     def _open_initial_session(self):
         window = TabManagerWindow.get_instance()
@@ -2064,7 +2064,10 @@ class OpenAIChatToolWindow(
         try:
             store = self.backend.session_store if self.backend else None
             if store:
-                # 由存储插件决定线程模型，保留仅提供同步接口的插件。
+                if callable(submit_cleanup := getattr(store, "schedule_subagent_cleanup_async", None)):
+                    submit_cleanup(14)
+                    return
+                # 本地存储插件仍自行决定线程模型。
                 schedule = getattr(store, "schedule_subagent_cleanup", None)
                 if callable(schedule):
                     schedule(14)
@@ -3878,9 +3881,12 @@ class OpenAIChatToolWindow(
         #    与 backend._build_worktree_context 修复模式一致：未设置 → 空串。
         from loguru import logger
 
+        scope = self.__dict__.get("_new_session_context")
         workdir = ""
+        if scope and scope[0] == self._current_session_id and scope[1]["project"] == self._current_project:
+            workdir = self.__dict__.get("_projected_temp_workdir", "") if scope[1]["temporary"] else self._current_workdir.get(self._current_project, "")
         try:
-            if self.backend and self.backend.tool_resources:
+            if not workdir and self.backend and self.backend.tool_resources:
                 workdir = self.backend.tool_resources.get_workdir() or ""
         except Exception as e:
             logger.warning(f"[_build_ui_context] get_workdir failed: {e}")

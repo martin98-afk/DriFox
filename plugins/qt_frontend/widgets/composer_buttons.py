@@ -157,7 +157,7 @@ class AttachmentButton(ComposerButton):
     def __init__(self, parent):
         super().__init__(parent)
         self.setAccessibleName("添加附件")
-        self.setToolTip("添加附件（可多选，也可以把文件拖到对话窗口）")
+        self.setToolTip("添加附件（左键选文件，右键选文件夹；也可以把文件拖到对话窗口）")
 
     def _draw_content(self, painter, hover):
         ink = qcolor_from_token(Colors.TEXT_ACCENT if hover > 0.5 else Colors.TEXT_SECONDARY)

@@ -195,6 +195,7 @@ class HistorySessionMixin(ConversationHost):
         project_switch: bool = False,
         *,
         interactive: bool = False,
+        target_scope: tuple[str, bool] | None = None,
     ):
         """新建会话
 
@@ -239,7 +240,7 @@ class HistorySessionMixin(ConversationHost):
         if activation := self.__dict__.get("_history_activation_pending"):
             activation["next"] = lambda: self._create_new_session(
                 close_history, force_in_place, defer_session_start_hook, keep_worktree, handoff, project_switch,
-                interactive=interactive,
+                interactive=interactive, target_scope=target_scope,
             )
             return
         if close_history:
@@ -272,7 +273,15 @@ class HistorySessionMixin(ConversationHost):
         # 事件照常进统一服务（活动条可选回切）；这里只复位窗口级流式展示状态。
         # 清空历史后窗口缓存可能为空。按 stop_streaming 实际作用的后端绑定判断，避免误停重发的轮次。
         previous_sid = getattr(self.backend, "selected_session_id", None) or self._current_session_id
-        if previous_sid and self._session_is_running(previous_sid):
+        async_create = getattr(self.backend, "create_session_async", None) if interactive else None
+        async_bind = getattr(self.backend, "bind_ui_session_async", None) if interactive else None
+        async_new = callable(async_create) and callable(async_bind) and not defer_session_start_hook and not handoff
+        if async_new and previous_sid:
+            # 显示态随服务事件更新；未知时不主动停止一个可能正运行的后端轮次。
+            running = self.backend.display_state(previous_sid).get("pinned", self._is_streaming)
+        else:
+            running = bool(previous_sid and self._session_is_running(previous_sid))
+        if running:
             self._set_ai_state("idle")
             try:
                 self._dismiss_pending_overlay_cards()
@@ -318,11 +327,12 @@ class HistorySessionMixin(ConversationHost):
 
         previous_session = self.session_manager.get_current_session()
         # 临时会话不落盘：新建会话前登记到保留表，切走后历史列表仍能显示与切回
-        self._remember_temp_session(previous_session)
+        if async_new and target_scope is not None:
+            self._remember_temp_session(previous_session, running_hint=running)
+        else:
+            self._remember_temp_session(previous_session)
         had_messages = bool(previous_session and previous_session.messages)
-        create_async = getattr(self.backend, "create_session_async", None) if interactive else None
-        bind_async = getattr(self.backend, "bind_ui_session_async", None) if interactive else None
-        if callable(create_async) and callable(bind_async) and not defer_session_start_hook and not handoff:
+        if async_new:
             # 两次回执共享同一导航闸门；绑定成功前，输入和卡片仍归旧会话。
             from types import SimpleNamespace
             from weakref import ref
@@ -364,18 +374,22 @@ class HistorySessionMixin(ConversationHost):
                     fail(view, error)
                     return
 
-                def selected(_bound, select_error):
+                def selected(projection, select_error):
                     if (view := live_view()) is None:
                         return
                     # select 返回的 bool 是 runner 是否就绪，并非会话 ID 是否选中。
-                    if select_error is not None or view.backend.selected_session_id != session.session_id:
+                    if (select_error is not None or not isinstance(projection, dict)
+                            or view.backend.selected_session_id != session.session_id):
                         fail(view, select_error or "执行端未选中新会话")
                         return
                     try:
-                        view._reset_cards_for_new_session(keep_home, previous_session=previous_session)
+                        view._reset_cards_for_new_session(
+                            keep_home, previous_session=previous_session, running_hint=projection["old_pinned"],
+                            known_ids=projection["session_ids"],
+                        )
                         view._finish_new_session(
                             session, keep_home, had_messages, keep_worktree, handoff, project_switch,
-                            (_t0, _t1, _t2, _time.perf_counter()), backend_bound=True,
+                            (_t0, _t1, _t2, _time.perf_counter()), binding_projection=projection,
                         )
                         host = TabManagerWindow.get_instance()
                         if host and host.get_current_window() is view and (strip := getattr(host, "_activity_strip", None)):
@@ -384,15 +398,30 @@ class HistorySessionMixin(ConversationHost):
                         finish(view)
 
                 try:
-                    view._mark_new_session_temporary(session)
-                    view._prepare_new_session_model(session, keep_worktree, handoff)
-                    bind_async(session.session_id, session, selected)
+                    setup = {
+                        "default_agent": base_settings().llm_primary_agent.value or "build",
+                        "release_history": had_messages,
+                        "previous_sid": previous_sid or "",
+                    }
+                    if target_scope is None:
+                        view._mark_new_session_temporary(session)
+                        view._prepare_new_session_model(session, keep_worktree, handoff)
+                    else:
+                        project, temporary = target_scope
+                        view._select_new_session_model()
+                        view._store_window_model_for_session(session, persist=False)
+                        setup.update(project=project or "默认项目", temporary=temporary,
+                                     workdir_hint=view._current_workdir.get(project), model=session.metadata.get("model"))
+                    async_bind(session.session_id, session, selected, new_session_setup=setup)
                 except Exception as exc:
                     if live_view() is not None:
                         fail(view, exc)
 
             try:
-                create_async(created)
+                if target_scope is None:
+                    async_create(created)
+                else:
+                    async_create(created, trigger_hook=False)
             except Exception as exc:
                 created(None, exc)
             return
@@ -420,12 +449,12 @@ class HistorySessionMixin(ConversationHost):
         self._finish_new_session(session, keep_home, had_messages, keep_worktree, handoff, project_switch,
                                  (_t0, _t1, _t2, _time.perf_counter()))
 
-    def _reset_cards_for_new_session(self, keep_home, *, previous_session=None):
+    def _reset_cards_for_new_session(self, keep_home, *, previous_session=None, running_hint=None, known_ids=None):
         if keep_home:
             # 布局里只有首页，摘下再挂回会打断狐狸动画和页签状态。
             self._reset_search_on_session_leave()
-        elif previous_session is not None:
-            self._park_or_cache_current_session_cards(previous_session=previous_session)
+        elif previous_session is not None or known_ids is not None:
+            self._park_or_cache_current_session_cards(previous_session=previous_session, running_hint=running_hint, known_ids=known_ids)
         else:
             self._park_or_cache_current_session_cards()
         # 清空批量渲染索引，避免虚拟滚动定时器触发时遍历到已移出布局的旧卡片产生虚假警告
@@ -455,16 +484,19 @@ class HistorySessionMixin(ConversationHost):
         self._store_window_model_for_session(session)
 
     def _finish_new_session(
-        self, session, keep_home, had_messages, keep_worktree, handoff, project_switch, timing, *, backend_bound=False,
+        self, session, keep_home, had_messages, keep_worktree, handoff, project_switch, timing, *, binding_projection=None,
     ):
         import time as _time
 
         _t0, _t1, _t2, _t3 = timing
+        backend_bound = binding_projection is not None
         if not backend_bound:
             self._mark_new_session_temporary(session)
         # 💡 内存优化：释放旧会话在 HistoryManager 中的消息数据（可被 SQLite 恢复）
         # 在 create_session 之后执行，确保 _evict_if_needed 已淘汰旧会话
         self._current_session_id = session.session_id
+        if binding_projection and "workdir" in binding_projection:
+            self._apply_new_session_scope(session, binding_projection)
         self._interject_withdrawn_texts = set()
         # 团队会话化：新建会话 = 普通对话（团队投影/角色/权限在绑定引擎后恢复）
         # 输入框草稿按会话隔离：新会话无草稿则清空，已有草稿则恢复
@@ -483,14 +515,17 @@ class HistorySessionMixin(ConversationHost):
         except Exception as exc:  # noqa: BLE001 - 保持同步入口的原有降级行为
             logger.warning(f"[UnifiedSession] 新建会话绑定 UI 失败: {exc}")
         # 普通会话：清团队投影并恢复用户权限/默认智能体（引擎已绑定）
-        self._restore_normal_session_context()
+        if backend_bound:
+            self._restore_normal_session_context(projected_agent=binding_projection["agent"])
+        else:
+            self._restore_normal_session_context()
         # 新会话无工作树关联：显式回主仓库。否则会继承上一会话的 cwd
         # （session scope 只改窗口缓存 + executor），新会话直接落在别人的
         # 独立工作树里。不在工作树中时本调用零开销直接返回。
         # 交接自动新建（keep_worktree）例外：上下文交接是同一任务延续，
         # 必须留在原子工作树，否则交接会话跑到主树。
         _wt_svc = self._worktree_service()
-        if _wt_svc is not None and not keep_worktree:
+        if _wt_svc is not None and not keep_worktree and not (binding_projection and "workdir" in binding_projection):
             _wt_svc.on_session_loaded(self, {})
         self._history_preview_messages = None
         # 首次绑定助手可能同步创建首页。按此刻的布局判断，不能把刚装上的狐狸排入销毁队列。
@@ -501,16 +536,18 @@ class HistorySessionMixin(ConversationHost):
         self.node_preview.clear_nodes()
         # 新会话无用户消息，徽章应隐藏（clear_nodes 绕过了 _update_node_preview）
         self._update_history_questions_badge()
-        self.backend.set_session_context(self._current_session_id)
+        if not backend_bound:
+            self.backend.set_session_context(self._current_session_id)
         if self._question_floating_widget:
             self._question_floating_widget.clear()
         self._question_tool_call_id = None
         if self._permission_floating_widget:
             self._permission_floating_widget.clear()
         self._pending_permission_id = None
-        self._load_agent_list()
-        if had_messages:
-            self._release_inactive_session_messages()
+        if not backend_bound:
+            self._load_agent_list()
+            if had_messages:
+                self._release_inactive_session_messages()
         _t4 = _time.perf_counter()
 
         logger.info(
@@ -536,6 +573,32 @@ class HistorySessionMixin(ConversationHost):
         self._notify_history_data_changed(broadcast=had_messages or project_switch)
         if (host := TabManagerWindow.get_instance()) and host.get_current_window() is self:
             host._activate_new_session(self)
+
+    def _apply_new_session_scope(self, session, projection):
+        from .project_mixin import _refresh_project_icon
+
+        previous = self._current_project
+        project, workdir, temporary = projection["project"], projection["workdir"], projection["temporary"]
+        self._new_session_context = (session.session_id, projection)
+        self._current_project = project
+        if not temporary:
+            self._current_workdir[project] = workdir
+        elif not self.__dict__.get("_is_temp_scope"):
+            self._write_temp_owner(str(self._window_id))
+        self._apply_temp_scope_projection(temporary, workdir)
+        self._last_synced_wd_key = (project, workdir)
+        self._project_label.setText(project)
+        self._invalidate_welcome_card()
+        self._update_branch(workspace_roots=projection["workspace_roots"])
+        self._push_workbench_project(project, workdir)
+        self._publish_project_changed(project, workdir)
+        if project != previous:
+            from ...dependencies import base_state
+
+            base_state.set("current_project", project)
+            if self._history_popup_card is not None:
+                self._history_popup_card.set_current_project(project)
+            _refresh_project_icon(self, project)
 
     def _release_inactive_session_messages(self):
         """释放非活跃会话在 HistoryManager 中的消息数据。
@@ -1411,7 +1474,7 @@ class HistorySessionMixin(ConversationHost):
             logger.error(f"[归档会话重命名] 失败: {e}")
             _bottom_notice(self, InfoBar.error, title="重命名失败", content=str(e), duration=3000)
 
-    def _restore_normal_session_context(self):
+    def _restore_normal_session_context(self, *, projected_agent=None):
         """普通会话上下文：清窗口团队投影，恢复用户工具权限与默认智能体（幂等）。
 
         单窗口化下 controller / _ui_agent / _current_agent 是窗口级的，团队会话的
@@ -1437,6 +1500,12 @@ class HistorySessionMixin(ConversationHost):
                 _ctrl.restore_user()
         except Exception:  # noqa: BLE001
             logger.exception("[TeamMarkers] 恢复用户工具权限失败")
+        if projected_agent is not None:
+            if self.__dict__.get("_current_agent") != projected_agent:
+                self._invalidate_welcome_card()
+            self._current_agent = projected_agent
+            self._pending_agent_switch = None
+            return
         try:
             default_agent = base_settings().llm_primary_agent.value or "build"
             # 本次激活已确认同一角色，不必再向执行端询问角色存在性。
@@ -1449,7 +1518,11 @@ class HistorySessionMixin(ConversationHost):
                 agents = self.backend.get_primary_agents()
                 default_agent = agents[0].name if agents else default_agent
             if self.__dict__.get("_current_agent", "") != default_agent:
-                self._on_agent_changed(default_agent)
+                if self.__dict__.get("_history_activation_pending"):
+                    # 激活收尾会渲染；欢迎页重入会丢失已绑定投影并再次 select。
+                    self._on_agent_changed(default_agent, skip_welcome=True)
+                else:
+                    self._on_agent_changed(default_agent)
             elif self.backend and getattr(self.backend, "selected_agent", "") != default_agent:
                 self.backend.switch_agent(default_agent)
         except Exception:  # noqa: BLE001
@@ -1473,7 +1546,7 @@ class HistorySessionMixin(ConversationHost):
         if self._team_run_id or had_team:
             self._refresh_team_ui(self._team_agent_name, is_team=bool(self._team_run_id))
 
-    def _sync_team_markers_from_record(self, session_record: Dict):
+    def _sync_team_markers_from_record(self, session_record: Dict, *, projected_agent=None):
         """从会话记录同步当前会话的团队身份（F4 公共逻辑，两个加载路径共用）
 
         会话化：成员身份 = session_id（记录里的 session_id，而不是窗口 id）。
@@ -1547,7 +1620,10 @@ class HistorySessionMixin(ConversationHost):
                     logger.exception(f"[TeamMarkers] 补切换引擎角色失败: {self._team_agent_name}")
         else:
             # 普通会话：清空投影标记与会话团队身份（成员身份随会话走）
-            self._restore_normal_session_context()
+            if projected_agent is None:
+                self._restore_normal_session_context()
+            else:
+                self._restore_normal_session_context(projected_agent=projected_agent)
             if session_obj is not None:
                 try:
                     if (getattr(session_obj, "metadata", None) or {}).get("team"):
@@ -2326,7 +2402,10 @@ class HistorySessionMixin(ConversationHost):
             if context_bound and activation.get("team_context") is not None:
                 self._apply_team_activation_projection(activation["team_context"])
             else:
-                self._sync_team_markers_from_record(session_record)
+                if context_bound and activation.get("ordinary_agent") is not None:
+                    self._sync_team_markers_from_record(session_record, projected_agent=activation["ordinary_agent"])
+                else:
+                    self._sync_team_markers_from_record(session_record)
                 self._ensure_team_session_start_hooks(restored)
             # 自动切换到该会话关联的 worktree（规则内聚在 WorktreeService.on_session_loaded）
             _wt_svc = self._worktree_service()

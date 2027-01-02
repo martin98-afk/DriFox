@@ -8218,6 +8218,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         project: "str | None" = None,
         worktree_path: "str | None" = None,
         temp_scope: bool = False,
+        team_context: Optional[bool] = None,
     ) -> bool:
         """复用未改变项目、工作树或临时态的空白新建页，避免重建欢迎卡。"""
         try:
@@ -8232,11 +8233,11 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             manager = getattr(view, "session_manager", None)
             session = manager.get_current_session() if manager is not None else None
             # 空白团队成员页仍有角色和权限，不能当普通新建页复用。
-            if session is None or _session_is_team_context(view, session):
-                return False
             from .ui_helpers import is_session_empty
 
-            return is_session_empty(session)
+            if session is None or not is_session_empty(session):
+                return False
+            return not (_session_is_team_context(view, session) if team_context is None else team_context)
         except Exception as exc:
             logger.debug(f"[TabManagerWindow] 检查空白新建页失败: {exc}")
             return False
@@ -8248,6 +8249,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         project: "str | None" = None,
         worktree_path: "str | None" = None,
         interactive: bool = False,
+        _team_check=None,
     ):
         """新建对话（单窗口化：复用唯一对话视图，就地新建会话；不再创建新窗口/草稿窗口）。"""
         try:
@@ -8263,10 +8265,48 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                 return view
             if _defer_navigation_for_send(view, retry):
                 return view
+            team_context = None
+            query_scope = getattr(getattr(view, "backend", None), "query_workspace_team_scope", None)
+            if interactive and callable(query_scope):
+                sid = view._current_session_id
+                if _team_check is not None and _team_check[0] == sid:
+                    team_context = _team_check[1]
+                elif sid and self._new_chat_is_noop(
+                    view, project=project, worktree_path=worktree_path, temp_scope=temp_scope, team_context=False,
+                ):
+                    # 仅空白页复用需要团队归属；等待异步确认，不阻塞 Qt，也不清草稿。
+                    from weakref import ref
+
+                    _cancel_history_jump(view)
+                    request = object()
+                    view._new_chat_team_check = request
+                    owner, window = ref(self), ref(view)
+
+                    def settled(scope, error):
+                        host, live = owner(), window()
+                        if host is None or live is None or _sip.isdeleted(host) or live.__dict__.get("_is_destroyed"):
+                            return
+                        if live.__dict__.get("_new_chat_team_check") is not request:
+                            return
+                        live._new_chat_team_check = None
+                        if (host._single_view() is live and live._current_session_id == sid
+                                and not live.__dict__.get("_history_activation_pending")
+                                and not live.__dict__.get("_pending_history_load")):
+                            host.enter_new_chat(temp_scope=temp_scope, project=project, worktree_path=worktree_path,
+                                                interactive=True, _team_check=(sid, error is not None or scope is not None))
+
+                    try:
+                        query_scope(sid, settled)
+                    except Exception as exc:
+                        settled(None, exc)
+                    return view
+                else:
+                    team_context = True
+            view.__dict__.pop("_new_chat_team_check", None)
             # 幂等：已在空白新建页且本次目标状态未变 → 复用当前页，不再
             # _create_new_session（否则每次点「新建」会销毁并重建欢迎卡片）。
             if self._new_chat_is_noop(
-                view, project=project, worktree_path=worktree_path, temp_scope=temp_scope
+                view, project=project, worktree_path=worktree_path, temp_scope=temp_scope, team_context=team_context,
             ):
                 # 空白页也是一次明确选择，撤销尚未完成的历史读取，避免稍后又跳走。
                 _cancel_history_jump(view)
@@ -8290,6 +8330,13 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                         logger.warning(f"[TabManagerWindow] 新建页收起历史页签失败: {e}")
                 return view
             self._ensure_view_registered(view)
+            if (interactive and not worktree_path and callable(getattr(getattr(view, "backend", None), "bind_ui_session_async", None))
+                    and (temp_scope or bool(getattr(view, "_is_temp_scope", False)) or project)):
+                view._create_new_session(
+                    close_history=True, force_in_place=True, interactive=True,
+                    target_scope=(project or view._current_project, bool(temp_scope)),
+                )
+                return view
             project_session_created = False
             if project:
                 cur_project = getattr(view, "_current_project", "") or ""

@@ -424,7 +424,7 @@ class SessionViews:
         if settled is not None:
             single_result = name in (
                 "activate_history", "is_session_pinned", "team_view_snapshot", "team_management_snapshot",
-                "workspace_team_scope", "create_session", "select",
+                "workspace_team_scope", "create_session", "select", "session_todos", "sync_startup_workdir",
             )
 
             def complete(reply):
@@ -577,14 +577,15 @@ class SessionViews:
         if name == "query_history_pinned":
             settled, sid = args
             return self._request("state", token, "is_session_pinned", (sid,), {}, settled=settled)
-        team_reads = {
+        async_reads = {
             "query_team_view": "team_view_snapshot",
             "query_team_management": "team_management_snapshot",
             "query_workspace_team_scope": "workspace_team_scope",
+            "query_session_todos": "session_todos",
         }
-        if name in team_reads:
+        if name in async_reads:
             settled, sid = args
-            read = team_reads[name]
+            read = async_reads[name]
             return self._request("state", token, read, (sid,), {}, settled=settled)
         if name == "submit_history_activation":
             settled, *payload = args
@@ -596,6 +597,9 @@ class SessionViews:
             client["history_activation_generation"] = generation
             kwargs["generation"] = generation
             return self._request("command", token, "activate_history", payload, kwargs, settled=settled)
+        if name == "submit_startup_workdir":
+            settled, *payload = args
+            return self._request("command", token, "sync_startup_workdir", payload, kwargs, settled=settled)
         if name in ("submit_create_session", "submit_select_session"):
             settled, *payload = args
             command = "create_session" if name == "submit_create_session" else "select"

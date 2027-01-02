@@ -418,6 +418,10 @@ class Controller(QObject):
         timer = entry[0] if entry else None
         if timer is not None:
             timer.deleteLater()
+        # 等绑定事件重排 catch-up，而不是读取正在切换的会话镜像。
+        host = self._owned_windows().get(wid)
+        if host is not None and host.__dict__.get("_history_activation_pending"):
+            return
         sid = str(pending.get("session_id") or "") or self._ui_session_of_window(wid)
         cur_sid = self._ui_session_of_window(wid)
         if cur_sid and sid and cur_sid != sid:

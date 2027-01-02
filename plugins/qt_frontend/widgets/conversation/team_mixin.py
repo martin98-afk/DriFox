@@ -730,7 +730,7 @@ class TeamConversationMixin(ConversationHost):
             return (cid, model)
         return None
 
-    def _store_window_model_for_session(self, session) -> None:
+    def _store_window_model_for_session(self, session, *, persist=True) -> None:
         """把窗口当前模型选择写入会话 metadata["model"]（已有则保留）。
 
         普通会话（「当前智能体」）与各团队成员会话都各自持有模型选择，
@@ -758,7 +758,7 @@ class TeamConversationMixin(ConversationHost):
         meta["model"] = {"config_id": cid, "model_name": model, "provider_name": provider_name}
         backend = _mw_attr(self, "backend")
         if (
-            callable(getattr(backend, "set_session_model", None))
+            persist and callable(getattr(backend, "set_session_model", None))
             and self.session_manager.get_current_session() is session
         ):
             backend.set_session_model(session.session_id, cid, model, provider_name)
