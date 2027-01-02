@@ -48,6 +48,18 @@ def test_upper_group_keeps_reading_position(ui_app, qtbot):
             return viewer.mapTo(area.viewport(), header).y()
 
         bar.setValue(bar.value() + header_y() - 120)
+        # 长卡从末带返回时，Qt 高度可能已到 2400px 而当前画面仍只有 13px 的骨架。
+        # 等标题所在的首带和折叠后的自然高度都真正提交，再以原坐标进行鼠标点击。
+        def header_ready():
+            if viewer._band_pending is not None or viewer._image_y or viewer._image.height() < 40:
+                return False
+            height = viewer._run_js_sync(
+                "!foldFrames.size && document.querySelector('.dfx-group-button')?.getAttribute('aria-expanded')"
+                " === 'false' && document.body.offsetHeight"
+            )
+            return bool(height and abs(height + 2 - viewer.height()) <= 1 and viewer._band_pending is None)
+
+        qtbot.waitUntil(header_ready)
         assert 0 <= header_y() < area.viewport().height() // 2
         initial_y = header_y()
         collapsed = viewer.height()

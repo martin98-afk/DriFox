@@ -99,7 +99,8 @@ function paintFoldStamp(height) {
 // Servo 扩大画布时可先合成旧视口裁剪过的正文，再局部补齐下沿。
 // 等页面观察到新视口才发出有效标记；此前高度 0 代表此帧尚未画全。
 window.addEventListener('resize', function() {
-    if (pendingFoldHeight && window.innerHeight >= pendingFoldHeight) {
+    // 125% 缩放下 innerHeight 可向下取整少一行。Qt 仍校验完整物理帧高度。
+    if (pendingFoldHeight && window.innerHeight + 1 >= pendingFoldHeight) {
         paintFoldStamp(pendingFoldHeight);
         pendingFoldHeight = 0;
     }
@@ -109,22 +110,30 @@ function clearFoldStamp() {
     pendingFoldHeight = 0;
     foldStamp?.remove();
     foldStamp = null;
+    window._dfxFoldOrigin = null;
 }
 function stampFoldHeight(height, tailBand) {
     // 原生长卡在新末带的左上角确认排版。完整高度由 Qt 校验，像素只携带低 12 位。
-    const top = tailBand ? Math.max(0, height - tailBand) : 0;
-    if (window._dfxBandMarker || (!top && height > 4095)) return clearFoldStamp();
+    // 手动嵌套开合与绘制带共用局部高度，避免长卡的绝对高度超过标记位数。
+    const origin = !tailBand && window._dfxFoldOrigin;
+    const top = tailBand ? Math.max(0, height - tailBand) : (origin ? origin[1] : 0);
+    if (origin) height -= origin[0];
+    if (window._dfxBandMarker || (!tailBand && (height <= 0 || height > 4095))) return clearFoldStamp();
     if (!foldStamp) {
         foldStamp = document.createElement('div');
         foldStamp.setAttribute('aria-hidden', 'true');
         foldStamp.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;pointer-events:none;z-index:2147483647';
         document.documentElement.appendChild(foldStamp);
     }
-    foldStamp.style.top = top + 'px';
-    pendingFoldHeight = !top && window.innerHeight < height ? height : 0;
+    // 分数缩放下 Qt 将平移量舍入至物理像素，Servo 独立吸附 CSS 边缘。
+    // 跨过原点一行，避免左上角落在标记前一行。
+    foldStamp.style.top = (origin && top ? top - 1 : top) + 'px';
+    foldStamp.style.height = origin && top ? '3px' : '1px';
+    pendingFoldHeight = (!top || origin) && window.innerHeight + 1 < height ? height : 0;
     paintFoldStamp(pendingFoldHeight ? 0 : (height & 4095));
     clearTimeout(stampTimeout);
-    stampTimeout = setTimeout(clearFoldStamp, 180);
+    // 慢帧期间保留带坐标与当前标记。下一次排版会更新它，回收仍立即清理。
+    stampTimeout = setTimeout(() => { if (!foldFrames.size) clearFoldStamp(); }, 180);
 }
 // 复用时旧动画的完成回调不能再修改新卡片或上报开合高度。
 window._dfxCancelGroupMotion = function() {
