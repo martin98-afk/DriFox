@@ -18,6 +18,96 @@
     const SCROLL_IDLE_MS = 120;
     const defaultThickness = 10;
 
+    // Qt 仅在鼠标整格前预告。临时在冒泡末端接管默认动作，不拆分或重发 DOM 事件。
+    const duration = 160;
+    let motion = null, frame = 0, pending = 0, expiry = 0;
+    function stopMotion() {
+        if (frame) cancelAnimationFrame(frame);
+        motion = null;
+        frame = 0;
+    }
+    function disarm() {
+        pending = 0;
+        clearTimeout(expiry);
+        window.removeEventListener("wheel", notch);
+    }
+    function interrupt() {
+        disarm();
+        stopMotion();
+    }
+    function tick() {
+        frame = 0;
+        const m = motion;
+        if (!m || !m.node.isConnected || Math.abs(m.node.scrollTop - m.last) >= 1 || document.hidden) {
+            stopMotion();
+            return;
+        }
+        // 每格独立缓入缓出，按总目标减余程取整，丢帧不改变最终距离。
+        const now = performance.now();
+        while (m.steps.length && now - m.steps[0].start >= duration) m.steps.shift();
+        let y = m.goal;
+        for (const step of m.steps) {
+            const t = (now - step.start) / duration;
+            y -= step.dy * (1 - t) ** 2 * (1 + 2 * t);
+        }
+        y = Math.round(y);
+        if (m.last !== y) {
+            setScroll(m.node, true, y);
+            m.last = y;
+        }
+        if (m.steps.length) frame = requestAnimationFrame(tick);
+        else motion = null;
+    }
+    function notch(event) {
+        if (!event.isTrusted || !pending) return;
+        if (!--pending) disarm();
+        const dy = event.deltaY;
+        if (!dy || event.deltaX || dragging || event.buttons || event.ctrlKey || event.metaKey ||
+            event.altKey || event.shiftKey || event.defaultPrevented || !event.cancelable ||
+            event.target.closest?.("input,textarea,select,[contenteditable],canvas,video")) {
+            stopMotion();
+            return;
+        }
+        for (let el = event.target; el?.nodeType === 1; el = el.parentElement) {
+            const page = el === document.scrollingElement;
+            if (el.scrollHeight <= el.clientHeight || !axes(el, page, true)[0]) continue;
+            const style = getComputedStyle(el);
+            const top = el.scrollTop, limit = el.scrollHeight - el.clientHeight;
+            if (style.scrollBehavior === "smooth" || (style.scrollSnapType && style.scrollSnapType !== "none") ||
+                top < 0 || style.flexDirection === "column-reverse") break;
+            // Servo 的 scrollTop 保留亚像素，scrollHeight 与 clientHeight 则取整。
+            if (dy > 0 ? top > limit - 1 : top <= 0) {
+                if (["contain", "none"].includes(style.overscrollBehaviorY)) break;
+                continue;
+            }
+            event.preventDefault();
+            const restart = !motion || motion.node !== el || Math.abs(motion.last - top) >= 1 || (motion.goal - top) * dy <= 0;
+            if (restart) {
+                stopMotion();
+                motion = {node:el, last:top, goal:top, steps:[]};
+            }
+            const goal = Math.max(0, Math.min(limit, motion.goal + dy));
+            if (goal !== motion.goal) {
+                motion.steps.push({dy:goal - motion.goal, start:performance.now() - (restart ? 16 : 0)});
+                motion.goal = goal;
+            }
+            if (restart) tick();
+            return;
+        }
+        stopMotion();
+    }
+    if (/*DRIFOX_NOTCH*/false) {
+        window.__drifoxNotch = enabled => {
+            if (!enabled) return interrupt();
+            pending++;
+            clearTimeout(expiry);
+            expiry = setTimeout(disarm, 250);
+            window.addEventListener("wheel", notch, {passive:false});
+        };
+        for (const type of ["blur", "resize", "mousedown", "keydown", "visibilitychange", "drifox-elastic-cancel"])
+            window.addEventListener(type, interrupt, true);
+    }
+
     // 仅本地插件界面：真正触及边界后上报一次矩形。Qt 直接平移最新画面，
     // 不逐帧写样式、重排虚拟列表或等待 Servo 的下一次页面绘制。
     if (/*DRIFOX_WHEEL*/false) {
@@ -37,10 +127,14 @@
                 event.shiftKey || event.defaultPrevented || Math.abs(event.deltaX) > Math.abs(dy)) return;
             let node = null;
             for (let el = event.target; el?.nodeType === 1 && el !== root; el = el.parentElement) {
-                if (el.scrollHeight <= el.clientHeight + 1 || !axes(el, false)[0]) continue;
+                if (el.scrollHeight <= el.clientHeight + 1 || !axes(el, false, true)[0]) continue;
                 if (dy < 0 ? el.scrollTop > 0 : el.scrollTop + el.clientHeight < el.scrollHeight - 1) return;
+                if (["contain", "none"].includes(getComputedStyle(el).overscrollBehaviorY)) return;
                 node = el;
             }
+            const page = document.scrollingElement;
+            if (node && page && axes(page, true, true)[0] &&
+                (dy < 0 ? page.scrollTop > 0 : page.scrollTop + page.clientHeight < page.scrollHeight - 1)) return;
             if (!node || node.dataset.drifoxElastic === "off") return;
             if (current && current !== node) cancel();
             const style = getComputedStyle(node);
@@ -188,10 +282,10 @@
         applyStyle(bar.thumb.style, bar.thumbStyle, {transform: "translate" + axis + "(" + offset + "px)"});
     }
 
-    function axes(element, page) {
+    function axes(element, page, input = false) {
         const style = getComputedStyle(element);
         const body = page && element === root && style.overflow === "visible" ? getComputedStyle(document.body) : null;
-        if (style.scrollbarWidth === "none") return [false, false];
+        if (!input && style.scrollbarWidth === "none") return [false, false];
         const permitted = value => value === "auto" || value === "scroll" || (page && value === "visible");
         return [permitted(body?.overflowY || style.overflowY) && element.scrollHeight > element.clientHeight + 1,
                 permitted(body?.overflowX || style.overflowX) && element.scrollWidth > element.clientWidth + 1];

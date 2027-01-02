@@ -61,8 +61,10 @@ from ..dependencies import base_paths
 
 
 @cache
-def _scrollbar_script(local_ui=False):
+def _scrollbar_script(local_ui=False, smooth_wheel=False):
     script = (Path(__file__).resolve().parents[1] / "resources/web/servo-scrollbars.js").read_text(encoding="utf-8")
+    if smooth_wheel:
+        script = script.replace("/*DRIFOX_NOTCH*/false", "true")
     return script.replace("/*DRIFOX_WHEEL*/false", "true") if local_ui else script
 
 
@@ -1620,7 +1622,12 @@ class ServoView(QWidget):
                                 self._wheel_spring = WebScrollElasticity(self)
                             else:
                                 self._wheel_spring.cancel()
-                        self.runJavaScript(_scrollbar_script(self.__dict__.get("_local_ui_wheel", False)))
+                        self.runJavaScript(
+                            _scrollbar_script(
+                                self.__dict__.get("_local_ui_wheel", False),
+                                self.__dict__.get("_smooth_web_wheel", False),
+                            )
+                        )
                     self.loadFinished.emit(event["ok"])
             case "surface_frame":
                 self._receive_surface(event)
@@ -2342,6 +2349,7 @@ class ServoView(QWidget):
         if self._lock_anchor is not None:
             self._send("focus", focused=False)
         self._release_pointer()
+        self._stop_web_wheel()
         # Qt 的下拉是独立顶层窗口，页面被热替换或切走时不会跟随父控件隐藏。
         for dialog in list(self._dialogs.values()):
             if not sip.isdeleted(dialog) and dialog.objectName() == "servoSelectDialog":
@@ -2775,6 +2783,31 @@ class ServoView(QWidget):
     def zoomPage(self, factor: float):
         self._send("zoom_page", factor=factor)
 
+    def _stop_web_wheel(self):
+        if self.__dict__.pop("_web_wheel_active", False):
+            self._send("evaluate", id=0, silent=True, script="window.__drifoxNotch?.(false)")
+
+    def _prepare_web_wheel(self, event):
+        delta = event.angleDelta()
+        if (
+            event.pixelDelta().isNull()
+            and not event.modifiers()
+            and not event.buttons()
+            and event.phase() == Qt.NoScrollPhase
+            and not delta.x()
+            and delta.y()
+            and delta.y() % 120 == 0
+        ):
+            from ..utils.motion import Animations
+
+            if Animations.motion_enabled():
+                # DOM 无法区分触控板的 40px 与整格的 120/3。按输入顺序只预告整格，
+                # 原始事件仍由 Servo 派发。切到直接输入时同步撤销未消费的预告。
+                self._web_wheel_active = True
+                self._send("evaluate", id=0, silent=True, script="window.__drifoxNotch?.(true)")
+                return
+        self._stop_web_wheel()
+
     def wheelEvent(self, event):
         # mac 默认把 Command 映射为 ControlModifier；若关闭交换则走 MetaModifier，两者都接。
         zoom_held = event.modifiers() & (Qt.ControlModifier | Qt.MetaModifier)
@@ -2786,6 +2819,7 @@ class ServoView(QWidget):
             if pixel and abs(steps) < 0.1:
                 steps = pixel / 40.0
             if steps:
+                self._stop_web_wheel()
                 factor = 1.15 ** max(-8, min(8, steps))
                 if zoom_receiver:
                     pos = event.posF()
@@ -2805,6 +2839,8 @@ class ServoView(QWidget):
         if event.pixelDelta().isNull():
             delta = delta / 3
         scale = self.devicePixelRatioF()
+        if self.__dict__.get("_smooth_web_wheel"):
+            self._prepare_web_wheel(event)
         self._send_pointer("wheel", event.posF(), dx=delta.x() * scale, dy=delta.y() * scale)
         event.accept()
 

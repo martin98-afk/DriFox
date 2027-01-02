@@ -249,6 +249,7 @@ class WebView(QWidget):
             chat_owner=owner,
             user_zoom=True,
         )
+        view._smooth_web_wheel = True
         if not remote:
             view._local_ui_wheel = True
             install_web_title_bar(view, local_header=self._local_title_bar)
