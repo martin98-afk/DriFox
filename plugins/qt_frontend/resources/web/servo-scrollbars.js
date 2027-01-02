@@ -58,17 +58,23 @@
         if (m.steps.length) frame = requestAnimationFrame(tick);
         else motion = null;
     }
+    // Only opted-in open roots expose internal wheel targets. A composed wheel
+    // bubbles once to window, after the page has had a chance to cancel it.
+    const surfaces = new WeakSet();
+    function wheelTarget(event) {
+        return surfaces.has(event.target?.shadowRoot) ? event.composedPath()[0] : event.target;
+    }
     function notch(event) {
         if (!event.isTrusted || !pending) return;
         if (!--pending) disarm();
         const dy = event.deltaY;
         if (!dy || event.deltaX || dragging || event.buttons || event.ctrlKey || event.metaKey ||
             event.altKey || event.shiftKey || event.defaultPrevented || !event.cancelable ||
-            event.target.closest?.("input,textarea,select,[contenteditable],canvas,video")) {
+            wheelTarget(event).closest?.("input,textarea,select,[contenteditable],canvas,video")) {
             stopMotion();
             return;
         }
-        for (let el = event.target; el?.nodeType === 1; el = el.parentElement) {
+        for (let el = wheelTarget(event); el?.nodeType === 1; el = el.parentElement) {
             const page = el === document.scrollingElement;
             if (el.scrollHeight <= el.clientHeight || !axes(el, page, true)[0]) continue;
             const style = getComputedStyle(el);
@@ -110,6 +116,7 @@
 
     // 仅本地插件界面：真正触及边界后上报一次矩形。Qt 直接平移最新画面，
     // 不逐帧写样式、重排虚拟列表或等待 Servo 的下一次页面绘制。
+    let cancelEdgeOnScroll;
     if (/*DRIFOX_WHEEL*/false) {
         let current = null;
         function finish(cancel) {
@@ -126,7 +133,7 @@
             if (!dy || dragging || event.buttons || event.ctrlKey || event.metaKey || event.altKey ||
                 event.shiftKey || event.defaultPrevented || Math.abs(event.deltaX) > Math.abs(dy)) return;
             let node = null;
-            for (let el = event.target; el?.nodeType === 1 && el !== root; el = el.parentElement) {
+            for (let el = wheelTarget(event); el?.nodeType === 1 && el !== root; el = el.parentElement) {
                 if (el.scrollHeight <= el.clientHeight + 1 || !axes(el, false, true)[0]) continue;
                 if (dy < 0 ? el.scrollTop > 0 : el.scrollTop + el.clientHeight < el.scrollHeight - 1) return;
                 if (["contain", "none"].includes(getComputedStyle(el).overscrollBehaviorY)) return;
@@ -152,7 +159,8 @@
             ]));
         }
         window.addEventListener("wheel", wheel, {passive:true});
-        window.addEventListener("scroll", e => { if (e.target === current) cancel(); }, true);
+        cancelEdgeOnScroll = e => { if (e.target === current) cancel(); };
+        window.addEventListener("scroll", cancelEdgeOnScroll, true);
         window.addEventListener("resize", cancel);
         window.addEventListener("blur", cancel);
         document.addEventListener("visibilitychange", cancel);
@@ -320,6 +328,20 @@
         bars.forEach((bar, index) => visible[index] ? sync(bar, target, box, visible[1-index], config) : hide(bar));
     }
 
+    // A modal lives above the document overlay and makes it inert. Keep the
+    // same rails and drag state, but paint them inside the active dialog.
+    let modalHost = null;
+    function placeInnerBars() {
+        const dialog = hovered?.isConnected && surfaces.has(hovered.getRootNode())
+            ? hovered.closest("dialog[open]") : null;
+        if ((modalHost?.parentElement ?? null) === dialog) return;
+        modalHost?.remove();
+        modalHost = dialog ? host.cloneNode(false) : null;
+        const layer = modalHost ? modalHost.attachShadow({mode: "closed"}) : shadow;
+        if (modalHost) dialog.appendChild(modalHost);
+        for (const bar of innerBars) layer.appendChild(bar.rail);
+    }
+
     function flush() {
         scheduled = false;
         // 虚拟列表滚动时会频繁增删行。等手势结束再测轨道尺寸和祖先裁剪。
@@ -327,6 +349,7 @@
         if (!layoutDirty) return;
         layoutDirty = false;
         update(pageBars, document.scrollingElement, true);
+        placeInnerBars();
         update(innerBars, hovered, false);
     }
 
@@ -366,11 +389,13 @@
     observer.observe(document.body);
     // 定高容器追加内容时，自身的边框尺寸不变；合并同一帧内的 DOM 变更。
     // 观察整个文档（含 head 里的 #theme）使换肤改写主题样式也能刷新滚动条配色。
-    new MutationObserver(() => {
+    const changes = new MutationObserver(() => {
         if (hovered || !root.classList.contains("dfx-full-card")) schedule();
-    }).observe(document.documentElement, {subtree: true, childList: true, characterData: true});
+    });
+    const options = {subtree: true, childList: true, characterData: true};
+    changes.observe(root, options);
     function selectTarget(element) {
-        if (dragging || element === host) return;
+        if (dragging || element === host || element === modalHost) return;
         while (element && element !== root && element !== document.scrollingElement) {
             if (axes(element, false).some(Boolean)) break;
             element = element.parentElement;
@@ -383,8 +408,34 @@
         schedule();
     }
 
-    document.addEventListener("mouseover", e => selectTarget(e.target), true);
-    document.addEventListener("focusin", e => selectTarget(e.target), true);
+    function trackTarget(event) {
+        if (!surfaces.has(event.target.shadowRoot)) selectTarget(event.target);
+    }
+    // scroll is non-composed. Moving between two children of the same host
+    // also produces no mouseover outside its shadow tree.
+    function bindSurface(element) {
+        const surface = element.shadowRoot;
+        if (!surface || surfaces.has(surface)) return;
+        surfaces.add(surface);
+        changes.observe(surface, {...options, attributeFilter: ["open"]});
+        surface.addEventListener("mouseover", trackTarget, true);
+        surface.addEventListener("focusin", trackTarget, true);
+        surface.addEventListener("scroll", onScroll, true);
+        // Pagination moved the coordinate origin, not the reading position.
+        // Carry only the remaining distance, without restarting the steps.
+        surface.addEventListener("drifox-scroll-anchor", event => {
+            if (motion?.node !== event.target || !Number.isFinite(event.detail) ||
+                Math.abs(motion.last - event.detail) >= 1) return;
+            const top = event.target.scrollTop;
+            motion.goal += top - motion.last;
+            motion.last = top;
+        }, true);
+        if (cancelEdgeOnScroll) surface.addEventListener("scroll", cancelEdgeOnScroll, true);
+    }
+    document.addEventListener("drifox-scroll-surface", e => bindSurface(e.target));
+    document.querySelectorAll("[data-drifox-scroll-surface]").forEach(bindSurface);
+    document.addEventListener("mouseover", trackTarget, true);
+    document.addEventListener("focusin", trackTarget, true);
     window.addEventListener("scroll", onScroll, true);
     document.addEventListener("drifox-scrollbar-refresh", schedule);
     window.addEventListener("resize", schedule);

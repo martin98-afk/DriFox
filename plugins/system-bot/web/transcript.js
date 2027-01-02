@@ -109,13 +109,16 @@ window.driTranscriptWindow = function (scroller, transcript, render) {
     const anchor = direction < 0 ? entries[0] : entries.at(-1);
     if (!anchor) return false;
     // 以现有气泡为锚，不估算图片、表格或折叠块的高度。
-    const y = anchor.getBoundingClientRect().top;
+    const y = anchor.getBoundingClientRect().top, previousTop = scroller.scrollTop;
     show(start + direction * step);
     shifting = true;
     try {
       render();
       const kept = anchor.isConnected ? anchor : rows().find(n => n.dataset.lineId === anchor.dataset.lineId);
-      if (kept) scroller.scrollTop += kept.getBoundingClientRect().top - y;
+      if (kept) {
+        scroller.scrollTop += kept.getBoundingClientRect().top - y;
+        scroller.dispatchEvent(new CustomEvent("drifox-scroll-anchor", { detail: previousTop }));
+      }
     } finally {
       shifting = false;
     }

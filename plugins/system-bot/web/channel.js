@@ -41,6 +41,9 @@
     Element.prototype.attachShadow = function (init) {
       const root = nativeAttachShadow.call(this, init);
       if (this.id !== "app") return root;
+      // Servo may install its overlay before or after panel.js mounts.
+      this.setAttribute("data-drifox-scroll-surface", "");
+      this.dispatchEvent(new Event("drifox-scroll-surface", { bubbles: true }));
       const refreshed = new WeakSet();
       let pending = false;
       const refreshVisibleSvgs = () => {
