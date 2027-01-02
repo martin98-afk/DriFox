@@ -325,12 +325,18 @@ class Client:
     def session_manager(self):
         return self.backend.session_manager
 
-    def initialize(self, workdir=None):
+    def initialize(self, workdir=None, project=None):
+        if project is not None and (not isinstance(project, str) or not project):
+            raise ValueError("无效的初始项目")
         self.backend.initialize(
             get_model_config=self._get_current_model_config,
             get_session_model_config=self._get_session_model_config,
             workdir=workdir,
         )
+        if project is not None:
+            self.backend._current_project = project
+            if self.backend.tool_resources is not None:
+                self.backend.tool_resources.set_current_project(project)
 
     def _get_current_model_config(self):
         resolve = self.listeners.get("model")
@@ -1006,6 +1012,23 @@ class Client:
             "archiving": bool(history and history.is_archiving(sid)),
             "run": {k: status[k] for k in ("seq", "running", "queued", "request_id") if k in status},
         }
+        # Current idle-view receipt: a newer projection can invalidate the
+        # one-turn activation receipt while Qt is mounting a tray. Idle state,
+        # error presentation and recovery *presence* remain cheap read-only
+        # facts of the newer view, not authorizations to consume a draft.
+        if (display["pinned"] is False and status.get("running") is False and status.get("queued") == 0
+                and "activity" in status and getattr(backend, "_interject_lock", None) is not None):
+            activity = status["activity"]
+            with backend._interject_lock:
+                pending = any(
+                    not item.get("_delivery_session_id") or item["_delivery_session_id"] == sid
+                    for item in backend._recovered_interjects
+                )
+            display["idle_restore"] = {
+                "activity": {"state": "error", "error": activity.get("error", "")}
+                if isinstance(activity, dict) and activity.get("state") == "error" else None,
+                "recovered": pending,
+            }
         return display
 
     def settlement(self, sid):

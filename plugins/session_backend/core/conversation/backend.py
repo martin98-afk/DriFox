@@ -1378,6 +1378,13 @@ class ChatBackend:
                 self._tool_resources.set_memory_manager(self._memory_manager)
             self._tool_resources.set_llm_config_getter(self._get_model_config)
             self._tool_resources.set_agent_manager(self._agent_manager)
+            # Startup already selected a project in the initialize receipt.
+            # Do not make Qt probe readiness and issue a second project/context RPC.
+            if self._current_project:
+                self._tool_resources.set_current_project(self._current_project)
+            session = self.get_current_session()
+            if session is not None:
+                self._tool_resources.set_session_context(session.session_id)
             # 初始化团队上下文（窗口 ID + 当前 agent，供团队工具使用）
             if self._tool_resources._builtin_tools:
                 agent_name = self._agent_manager.list_agents(include_hidden=False)

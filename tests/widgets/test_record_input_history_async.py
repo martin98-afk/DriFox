@@ -255,3 +255,29 @@ def test_input_history_sqlite_delayed_writer_keeps_latest_fifty(tmp_path, monkey
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
+
+
+def test_delayed_initial_history_does_not_block_send_or_overwrite_new_input(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from threading import Lock
+    from plugins.qt_frontend.widgets.conversation import attachment_input_mixin as module
+
+    pending, reads = [], []
+    store = SimpleNamespace(get_input_history=Mock(side_effect=AssertionError("sync read")),
+                            get_input_history_async=lambda done: reads.append(done),
+                            add_input_history=Mock(return_value=True))
+    monkeypatch.setattr(module, "threading", SimpleNamespace(Thread=lambda **kw: SimpleNamespace(
+        start=lambda: pending.append(kw["target"])), Lock=Lock))
+    mixin = module.AttachmentInputMixin
+    host = SimpleNamespace(session_store=store, input_area=SimpleNamespace(load_history=Mock()),
+                           _merge_input_history_cache=mixin._merge_input_history_cache)
+    mixin._load_input_history(host)
+    assert len(reads) == 1 and host._input_history_cache == []
+    mixin._record_input_history(host, "新输入", [])
+    reads[0]([{"text": "旧输入", "attachments": []}], None)
+    assert [row["text"] for row in host._input_history_cache] == ["新输入", "旧输入"]
+    store.get_input_history.assert_not_called()
+    assert not host._input_history_unseeded
+    pending.pop()()
+    store.add_input_history.assert_called_once()

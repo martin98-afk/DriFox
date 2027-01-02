@@ -827,7 +827,10 @@ class OpenAIChatToolWindow(
             initial_workdir = None
         else:
             initial_workdir = str(Path(__file__).resolve().parents[2])
-        self.backend.initialize(workdir=initial_workdir, prepare_attachments=self._prepare_background_attachments)
+        self.backend.initialize(
+            workdir=initial_workdir, prepare_attachments=self._prepare_background_attachments,
+            project=self._current_project,
+        )
         # ── 批4：backend 延迟创建迁移至队列（N16-N19）+ 前置保护任务（4-0a/N21）──
         q = self._deferred_queue
         # Deliver completion receipts on the UI loop; the queue waits for the
@@ -889,10 +892,6 @@ class OpenAIChatToolWindow(
         self.destroyed.connect(self._release_plugin_changes)
         # 注册工具热重载风险通知监听（进程级一次）
         self._register_tool_reload_notice()
-        self.backend.current_project = self._current_project
-        # 同步项目到 tool_resources，确保 BuiltinTools 使用正确项目名
-        if self.backend.tool_resources:
-            self.backend.tool_resources.set_current_project(self._current_project)
         # 从后端获取组件（前端只负责 UI 逻辑）
         self.history_manager = self.backend.history_manager
         if subscribe := getattr(self.history_manager, "subscribe", None):
@@ -1245,10 +1244,6 @@ class OpenAIChatToolWindow(
                 name="temp-page-cleanup",
                 daemon=True,
             ).start()
-
-        # 设置文件操作记录的会话上下文
-        if self.backend.tool_resources:
-            self.backend.set_session_context(self._current_session_id)
 
         # 自动检查更新（启动时静默检查，全局仅首次窗口触发）
         if not OpenAIChatToolWindow._global_auto_update_checked:

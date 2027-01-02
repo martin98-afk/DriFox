@@ -479,6 +479,14 @@ class SessionEventsMixin(ConversationHost):
         if not isinstance(pending_kept, dict) or pending_kept.get("sid") != session_id:
             pending_kept = None
         self._pending_kept_restore = None
+        # The current idle projection includes the small error presentation.
+        # Do not fetch a runner or full snapshot when an authoritative idle
+        # receipt already says there is no run/queue. Unknown/active is
+        # deliberately the existing full-reconciliation path.
+        idle = display_state(self.backend, session_id).get("idle_restore")
+        if isinstance(idle, dict) and "activity" in idle:
+            self._restore_session_error_ui(session_id, idle)
+            return False
         snapshot = {}
         try:
             snap = self.backend.session_snapshot(session_id)

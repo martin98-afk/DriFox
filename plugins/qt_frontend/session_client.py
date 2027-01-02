@@ -170,8 +170,11 @@ class SessionClient(QObject):
             old()
         self._bindings[name] = self._transport.subscribe(self._key, name, callback)
 
-    def initialize(self, *, workdir, prepare_attachments=None):
-        self._send("initialize", workdir=workdir)
+    def initialize(self, *, workdir, prepare_attachments=None, project=None):
+        options = {"workdir": workdir}
+        if project is not None:
+            options["project"] = project
+        self._send("initialize", **options)
         if prepare_attachments:
             self._listen("prepare_attachments", _slot(prepare_attachments))
 

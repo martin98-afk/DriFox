@@ -117,24 +117,60 @@ class AttachmentInputMixin:
         cache = getattr(self, "_input_history_cache", None)
         if retry and cache is not None and not getattr(self, "_input_history_unseeded", False):
             return  # 发送时已经成功补读，定时重试不能冲掉仍在等待写入的新消息。
+        def apply(history, error=None):
+            if getattr(self, "_is_destroyed", False):
+                return
+            if error is not None:
+                logger.warning(f"[InputHistory] 加载失败: {error}")
+            if history is None:
+                if retry < 2:
+                    QTimer.singleShot(5000, lambda: self._load_input_history(retry + 1))
+                return
+            # Read the live cache, not the captured pre-request cache: user
+            # input may have been recorded while the database request was pending.
+            current = getattr(self, "_input_history_cache", None)
+            if current and getattr(self, "_input_history_unseeded", False):
+                overlap = min(len(current), len(history))
+                while overlap and current[-overlap:] != history[:overlap]:
+                    overlap -= 1
+                history = (current + history[overlap:])[:50]
+            self._input_history_unseeded = False
+            self._input_history_cache = list(history)
+            self.input_area.load_history(history)
+
+        submit = getattr(store, "get_input_history_async", None)
+        if callable(submit):
+            if self.__dict__.get("_input_history_read_pending") is not None:
+                return
+            if cache is None:
+                # New input can be buffered while the first read is in flight.
+                self._input_history_cache = []
+                self._input_history_unseeded = True
+            token = object()
+            self._input_history_read_pending = token
+
+            def settled(history, error=None):
+                if self.__dict__.get("_input_history_read_pending") is not token:
+                    return
+                self._input_history_read_pending = None
+                if getattr(self, "session_store", None) is not store:
+                    return
+                if not getattr(self, "_input_history_unseeded", False):
+                    if cache is None or getattr(self, "_input_history_cache", None) is not cache:
+                        return
+                apply(history, error)
+
+            try:
+                submit(settled)
+            except Exception as exc:
+                settled(None, exc)
+            return
         try:
             history = store.get_input_history()
         except Exception as exc:
-            logger.warning(f"[InputHistory] 加载失败: {exc}")
-            history = None
-        if history is None:
-            if retry < 2:
-                QTimer.singleShot(5000, lambda: self._load_input_history(retry + 1))
-            return
-        # 首次读取失败期间仍可发送。数据库可能只写完其中较早的几条，按重叠部分拼接。
-        if cache and getattr(self, "_input_history_unseeded", False):
-            overlap = min(len(cache), len(history))
-            while overlap and cache[-overlap:] != history[:overlap]:
-                overlap -= 1
-            history = (cache + history[overlap:])[:50]
-        self._input_history_unseeded = False
-        self._input_history_cache = list(history)
-        self.input_area.load_history(history)
+            apply(None, exc)
+        else:
+            apply(history)
 
     @staticmethod
     def _merge_input_history_cache(cache: list, text: str, attachments: Optional[list] = None, limit: int = 50) -> list:
@@ -368,14 +404,10 @@ class AttachmentInputMixin:
             input_area.dismiss_suggestion()
         if input_area is not None and getattr(input_area, "_history_index", -1) >= 0:
             return
-        sess = None
         try:
-            mgr = self.__dict__.get("session_manager")
-            sess = mgr.get_current_session() if mgr is not None else None
-        except Exception:
-            sess = None
-        try:
-            key = self._input_draft_key(session=sess)
+            # Use the same visible-editor ownership rule as the text buffer;
+            # the Worker mirror can already be on the target before the UI.
+            key = self._input_draft_key()
         except Exception:
             return
         if not key:

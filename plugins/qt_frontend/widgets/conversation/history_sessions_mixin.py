@@ -22,7 +22,7 @@ from ...dependencies import (
     history_edits,
 )
 from ...qt.info_bar import InfoBar, InfoBarPosition
-from ...session_client import session_ids
+from ...session_client import display_state, session_ids
 from ...utils.design_tokens import Animations
 from ..message_card import MessageCard
 from ..servo_features import history_frames_enabled
@@ -703,7 +703,12 @@ class HistorySessionMixin(ConversationHost):
         self._restore_input_draft_for_session(session.session_id)
         withdrawn = self.__dict__.setdefault("_withdrawn_by_session", {})
         self._interject_withdrawn_texts = withdrawn.get(session.session_id, set())
-        self._restore_recovered_interjects()
+        # Only the async navigation's current, explicitly idle view may avoid
+        # querying an empty stash. Presence/unknown still uses the authoritative
+        # recovery command; stop/terminal handling keeps the original path.
+        idle = display_state(self.backend, session.session_id).get("idle_restore") if backend_bound else None
+        if not isinstance(idle, dict) or idle.get("recovered") is not False:
+            self._restore_recovered_interjects()
         # 排队消息按会话归属：切会话后按新会话重建队列卡（条目/显隐都按当前会话过滤）
         self._refresh_queue_card()
         # [并发] 模型选择按会话：切会话优先按会话元数据恢复，不沿用上一个会话的模型

@@ -351,3 +351,18 @@ def test_resume_stream_ignores_held_card_removed_from_layout():
     assert ok is True
     assert inst._current_assistant_card is placeholder
     placeholder.start_streaming_anim.assert_called_once()
+
+
+def test_idle_projection_restores_error_without_rpc(monkeypatch):
+    from plugins.qt_frontend.widgets.conversation import session_events_mixin
+
+    inst, _ = _make_stub([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "part"}])
+    card = MagicMock()
+    inst._find_latest_assistant_card.return_value = card
+    monkeypatch.setattr(session_events_mixin, "display_state", lambda backend, sid: {
+        "idle_restore": {"recovered": False, "activity": {"state": "error", "error": "QA timeout"}},
+    })
+    assert not inst._resume_session_stream_ui("sess-idle")
+    card.set_error_state.assert_called_once_with(True, error_message="QA timeout")
+    inst.backend.session_snapshot.assert_not_called()
+    inst.backend.session_runner.assert_not_called()

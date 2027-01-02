@@ -176,9 +176,12 @@ def test_draft_wiring_in_session_switch_paths():
     assert connected, "setup_ui 必须把 input_area.draftTextChanged 接到 _on_input_draft_text_changed"
 
     assert _calls_attr(method_node("_on_team_archive_requested"), "_reset_after_chat_removal")
+    # Both synchronous and receipt-based new chat converge on the same finish
+    # helper; verify that connection rather than requiring a duplicated call.
+    assert _calls_attr(method_node("_create_new_session"), "_finish_new_session")
     for name in (
         "_display_current_session",
-        "_create_new_session",
+        "_finish_new_session",
         "_reset_after_chat_removal",
     ):
         method = method_node(name)
@@ -292,3 +295,43 @@ def test_same_session_refresh_keeps_undo():
     host._restore_input_draft_for_session("sid-a")
     area.undo()
     assert area.toPlainText() == ""
+
+
+
+def test_async_activation_switches_draft_owner_at_visible_commit():
+    host = _make_host("sid-a")
+    a = SimpleNamespace(session_id="sid-a", messages=[{"role": "user", "content": "A"}])
+    b = SimpleNamespace(session_id="sid-b", messages=[{"role": "user", "content": "B"}])
+    host.session_manager = _FakeSessionManager(a)
+    host.input_area.setPlainText("A draft")
+    host._history_activation_pending = {"previous": a}
+    # Worker mirror is already B but the editor remains on A.
+    host.session_manager.current = b
+    host.input_area.setPlainText("A latest")
+    assert host._input_draft_texts == {"sid-a": "A latest"}
+    # The visible session is now B, while the activation callback still owns
+    # its gate (recovered text may be inserted synchronously at this point).
+    host._current_session_id = "sid-b"
+    host._restore_input_draft_for_session("sid-b")
+    host.input_area.setPlainText("B recovered")
+    assert host._input_draft_texts == {"sid-a": "A latest", "sid-b": "B recovered"}
+    host._history_activation_pending = None
+    host.session_manager.current = a
+    host._current_session_id = "sid-a"
+    host._restore_input_draft_for_session("sid-a")
+    assert host.input_area.toPlainText() == "A latest"
+
+
+def test_async_activation_attachment_owner_matches_text_owner():
+    host = _make_attachment_host("sid-a")
+    a = SimpleNamespace(session_id="sid-a", messages=[{"role": "user", "content": "A"}])
+    b = SimpleNamespace(session_id="sid-b", messages=[{"role": "user", "content": "B"}])
+    host.session_manager = _FakeSessionManager(b)
+    host._history_activation_pending = {"previous": a}
+    host._attachments = ["a.txt"]
+    AttachmentInputMixin._sync_input_draft_attachments(host)
+    assert host._input_draft_attachments["sid-a"] == ["a.txt"]
+    host._current_session_id = "sid-b"
+    host._attachments = ["b.txt"]
+    AttachmentInputMixin._sync_input_draft_attachments(host)
+    assert host._input_draft_attachments == {"sid-a": ["a.txt"], "sid-b": ["b.txt"]}

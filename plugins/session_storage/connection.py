@@ -229,6 +229,17 @@ class _Port:
 class _EngineView(_Port):
     project_workdir = _Port("workdirs")
 
+    def get_input_history_async(self, done):
+        def settled(reply):
+            try:
+                history = reply.result()
+            except Exception as error:
+                done(None, error)
+            else:
+                done(history, None)
+
+        return submit(gateway, settled, "store", "get_input_history", (), {})
+
     def schedule_subagent_cleanup_async(self, days):
         def settled(reply):
             try:

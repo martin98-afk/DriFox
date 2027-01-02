@@ -228,7 +228,15 @@ class ReplyMixin(ConversationHost):
         """
         sid = str(session_id or "")
         if not sid and session is None and (activation := self.__dict__.get("_history_activation_pending")):
-            session = activation["previous"]
+            previous = activation["previous"]
+            visible_sid = str(self.__dict__.get("_current_session_id") or "")
+            previous_sid = str(getattr(previous, "session_id", "") or "")
+            # The Worker may have selected the target before Qt has rebound
+            # the visible editor, so typing still belongs to the previous view.
+            # Once the UI switches its identity, however, programmatically
+            # restored interjections and subsequent edits belong to the target.
+            if not visible_sid or visible_sid == previous_sid:
+                session = previous
         if session is None:
             try:
                 mgr = self.__dict__.get("session_manager")
