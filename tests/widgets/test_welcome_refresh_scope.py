@@ -14,10 +14,12 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from PyQt5.QtWidgets import QVBoxLayout, QWidget
 
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
 from plugins.qt_frontend.widgets.conversation.welcome_mixin import WelcomeMixin
 from plugins.qt_frontend.widgets.message_card import MessageCard
+from plugins.qt_frontend.widgets.welcome_footer import WelcomeFooter
 
 
 def test_welcome_refresh_event_respects_window_id(qtbot):
@@ -198,6 +200,45 @@ def test_sync_welcome_card_tabs_updates_label(reg, qtbot):
     assert win._sync_welcome_card_tabs() is True
     assert card._welcome_tab_labels[-1] == "用量统计"
     assert win._welcome_card_tabs_stale() is False
+
+
+def test_refresh_keeps_welcome_footer_tabs_visible_without_window_resize(reg, qtbot, qapp):
+    window = QWidget()
+    qtbot.addWidget(window)
+    layout = QVBoxLayout(window)
+    card = MessageCard("welcome", parent=window, animate_entry=False)
+    composer = QWidget(window)
+    footer = WelcomeFooter(window, composer)
+    layout.addWidget(card, 1)
+    layout.addWidget(footer)
+    layout.addWidget(composer)
+    footer.attach(card)
+    window.resize(760, 580)
+    window.show()
+    qapp.processEvents()
+    tabs = card._welcome_tab_host
+    assert tabs is not None
+    assert all(tabs.rect().contains(btn.geometry()) for btn in card._welcome_tab_buttons)
+    before = window.size()
+
+    win = _FakeWelcomeWindow(card)
+    win._invalidate_welcome_card = Mock()
+    reg._window_main_widgets = {"w1": win}
+    reg.register_welcome_tab(
+        plugin_name="token-usage",
+        mode_key="token-usage",
+        label="用量统计",
+        render_func=lambda ctx: "<div></div>",
+    )
+    reg._refresh_welcome_cards({"token-usage"})
+    qapp.processEvents()
+    qapp.processEvents()
+
+    assert card._welcome_tab_labels[-1] == "用量统计"
+    assert window.size() == before
+    for btn in card._welcome_tab_buttons:
+        assert btn.isVisible()
+        assert tabs.rect().contains(btn.geometry()), (tabs.rect(), btn.geometry())
 
 
 def test_sync_welcome_card_tabs_falls_back_when_current_tab_unloaded(reg, qtbot):

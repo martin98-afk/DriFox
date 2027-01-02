@@ -2143,6 +2143,9 @@ class MessageCard(SimpleCardWidget):
             )
             btn.clicked.connect(self._on_welcome_mode_tab_clicked)
             bar.addWidget(btn)
+            # 已显示的宿主里，Qt 会延迟显示新加的按钮。FlowLayout 会跳过
+            # 隐藏项，立即算高就只剩 4px 边距；先显示按钮再同步宿主高度。
+            btn.show()
             self._welcome_tab_buttons.append(btn)
             self._welcome_tab_ids.append(mode_key)
             self._welcome_tab_labels.append(label)
