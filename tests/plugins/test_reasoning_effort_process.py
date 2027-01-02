@@ -62,6 +62,77 @@ def _desktop():
             windows.append(win)
             return win, session
 
+        # Construct the production window and its actual composer toolbar. The welcome
+        # card deliberately has no displayed messages, but the composer owns a session.
+        from unittest.mock import patch
+        from plugins.qt_frontend.widgets.tab_manager_window import TabManagerWindow
+
+        tm = TabManagerWindow.create_instance()
+        tm.complete_construction()
+        with patch.object(main_widget.OpenAIChatToolWindow, "_global_auto_update_checked", True):
+            win = main_widget.OpenAIChatToolWindow(tm)
+        tm.add_window(win)
+        tm.show()
+        assert dispatch.wait_for(lambda: not win._initialization_in_progress, 30000)
+        assert dispatch.wait_for(lambda: win.effort_btn.isVisible() and win._displayed_session_id is None, 10000)
+        session = win.session_manager.get_current_session()
+        assert win._current_session_id == session.session_id
+        assert win.backend.selected_session_id == session.session_id
+        assert win.effort_btn.isEnabled()
+        assert QApplication.widgetAt(win.effort_btn.mapToGlobal(win.effort_btn.rect().center())) is win.effort_btn
+        print("WELCOME", win._displayed_session_id, win._current_session_id, win.effort_btn.toolTip(), flush=True)
+        QTest.mouseClick(win.effort_btn, Qt.LeftButton)
+        print("WELCOME AFTER", win.effort_btn.toolTip(), flush=True)
+        assert "（medium）" in win.effort_btn.toolTip(), win.effort_btn.toolTip()
+        assert win.effort_btn.label.text() == "均衡"
+        win._update_settings_effort_btn()
+        assert "（medium）" in win.effort_btn.toolTip(), "welcome refresh lost session override"
+        # First send uses the actual composer and captures the transport payload.
+        payload_path = Path(os.environ["DRIFOX_DATA_DIR"]) / "payload.json"
+        win.input_area.setPlainText("welcome-reasoning-test")
+        assert win.input_area.send_btn.isEnabled()
+        QTest.mouseClick(win.input_area.send_btn, Qt.LeftButton)
+        assert dispatch.wait_for(payload_path.exists, 30000)
+        payload = json.loads(payload_path.read_text())
+        assert payload["model"] == model and payload["reasoning_effort"] == "medium", payload
+        payload_path.unlink()
+        assert dispatch.wait_for(lambda: not win._is_streaming and win._displayed_session_id == session.session_id, 30000)
+        # The same real toolbar in the nonempty message-view state still cycles.
+        QTest.mouseClick(win.effort_btn, Qt.LeftButton)
+        assert "（high）" in win.effort_btn.toolTip()
+        assert win.effort_btn.label.text() == "深入"
+        win._update_settings_effort_btn()
+        assert "（high）" in win.effort_btn.toolTip()
+        win.backend.persist_session(session.session_id)
+
+        # Exercise the actual new-chat flow, not a manually nulled ID.
+        win._create_new_session(interactive=True)
+        assert dispatch.wait_for(lambda: win._current_session_id != session.session_id
+                                 and not win.__dict__.get("_history_activation_pending")
+                                 and win._displayed_session_id is None, 30000)
+        win._update_settings_effort_btn()
+        assert "（low）" in win.effort_btn.toolTip()
+        assert win.effort_btn.label.text() == "轻量"
+        QTest.mouseClick(win.effort_btn, Qt.LeftButton)
+        assert "（medium）" in win.effort_btn.toolTip()
+        assert win.effort_btn.label.text() == "均衡"
+        win._update_settings_effort_btn()
+        assert "（medium）" in win.effort_btn.toolTip()
+        new_sid = win._current_session_id
+        win.input_area.setPlainText("new-reasoning-test")
+        QTest.mouseClick(win.input_area.send_btn, Qt.LeftButton)
+        assert dispatch.wait_for(payload_path.exists, 30000)
+        payload = json.loads(payload_path.read_text())
+        assert payload["model"] == model and payload["reasoning_effort"] == "medium", payload
+        payload_path.unlink()
+        assert dispatch.wait_for(lambda: not win._is_streaming and win._displayed_session_id == new_sid, 30000)
+        restored = win.backend._send("restore_history", session.session_id)
+        assert restored.metadata["reasoning_effort_override"]["effort"] == "high"
+        win._display_current_session()
+        win._update_settings_effort_btn()
+        assert "（high）" in win.effort_btn.toolTip()
+        tm.cleanup()
+
         win, session = create("effort-A")
         other, foreign = create("effort-B")
         sid = session.session_id

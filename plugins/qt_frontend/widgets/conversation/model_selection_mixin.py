@@ -878,6 +878,12 @@ class ModelSelectionMixin(ConversationHost):
         self._update_balance_display()
         self._update_settings_effort_btn()
 
+    def _composer_effort_session_id(self):
+        # The welcome page intentionally clears _displayed_session_id: it
+        # renders no message cards, but the composer still belongs to the
+        # current (worker-bound) draft/session, just like sending a message.
+        return self._current_session_id or self._displayed_session_id
+
     def _update_settings_effort_btn(self, data=None):
         """仅在启用分级思考时展示模型支持的强度。"""
         if not hasattr(self, "effort_btn"):
@@ -888,7 +894,7 @@ class ModelSelectionMixin(ConversationHost):
             from ...dependencies import model_selection
 
             if data is None:
-                data = model_selection.describe_effort(None, self._get_session_model_config(self._displayed_session_id))
+                data = model_selection.describe_effort(None, self._get_session_model_config(self._composer_effort_session_id()))
             effort, values = data["value"], data["values"]
         self.effort_btn.set_level(effort, values)
         self.effort_btn.setVisible(bool(effort))
@@ -908,8 +914,9 @@ class ModelSelectionMixin(ConversationHost):
         """
         if not self._current_model_name:
             return
-        sid = self._displayed_session_id
-        if not sid or not self.backend:
+        sid = self._composer_effort_session_id()
+        if not sid or not self.backend or self.__dict__.get("_history_activation_pending"):
+            _bottom_notice(self, InfoBar.warning, "思考强度未更新", "请在会话准备完成后重试。")
             return
         try:
             result = self.backend.session_effort(
@@ -919,10 +926,14 @@ class ModelSelectionMixin(ConversationHost):
             logger.warning("[EffortCycle] 执行端未能更新思考强度")
             _bottom_notice(self, InfoBar.warning, "思考强度未更新", "请稍后重试，或重启应用。")
             return
-        if not result.get("ok") or not result.get("changed"):
+        if not result.get("ok"):
+            logger.warning("[EffortCycle] 执行端拒绝更新思考强度: {}", result.get("error", ""))
+            _bottom_notice(self, InfoBar.warning, "思考强度未更新", result.get("error") or "请重新选择模型后重试。")
+            return
+        if not result.get("changed"):
             return
         data = result["effort"]
-        if (sid == self._displayed_session_id and result.get("selected")
+        if (sid == self._composer_effort_session_id() and result.get("selected")
                 and (data["provider"], data["model"]) == (self._current_provider_name, self._current_model_name)):
             self._session_dirty = True
             self._update_settings_effort_btn(data)
