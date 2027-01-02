@@ -1,14 +1,4 @@
-"""Desktop execution lifecycle: process activation, storage readiness and final commit.
-
-The frontend decides when its UI is ready to start/close; backend_host owns the
-execution connection and writer boundary. No database or process handle is returned.
-"""
-
-
-def start():
-    from . import _activate_desktop
-
-    return _activate_desktop()
+"""桌面存储就绪和退出屏障。进程启停由当前代服务入口绑定。"""
 
 
 def storage_ready():
@@ -23,9 +13,3 @@ def flush():
     from ..dependencies import finish_storage
 
     return finish_storage()
-
-
-def stop():
-    from . import _stop_desktop
-
-    return _stop_desktop()

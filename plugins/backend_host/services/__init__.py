@@ -128,7 +128,7 @@ def register_system(services):
     if services.surface == "runtime":
         from .api import register as register_api
 
-        register_api(services)
+        register_api(services, start=_activate_desktop, stop=_stop_desktop)
         services.provide("register_entries", _entries)
         services.provide("desktop", _desktop)
         services.provide("activate_desktop", _activate_desktop)
