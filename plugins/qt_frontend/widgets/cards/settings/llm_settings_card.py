@@ -4648,6 +4648,79 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
 
     # ── 左侧导航 + 分页 ──────────────────────────────
 
+    def _build_nav_brand(self, parent) -> QWidget:
+        """整窗设置页左上角的软件品牌（icon + DriFox 名字，与主窗口逐像素对齐）。
+
+        以浮层挂在导航框 y=4、高 42 的预留带里（不参与导航竖向布局），
+        完全复刻主窗口品牌行参数：Windows/Linux 边距/间距与 _ensure_brand_row
+        相同（logo 落窗口 (20,13)，字标 (52,14)）；macOS 对齐标题栏品牌
+        （交通灯占据 x<76，logo 落 (76,9)，20px + 7px 间距 + 16px 字标）。
+        """
+        row = QWidget(parent)
+        row.setObjectName("settingsNavBrand")
+        row.setFixedHeight(42)
+        lay = QHBoxLayout(row)
+        if sys.platform == "darwin":
+            # 标题栏品牌：交通灯留白 66 + 品牌盒左距 10 = x76；行顶 4 + 5 = y9
+            from ...custom_title_bar import CustomTitleBar
+
+            lay.setContentsMargins(CustomTitleBar.MAC_TRAFFIC_LIGHT_PAD + 10, 5, 0, 0)
+            lay.setSpacing(7)
+            logo_size = 20
+            vertical = Qt.AlignLeft | Qt.AlignTop
+        else:
+            # 主窗口品牌行在窗口 (10,4) 且内部左距 10：浮层同为 y4，故左距 20
+            lay.setContentsMargins(20, 0, 6, 0)
+            lay.setSpacing(8)
+            logo_size = 24
+            vertical = Qt.AlignVCenter
+        logo = QLabel(row)
+        logo.setFixedSize(logo_size, logo_size)
+        logo.setScaledContents(True)
+        src = logo_size * 3
+        logo.setPixmap(QIcon(":/icons/drifox.ico").pixmap(src, src))
+        logo.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        lay.addWidget(logo, 0, vertical)
+        title = QLabel("DriFox", row)
+        title.setObjectName("settingsNavBrandTitle")
+        title.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        lay.addWidget(title, 0, vertical)
+        lay.addStretch(1)
+        self._nav_brand_logo = logo
+        self._nav_brand_title = title
+        self._apply_nav_brand_style()
+        return row
+
+    def _sync_nav_brand_geometry(self) -> None:
+        """品牌浮层跟随导航框宽度（导航框在整窗模式下固定宽度）。"""
+        nav = self.__dict__.get("_nav_frame")
+        brand = self.__dict__.get("_nav_brand")
+        if nav is None or brand is None:
+            return
+        brand.setGeometry(0, 4, max(0, nav.width()), 42)
+
+    def _apply_nav_brand_style(self) -> None:
+        """品牌字标样式：衬线族链取首个已安装字体，字号固定不随 UI 字号缩放。"""
+        title = self.__dict__.get("_nav_brand_title")
+        if title is None:
+            return
+        from PyQt5.QtGui import QFontDatabase
+
+        from ....utils.design_tokens import set_style_sheet_if_changed
+        from ...custom_title_bar import CustomTitleBar
+
+        family = self.__dict__.get("_nav_brand_family")
+        if family is None:
+            installed = set(QFontDatabase().families())
+            family = next((n for n in CustomTitleBar.BRAND_FONT_FAMILIES if n in installed), "serif")
+            self._nav_brand_family = family
+        size = 16 if sys.platform == "darwin" else 18
+        set_style_sheet_if_changed(
+            title,
+            f"color: {Colors.TEXT_PRIMARY}; background: transparent;"
+            f" font-family: '{family}'; font-size: {size}px; font-weight: bold;",
+        )
+
     def _build_side_nav(self) -> QFrame:
         """构建左侧导航面板：分组标题 + 图标导航项，顶部对齐，超高可滚动"""
         self._nav_buttons = {}
@@ -4660,6 +4733,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         outer = QVBoxLayout(nav)
         outer.setContentsMargins(9, 9, 9, 4)
         outer.setSpacing(5)
+        # 整窗模式左上角品牌浮层（icon + DriFox）：占据标题栏 46px 留白带，
+        # 不参与竖向布局，导航标题及以下内容位置不变。
+        self._nav_brand = self._build_nav_brand(nav)
+        self._nav_brand.setVisible(False)
         self._nav_title = QLabel("系统设置", nav)
         self._nav_title.setObjectName("settingsNavTitle")
         self._nav_title.setVisible(False)
@@ -4756,6 +4833,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         nav.setFixedWidth(self._nav_target_width(widest))
         self._nav_full_width = nav.width()  # 全宽模式收起/展开动画的目标宽度
         self._nav_frame = nav
+        nav.installEventFilter(self)
+        self._sync_nav_brand_geometry()
         # 供动态插件 tab 按钮插入（_sync_plugin_tabs）
         self._nav_body_layout = body_layout
         return nav
@@ -5131,6 +5210,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             and event.type() in (QEvent.Resize, QEvent.Show)
         ):
             self._sync_page_column_width()
+        if obj is self.__dict__.get("_nav_frame") and event.type() == QEvent.Resize:
+            self._sync_nav_brand_geometry()
         return super().eventFilter(obj, event)
 
     def _set_active_page(self, tab_id: str):
@@ -5215,6 +5296,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         bar_layout = self.__dict__.get("_bar_layout")
         scroll_area = self.__dict__.get("scroll_area")
         nav_frame = self.__dict__.get("_nav_frame")
+        nav_brand = self.__dict__.get("_nav_brand")
         nav_title = self.__dict__.get("_nav_title")
         nav_back = self.__dict__.get("_nav_back_btn")
         page_title = self.__dict__.get("_page_title")
@@ -5256,6 +5338,10 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             if scroll_area is not None:
                 scroll_area.setFrameShape(QFrame.NoFrame)
                 scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            if nav_brand is not None:
+                self._sync_nav_brand_geometry()
+                nav_brand.setVisible(True)
+                nav_brand.raise_()
             if nav_title is not None:
                 nav_title.setVisible(True)
             if nav_back is not None:
@@ -5287,6 +5373,8 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
                     scroll_area.setFrameShape(snapshot["scroll_frame"])
                 if snapshot.get("scroll_vpolicy") is not None:
                     scroll_area.setVerticalScrollBarPolicy(snapshot["scroll_vpolicy"])
+            if nav_brand is not None:
+                nav_brand.setVisible(False)
             if nav_title is not None:
                 nav_title.setVisible(False)
             if nav_back is not None:
@@ -5303,6 +5391,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
             width = self._nav_target_width(widest)
             self._nav_full_width = width
             nav_frame.setFixedWidth(width)
+            self._sync_nav_brand_geometry()
         self._refresh_nav_back_icon()
         self._update_content_height_lock()
         self._sync_page_column_width()
@@ -5869,6 +5958,7 @@ class LLMSettingsCard(SystemCardFrame, CapabilityActions):
         _TRC.timer_start("llm_nav")
         if self._nav_frame is not None:
             set_style_sheet_if_changed(self._nav_frame, self._nav_frame_style())
+        self._apply_nav_brand_style()
         set_style_sheet_if_changed(
             self.title_label,
             f"color: {Colors.TEXT_PRIMARY}; {get_font_family_css()} {font_size_css(16)} font-weight: 600;",

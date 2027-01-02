@@ -5,6 +5,7 @@ import pytest
 
 pytest.importorskip("PyQt5")
 
+from PyQt5.QtCore import QPoint
 from PyQt5.QtWidgets import QWidget
 
 from plugins.qt_frontend.utils.design_tokens import Colors
@@ -28,6 +29,10 @@ def test_settings_card_fullwindow_layout_and_back_button(qtbot, qapp):
     assert card._bar_layout.contentsMargins().top() <= 16
     assert card.title_label.isHidden() and card.close_btn.isHidden()
     assert not card._nav_back_btn.isHidden()
+    assert not card._nav_brand.isHidden() and not card._nav_brand_title.isHidden()
+    assert not card._nav_brand_logo.pixmap().isNull()
+    # 品牌行占位不挤动导航内容（原 46px 顶留白 = 上距 4 + 行高 37 + 间距 5）
+    assert card._nav_title.mapTo(card._nav_frame, QPoint(0, 0)).y() == 46
     assert Colors.TEXT_ACCENT in card._nav_frame.styleSheet()
 
     closed = []
@@ -39,6 +44,7 @@ def test_settings_card_fullwindow_layout_and_back_button(qtbot, qapp):
     card.set_fullwindow_mode(False)
     assert card._nav_frame.width() <= LLMSettingsCard._NAV_WIDTH_MAX
     assert not card.title_label.isHidden()
+    assert card._nav_brand.isHidden()
 
 
 @pytest.fixture()
@@ -74,6 +80,41 @@ def tm_with_settings(qtbot, qapp, monkeypatch):
         qapp.processEvents()
         TabManagerWindow._instance = None
         CardManager.reset_instance()
+
+
+def test_settings_fullwindow_brand_matches_main_window_position(tm_with_settings, qapp):
+    """设置页左上角品牌（icon + DriFox 名字）与主窗口同坐标，不随整窗切换移动。"""
+    tm, mgr, card, _other = tm_with_settings
+    bar = tm.titleBar
+    main_logo = bar._brand_logo.mapTo(tm, QPoint(0, 0))
+    main_title = bar._brand_title.mapTo(tm, QPoint(0, 0))
+
+    mgr.show_card("settings", GLOBAL_WINDOW_ID)
+    qapp.processEvents()
+    assert tm._settings_fullwindow_active is True
+    assert card._nav_brand.isVisible() and card._nav_brand_title.isVisible()
+    assert card._nav_brand_logo.mapTo(tm, QPoint(0, 0)) == main_logo
+    assert card._nav_brand_title.mapTo(tm, QPoint(0, 0)) == main_title
+    assert card._nav_brand_logo.size() == bar._brand_logo.size()
+    assert card._nav_brand_title.font().family() == bar._brand_title.font().family()
+
+
+def test_settings_nav_brand_clears_mac_traffic_lights(monkeypatch):
+    """macOS 上图标放在 66px 交通灯留白之后，与主窗口标题栏品牌同起点。"""
+    import sys
+
+    from plugins.qt_frontend.widgets.custom_title_bar import CustomTitleBar
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    holder = LLMSettingsCard.__new__(LLMSettingsCard)
+    parent = QWidget()
+    row = LLMSettingsCard._build_nav_brand(holder, parent)
+    margins = row.layout().contentsMargins()
+    assert margins.left() == CustomTitleBar.MAC_TRAFFIC_LIGHT_PAD + 10 == 76
+    assert margins.top() == 5
+    assert row.layout().spacing() == 7
+    assert holder._nav_brand_logo.size().width() == 20
+    parent.deleteLater()
 
 
 def test_settings_fullwindow_enters_swaps_and_returns(tm_with_settings, qtbot, qapp):
