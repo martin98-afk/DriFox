@@ -458,14 +458,23 @@ class SettingsWebPage(QWidget):
         self._view.loadFinished.connect(self._on_load_finished)
 
     def _on_initial_frame(self) -> None:
-        # 空文档也会发帧。等 JS 测到内容且合成帧已到达再撤掉占位。
-        if self._content_height and self.sender() is self._view:
+        # JS 测高可能先测到空容器（实测 20px），随后的合成帧仍全透明。
+        # 等到软件帧真正带内容再交接，原生表面保持原有帧到达契约。
+        if self._content_height and self.sender() is self._view and self._initial_content_ready():
             self._finish_placeholder()
+
+    def _initial_content_ready(self) -> bool:
+        view = self._view
+        return view is not None and view.initial_frame_has_ink() is not False
 
     def _on_placeholder_timeout(self) -> None:
         if self._content_height:
-            # 网页已量高但没有新帧时，保留原来的 500ms 撤占位兜底。
-            self._finish_placeholder()
+            # 静态页可能先送达最终帧、后回报高度；检查保留帧而非无条件撤占位。
+            if self._initial_content_ready():
+                self._finish_placeholder()
+            elif self._waiting_for_content and self.isVisible():
+                self._load_stalled = True
+                self.update()
             return
         if not self._waiting_for_content or self._view is None or not self.isVisible():
             return
@@ -491,6 +500,8 @@ class SettingsWebPage(QWidget):
             self._load_stalled = False
             self._view.framePresented.disconnect(self._on_initial_frame)
             self.update()
+            # 占位期间保留可读的最小高度；退出当前渲染回调后再按实际高度收缩。
+            QTimer.singleShot(0, self._apply_height)
 
     def paintEvent(self, event):  # noqa: N802 - Qt 回调
         super().paintEvent(event)
@@ -505,7 +516,10 @@ class SettingsWebPage(QWidget):
         painter.setPen(ink)
         status = "正在加载设置…"
         if self._load_stalled:
-            status = "设置组件启动较慢，稍后会自动显示" if self._waiting_for_renderer else "设置页暂未响应，切换页面后可重试"
+            if self._content_height:
+                status = "设置内容正在渲染…"
+            else:
+                status = "设置组件启动较慢，稍后会自动显示" if self._waiting_for_renderer else "设置页暂未响应，切换页面后可重试"
         painter.drawText(QRect(16, 0, self.width() - 32, 30), Qt.AlignLeft | Qt.AlignVCenter, status)
         painter.setPen(Qt.NoPen)
         for i, y in enumerate((34, 114, 194)):
@@ -1067,6 +1081,9 @@ class SettingsWebPage(QWidget):
             if self._viewport_scroll:
                 cap = min(cap, max(320, viewport - 4))
         target, inner = _committed_height_for(self._content_height, cap, viewport)
+        if self._waiting_for_content:
+            # 不要把首个 20px 的空容器测量压扁为一条无法显示骨架的空白。
+            target = min(cap, max(target, 320))
         self._inner_scroll = inner
         if self._wheel_forwarder is not None:
             self._wheel_forwarder.enabled = not inner

@@ -2021,6 +2021,29 @@ class ServoView(QWidget):
             self._fallback_surface(exc)
             self._send("presented")
 
+    def initial_frame_has_ink(self) -> bool | None:
+        """透明文档首帧是否已有可见像素。只在需要撤掉加载占位时调用。
+
+        原生 IOSurface 不做 GPU 读回；None 表示沿用宿主帧到达判据。
+        软件图像在 Qt 自有缓冲内，以小尺寸 C++ 缩图检查 alpha，不扫描/复制完整帧。
+        """
+        if self._surface_widget is not None:
+            return None
+        image = self._image
+        if image.isNull():
+            return False
+        if not image.hasAlphaChannel():
+            return True
+        sample = image.scaled(
+            min(48, image.width()), min(48, image.height()),
+            Qt.IgnoreAspectRatio, Qt.SmoothTransformation,
+        )
+        return any(
+            sample.pixel(x, y) >> 24
+            for y in range(sample.height())
+            for x in range(sample.width())
+        )
+
     def _can_present_stale_frame(self, width, height) -> bool:
         """resize 拖拽中到达的旧尺寸帧能否拉伸呈现。
 

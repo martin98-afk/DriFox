@@ -3,11 +3,22 @@
 import pytest
 from PyQt5 import sip
 from PyQt5.QtCore import QCoreApplication, QEvent
+from PyQt5.QtGui import QImage, QColor
 from PyQt5.QtWebChannel import QWebChannel
 
 from plugins.qt_frontend.widgets.cards.settings.web_settings_page import SettingsPageBridge, SettingsWebPage
 from plugins.qt_frontend.widgets.servo_channel import LocalDocumentTransport
 from plugins.qt_frontend.widgets.servo_view import ServoView
+
+
+def _present_ink(view):
+    image = QImage(64, 64, QImage.Format_RGBA8888)
+    image.fill(QColor("transparent"))
+    for x in range(4, 40):
+        for y in range(4, 20):
+            image.setPixelColor(x, y, QColor("black"))
+    view._image = image
+    view.framePresented.emit()
 
 
 @pytest.fixture
@@ -48,7 +59,7 @@ def test_late_settings_callbacks_cannot_complete_a_different_page(page):
     assert page._loading and page._waiting_for_content and not page._content_height
     page._view.loadFinished.emit(True)
     page._bridge.reportHeight(417)
-    page._view.framePresented.emit()
+    _present_ink(page._view)
     assert results == [True]
     assert not page._loading and not page._waiting_for_content and page._content_height == 417
 
@@ -91,9 +102,9 @@ def test_foreground_settings_retries_an_unresponsive_load_once(page, qtbot):
     assert page._view is not second
     assert not page._load_stalled
     page._bridge.reportHeight(315)
-    page._view.framePresented.emit()
+    _present_ink(page._view)
     assert not page._placeholder_timer.isActive() and not page._waiting_for_content
-    assert page._committed_height == 315
+    qtbot.waitUntil(lambda: page._committed_height == 315)
 
 
 def test_settings_does_not_restart_hidden_or_loaded_pages(page, qtbot, monkeypatch):
@@ -112,7 +123,7 @@ def test_settings_does_not_restart_hidden_or_loaded_pages(page, qtbot, monkeypat
     qtbot.waitUntil(lambda: bool(calls), timeout=1000)
     assert page._view is view
     page._bridge.reportHeight(420)
-    view.framePresented.emit()
+    _present_ink(view)
     assert calls == ["measure"]
     assert not page._placeholder_timer.isActive()
     assert page._content_height == 420
@@ -202,6 +213,36 @@ def test_cold_renderer_gets_its_own_deadline_before_the_document(page, qtbot, mo
     page._view.loadStarted.emit()
     page._view.loadFinished.emit(True)
     page._bridge.reportHeight(315)
-    page._view.framePresented.emit()
+    _present_ink(page._view)
     assert not page._waiting_for_renderer and not page._waiting_for_content
     assert not page._placeholder_timer.isActive()
+
+
+def test_blank_frame_does_not_withdraw_placeholder_or_shrink_it(page, qtbot):
+    page.show()
+    view = page._view
+    transparent = QImage(64, 64, QImage.Format_RGBA8888)
+    transparent.fill(QColor("transparent"))
+    view._image = transparent
+    page._bridge.reportHeight(20)
+    view.framePresented.emit()
+    assert page._waiting_for_content
+    assert page._committed_height >= 320
+    page._on_placeholder_timeout()
+    assert page._waiting_for_content
+    page._bridge.reportHeight(237)
+    view.framePresented.emit()
+    assert page._waiting_for_content
+    _present_ink(view)
+    assert not page._waiting_for_content
+    qtbot.waitUntil(lambda: page._committed_height == 237)
+
+
+def test_static_content_frame_before_height_uses_retained_frame(page, qtbot):
+    page.show()
+    _present_ink(page._view)
+    assert page._waiting_for_content
+    page._bridge.reportHeight(120)
+    page._on_placeholder_timeout()
+    assert not page._waiting_for_content
+    qtbot.waitUntil(lambda: page._committed_height == 120)
