@@ -321,10 +321,14 @@ class HistorySessionMixin(ConversationHost):
         self._remember_temp_session(previous_session)
         had_messages = bool(previous_session and previous_session.messages)
         create_async = getattr(self.backend, "create_session_async", None) if interactive else None
-        if callable(create_async) and not defer_session_start_hook and not handoff:
-            # 保留旧卡片到回执到达；发送和后续导航走既有导航闸门。
+        bind_async = getattr(self.backend, "bind_ui_session_async", None) if interactive else None
+        if callable(create_async) and callable(bind_async) and not defer_session_start_hook and not handoff:
+            # 两次回执共享同一导航闸门；绑定成功前，输入和卡片仍归旧会话。
             from types import SimpleNamespace
             from weakref import ref
+
+            from PyQt5 import sip
+            from PyQt5.QtCore import QTimer
 
             pending = {"previous": previous_session, "next": None, "request": SimpleNamespace(session_id=None)}
             self._history_activation_pending = pending
@@ -333,36 +337,64 @@ class HistorySessionMixin(ConversationHost):
             owner = ref(self)
             _t2 = _time.perf_counter()
 
-            def settled(session, error):
-                from PyQt5 import sip
-                from PyQt5.QtCore import QTimer
-
+            def live_view():
                 view = owner()
-                if view is None or sip.isdeleted(view) or view.__dict__.get("_is_destroyed"):
-                    return
-                if view.__dict__.get("_history_activation_pending") is not pending:
-                    return
+                if (view is not None and not sip.isdeleted(view) and not view.__dict__.get("_is_destroyed")
+                        and view.__dict__.get("_history_activation_pending") is pending):
+                    return view
+                return None
+
+            def finish(view):
+                view._history_activation_pending = None
+                if next_action := pending["next"]:
+                    QTimer.singleShot(0, next_action)
+
+            def fail(view, error):
                 try:
-                    view._pending_session_hook = False
-                    if error is not None or session is None:
-                        logger.warning(f"新建会话失败: {error}")
-                        InfoBar.error("新建会话失败", "请重试。", parent=view.window())
-                        return
-                    view._reset_cards_for_new_session(keep_home, previous_session=previous_session)
-                    view._finish_new_session(session, keep_home, had_messages, keep_worktree, handoff, project_switch,
-                                             (_t0, _t1, _t2, _time.perf_counter()))
-                    host = TabManagerWindow.get_instance()
-                    if host and host.get_current_window() is view and (strip := getattr(host, "_activity_strip", None)):
-                        strip.set_active_session(session.session_id)
+                    logger.warning(f"新建会话失败: {error}")
+                    InfoBar.error("新建会话失败", "请重试。", parent=view.window())
                 finally:
-                    view._history_activation_pending = None
-                    if next_action := pending["next"]:
-                        QTimer.singleShot(0, next_action)
+                    finish(view)
+
+            def created(session, error):
+                if (view := live_view()) is None:
+                    return
+                view._pending_session_hook = False
+                if error is not None or session is None:
+                    fail(view, error)
+                    return
+
+                def selected(_bound, select_error):
+                    if (view := live_view()) is None:
+                        return
+                    # select 返回的 bool 是 runner 是否就绪，并非会话 ID 是否选中。
+                    if select_error is not None or view.backend.selected_session_id != session.session_id:
+                        fail(view, select_error or "执行端未选中新会话")
+                        return
+                    try:
+                        view._reset_cards_for_new_session(keep_home, previous_session=previous_session)
+                        view._finish_new_session(
+                            session, keep_home, had_messages, keep_worktree, handoff, project_switch,
+                            (_t0, _t1, _t2, _time.perf_counter()), backend_bound=True,
+                        )
+                        host = TabManagerWindow.get_instance()
+                        if host and host.get_current_window() is view and (strip := getattr(host, "_activity_strip", None)):
+                            strip.set_active_session(session.session_id)
+                    finally:
+                        finish(view)
+
+                try:
+                    view._mark_new_session_temporary(session)
+                    view._prepare_new_session_model(session, keep_worktree, handoff)
+                    bind_async(session.session_id, session, selected)
+                except Exception as exc:
+                    if live_view() is not None:
+                        fail(view, exc)
 
             try:
-                create_async(settled)
+                create_async(created)
             except Exception as exc:
-                settled(None, exc)
+                created(None, exc)
             return
         self._reset_cards_for_new_session(keep_home)
         _t2 = _time.perf_counter()
@@ -409,15 +441,27 @@ class HistorySessionMixin(ConversationHost):
         self._virtual_scroll_timer.stop()
 
 
-    def _finish_new_session(self, session, keep_home, had_messages, keep_worktree, handoff, project_switch, timing):
-        import time as _time
-
-        _t0, _t1, _t2, _t3 = timing
+    def _mark_new_session_temporary(self, session):
         # 临时对话页：页内新建的会话标记临时（自动保存守卫链据此跳过落库）
         session.is_temp = bool(self.__dict__.get("_is_temp_scope", False))
         if session.is_temp:
             _edit_session(self, session, "temporary", enabled=True)
 
+
+    def _prepare_new_session_model(self, session, keep_worktree, handoff):
+        # 交接延续原任务，包括只有 keep_worktree 标记的旧版交接。
+        if not handoff and not keep_worktree:
+            self._select_new_session_model()
+        self._store_window_model_for_session(session)
+
+    def _finish_new_session(
+        self, session, keep_home, had_messages, keep_worktree, handoff, project_switch, timing, *, backend_bound=False,
+    ):
+        import time as _time
+
+        _t0, _t1, _t2, _t3 = timing
+        if not backend_bound:
+            self._mark_new_session_temporary(session)
         # 💡 内存优化：释放旧会话在 HistoryManager 中的消息数据（可被 SQLite 恢复）
         # 在 create_session 之后执行，确保 _evict_if_needed 已淘汰旧会话
         self._current_session_id = session.session_id
@@ -429,15 +473,14 @@ class HistorySessionMixin(ConversationHost):
         # 新会话不显示旧会话的排队（_refresh_queue_card 按当前会话过滤）。
         # 必须在 _current_session_id 更新之后刷新，否则过滤的仍是旧会话 id。
         self._refresh_queue_card()
-        # 交接延续原任务，包括只有 keep_worktree 标记的旧版交接。
-        if not handoff and not keep_worktree:
-            self._select_new_session_model()
-        self._store_window_model_for_session(session)
-        # [统一会话] 新会话绑定 UI（组件就绪时立即建该会话 runner 引擎）
+        # 同步入口仍立即绑定；交互入口已获得执行端回执。
+        if not backend_bound:
+            self._prepare_new_session_model(session, keep_worktree, handoff)
         try:
-            self.backend.bind_ui_session(session.session_id, session)
+            if not backend_bound:
+                self.backend.bind_ui_session(session.session_id, session)
             self._publish_session_bound(session.session_id)
-        except Exception as exc:  # noqa: BLE001 - 绑定失败不拦新建会话
+        except Exception as exc:  # noqa: BLE001 - 保持同步入口的原有降级行为
             logger.warning(f"[UnifiedSession] 新建会话绑定 UI 失败: {exc}")
         # 普通会话：清团队投影并恢复用户权限/默认智能体（引擎已绑定）
         self._restore_normal_session_context()

@@ -24,3 +24,25 @@ def test_create_session_waits_for_async_receipt_without_sync_transport(monkeypat
     complete(reply)
     done.assert_called_once_with(session, None)
     remote.assert_not_called()
+
+
+def test_select_new_session_waits_for_async_receipt_without_sync_transport(monkeypatch):
+    views = connection.SessionViews()
+    remote = Mock(side_effect=AssertionError("sync select must not be called"))
+    views.clients['t'] = {'exchange': remote}
+    views.views['t'] = {}
+    views.versions['t'] = 1
+    done = Mock()
+    submissions = []
+    monkeypatch.setattr(connection, 'submit', lambda op, callback, **kw: submissions.append((op, callback, kw)))
+    monkeypatch.setattr(views, '_accept', Mock(return_value=True))
+    views.command('t', 'submit_select_session', done, 'new-id')
+    op, complete, payload = submissions.pop()
+    assert op is remote and payload['name'] == 'select' and payload['kind'] == 'command'
+    assert payload['args'] == ['new-id']
+    done.assert_not_called()
+    reply = Future()
+    reply.set_result((True, None, None))
+    complete(reply)
+    done.assert_called_once_with(True, None)
+    remote.assert_not_called()

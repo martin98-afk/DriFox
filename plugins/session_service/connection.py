@@ -424,7 +424,7 @@ class SessionViews:
         if settled is not None:
             single_result = name in (
                 "activate_history", "is_session_pinned", "team_view_snapshot", "team_management_snapshot",
-                "workspace_team_scope", "create_session",
+                "workspace_team_scope", "create_session", "select",
             )
 
             def complete(reply):
@@ -596,9 +596,10 @@ class SessionViews:
             client["history_activation_generation"] = generation
             kwargs["generation"] = generation
             return self._request("command", token, "activate_history", payload, kwargs, settled=settled)
-        if name == "submit_create_session":
-            settled, = args
-            return self._request("command", token, "create_session", (), kwargs, settled=settled)
+        if name in ("submit_create_session", "submit_select_session"):
+            settled, *payload = args
+            command = "create_session" if name == "submit_create_session" else "select"
+            return self._request("command", token, command, payload, kwargs, settled=settled)
         if name in ("commit_generated_title", "refresh_management_session"):
             settled, *payload = args
             return self._request("command", token, name, payload, kwargs, settled=settled)

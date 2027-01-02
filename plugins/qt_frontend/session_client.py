@@ -283,6 +283,11 @@ class SessionClient(QObject):
 
     set_session_model = partialmethod(_send, "set_session_model")
     bind_ui_session = partialmethod(_send, "select")
+
+    def bind_ui_session_async(self, sid, session, settled):
+        self.__dict__.pop("_activation_projection", None)
+        return self._transport.command(self._key, "submit_select_session", settled, sid, session)
+
     ensure_session_runner = partialmethod(_send, "ensure_runner")
     reload_global_hooks = partialmethod(_send, "reload_hooks")
     ensure_team_start = partialmethod(_send, "ensure_team_start")
