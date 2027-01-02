@@ -214,3 +214,24 @@ def test_compact_auto_preserves_pins_direct_modes_and_discovery():
     assert conversation_tools(schemas, settings=_config("full"), compact=True) == schemas
     direct = {s["function"]["name"] for s in schemas}
     assert conversation_tools(schemas, settings=cfg, direct_names=direct, compact=True) == schemas
+
+
+def test_discovery_honors_revoked_management_even_with_old_registry(monkeypatch):
+    from plugins.tool_backend import dependencies
+    from plugins.tool_backend.toolkit.registry import ToolRegistry
+    from plugins.tool_backend.toolkit.tool_loading import can_discover
+
+    stale = Mock()
+    stale.get.return_value = SimpleNamespace(schema=_schemas("manage_capabilities")[0])
+    stale.apply_schema_filters.side_effect = lambda schemas, ctx: schemas
+    monkeypatch.setattr(ToolRegistry, "get_instance", lambda: stale)
+    cfg = dependencies.base_settings()
+    item = cfg.ai_capability_management
+    original = item.value
+    try:
+        item.value = False
+        assert not can_discover("manage_capabilities", "old", ())
+        assert not can_discover("manage_settings", "old", ())
+        stale.get.assert_not_called()
+    finally:
+        item.value = original

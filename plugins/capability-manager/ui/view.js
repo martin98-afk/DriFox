@@ -166,13 +166,18 @@ registerPage('capabilities', function (row) {
             line.append(field);
             return box;
         }
-        const ai=control('AI 接管','ai_capability_management',info.managed,'允许 AI 按要求管理工具、常用技能、钩子，以及可编辑的软件设置和插件配置');
+        const ai=control('AI 接管','ai_capability_management',info.managed,'新会话可按要求管理常驻/按需工具、常用技能、钩子和开放设置；不改变工具启用权限');
         if(!info.managerAvailable&&!info.managed){
             ai.disabled=true;
             ai.title='请先在工具中启用能力管理工具';
         }
         control('按需调用','tool_loading',info.mode==='auto',
             info.ready?'新对话中只常驻基础和固定工具，其余按需查找':'需先启用工具搜索和中转，当前仍加载全部工具');
+        if(info.managed){
+            const refresh=button('刷新当前会话',()=>bridge.invoke('capability:refresh-session'));
+            refresh.title='在会话空闲时更新当前能力版本，保留会话和历史。';
+            line.append(refresh);
+        }
         main.append(line);
     }
     function tokenText(info){

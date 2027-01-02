@@ -202,6 +202,15 @@ def subagent(scope_id):
     return get_window_services().get("subagent", scope_id)
 
 
+def mcp_launch_consent(name, argv, source, done):
+    """向用户显示实际启动参数，只返回用户决定的异步回执与撤销操作。"""
+    if not available():
+        return None
+    from .widgets.mcp_confirm_bar import begin_mcp_launch
+
+    return begin_mcp_launch(name, argv, source, done)
+
+
 def confirm_process(plugin, argv, cwd, timeout):
     if not available():
         return False

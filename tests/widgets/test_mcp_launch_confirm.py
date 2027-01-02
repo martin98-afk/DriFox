@@ -204,3 +204,53 @@ def test_launch_in_narrow_panel_keeps_workbench_accessible(qapp, qtbot, monkeypa
     assert reply.result(timeout=1) == "deny"
     bridge._close(reply)
     bridge.deleteLater()
+
+
+def test_callback_confirmation_only_follows_native_button(qapp, monkeypatch):
+    from plugins.qt_frontend.qt import PushButton
+
+    parent = QWidget()
+    bridge = mcp_confirm_bar._ConfirmBridge(qapp)
+    monkeypatch.setattr(TabManagerWindow, "get_instance", lambda: parent)
+    monkeypatch.setattr(mcp_confirm_bar, "_bridge", bridge)
+    choices = []
+    try:
+        cancel = mcp_confirm_bar.begin_mcp_launch("fixture", ["python", "test.py"], "fixture", choices.append)
+        assert callable(cancel)
+        qapp.processEvents()
+        assert choices == []
+        bar, = bridge._bars.values()
+        buttons = {btn.text(): btn for btn in bar.findChildren(PushButton)}
+        buttons["仅允许这次"].click()
+        qapp.processEvents()
+        assert choices == ["once"] and not bridge._bars
+        assert not cancel()
+        cancel = mcp_confirm_bar.begin_mcp_launch("fixture", ["python", "test.py"], "fixture", choices.append)
+        qapp.processEvents()
+        assert cancel()
+        qapp.processEvents()
+        assert choices == ["once", None] and not bridge._bars
+    finally:
+        parent.close()
+        bridge.deleteLater()
+        qapp.processEvents()
+
+
+@pytest.mark.asyncio
+async def test_worker_consent_uses_remote_callback_without_local_frontend(monkeypatch):
+    from types import SimpleNamespace
+    from plugins.tool_backend import dependencies
+    from plugins.tool_backend.toolkit.mcp_tools import MCPClientManager
+
+    receipts = []
+    cancelled = []
+
+    def request(name, argv, source, done):
+        receipts.append((name, argv, source))
+        asyncio.get_running_loop().call_soon(done, "deny")
+        return lambda: cancelled.append(True)
+
+    monkeypatch.setattr(dependencies, "mcp_launch_consent", request)
+    monkeypatch.setattr(dependencies, "dispatch", SimpleNamespace(frontend_attached=lambda: False))
+    assert await MCPClientManager._ask_launch_consent("fixture", ["python", "test.py"], "fixture") == "deny"
+    assert receipts == [("fixture", ["python", "test.py"], "fixture")] and cancelled == [True]

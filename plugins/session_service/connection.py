@@ -436,7 +436,7 @@ class SessionViews:
                         sent, queued = bool(result), None
                     elif name in ("team_view_snapshot", "team_management_snapshot", "workspace_team_scope"):
                         sent, queued = result, None
-                    elif name == "commit_generated_title":
+                    elif name in ("commit_generated_title", "refresh_management_session"):
                         sent, queued = bool(result), False
                     else:
                         if not isinstance(result, tuple | list) or len(result) != 2:
@@ -592,7 +592,7 @@ class SessionViews:
             client["history_activation_generation"] = generation
             kwargs["generation"] = generation
             return self._request("command", token, "activate_history", payload, kwargs, settled=settled)
-        if name == "commit_generated_title":
+        if name in ("commit_generated_title", "refresh_management_session"):
             settled, *payload = args
             return self._request("command", token, name, payload, kwargs, settled=settled)
         if name == "queue_message":

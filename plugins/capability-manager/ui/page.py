@@ -190,8 +190,8 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
             fit_parent=True,
             title="允许 AI 接管这些设置吗？",
             content=(
-                "开启后，AI 可以直接保存更改。误操作也会影响后续对话。\n\n"
-                "•  管理常用技能和常驻工具，暂停普通工具。\n"
+                "开启后，新会话可使用 AI 接管；旧会话可手动刷新能力。AI 可以直接保存允许范围内的更改。\n\n"
+                "•  管理常用技能及常驻/按需工具，不改变工具启用权限。\n"
                 "•  创建提示钩子，自动触发时可能产生额外模型费用。\n"
                 "•  修改开放的软件和插件设置，批量切换插件模型、新增子代理等级。\n\n"
                 "查看当前界面和公开设置无需接管。接管工具不提供密钥读写。\n"
@@ -271,6 +271,9 @@ class CapabilityPage(SettingsWebPage, CapabilityActions):
     def dispatch(self, action):
         if action == "capability:close":
             self.closed.emit()
+        elif action == "capability:refresh-session":
+            if self.cfg.ai_capability_management.value is True:
+                self.controller_action("refresh_management_session")
         elif action == "hook:add":
             self.open_hook_editor("", {})
         elif action.startswith("hook:edit:"):

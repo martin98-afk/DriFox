@@ -109,6 +109,7 @@ def register_system(services):
         services.provide("identity", frontend.identity)
         services.provide("hook_draft", frontend.hook_draft)
         services.provide("confirm_process", frontend.confirm_process)
+        services.provide("mcp_launch_consent", frontend.mcp_launch_consent)
         services.provide("subagent", frontend.subagent)
         services.provide("register_entries", _register_entries)
         services.provide("run_desktop", _run_desktop)

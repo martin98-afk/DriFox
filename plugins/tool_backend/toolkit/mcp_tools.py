@@ -892,7 +892,7 @@ def _connection_feedback(name: str, error: str, *, on_demand: bool, config=None)
         return "MCP 启动请求已被拒绝，请停止尝试，等待用户主动要求。"
     if "配置已变更" in error or "启动已取消" in error:
         return "MCP 配置已变更或启动已取消，请停止尝试。"
-    if "无法完成启动确认" in error:
+    if "未提供 MCP 启动确认能力" in error or "无法完成启动确认" in error:
         return "未完成启动确认，请用户在桌面检查 MCP 设置，暂勿重试。"
 
     recovery = mcp_recovery.Recovery.for_server(config) if mcp_recovery.auth_failure(error) else None
@@ -1300,13 +1300,7 @@ class MCPClientManager:
 
         key = server_key("mcp", plugin, conn.name, config_hash(command, argv))
         try:
-            from ..dependencies import mcp_confirm_bar
-
-            from ..dependencies import dispatch
-
-            if not mcp_confirm_bar or not dispatch.frontend_attached():
-                raise PermissionError("未提供 MCP 启动确认能力")
-            decision = await mcp_confirm_bar.ask_mcp_launch(conn.name, argv, source)
+            decision = await self._ask_launch_consent(conn.name, argv, source)
             if decision == "deny":
                 confirm_by_key(key, allow=False)
                 raise PermissionError("用户拒绝了本次 MCP 启动。请等待用户再次要求使用此服务器。")
@@ -1327,6 +1321,44 @@ class MCPClientManager:
                 confirm_by_key(key, allow=True)
         finally:
             clear_pending_confirm(key)
+
+    @staticmethod
+    async def _ask_launch_consent(name, argv, source):
+        """工作进程只等待桌面用户的回执，断线或超时均拒绝启动。"""
+        from drifox_zero.application import notification
+        from ..dependencies import dispatch, mcp_confirm_bar, mcp_launch_consent
+
+        if dispatch.frontend_attached() and mcp_confirm_bar:
+            return await mcp_confirm_bar.ask_mcp_launch(name, argv, source)
+        if mcp_launch_consent:
+            loop = asyncio.get_running_loop()
+            outcome = loop.create_future()
+
+            def settled(decision):
+                def deliver():
+                    if not outcome.done():
+                        outcome.set_result(decision)
+
+                try:
+                    loop.call_soon_threadsafe(deliver)
+                except RuntimeError:
+                    pass
+
+            try:
+                cancel = mcp_launch_consent(name, argv, source, notification(settled))
+            except (LookupError, PermissionError, RuntimeError, OSError) as exc:
+                raise PermissionError("未提供 MCP 启动确认能力") from exc
+            if not callable(cancel):
+                raise PermissionError("未提供 MCP 启动确认能力")
+            try:
+                return await asyncio.wait_for(outcome, timeout=120)
+            finally:
+                try:
+                    cancel()
+                except (ConnectionError, OSError, RuntimeError, PermissionError):
+                    pass
+        # 无 UI 或远端断线不会默认放行。
+        raise PermissionError("未提供 MCP 启动确认能力")
 
     @staticmethod
     async def _serve_session(conn: MCPServerConnection, read_stream, write_stream) -> None:
@@ -2504,6 +2536,7 @@ class MCPClientManager:
             probes = dict(self._probes)
         for item in status:
             current = configured.get(item["name"])
+            item["configured"] = current is not None
             if current:
                 item["enabled"] = bool(current.get("enabled", True))
             item["onDemand"] = bool(current and not item["enabled"] and current.get("onDemand") is True)

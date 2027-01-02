@@ -1837,6 +1837,28 @@ class ChatBackend:
 
         event_bus().publish(ev.SESSION_REMOVED, session_id=sid, window_id=self._window_id)
 
+    def refresh_management_session(self, session_id: str) -> bool:
+        """桌面用户显式刷新选中会话，不修改会话历史、角色或权限。"""
+        from ...dependencies import base_settings, tools_registry
+
+        sid = str(session_id or "")
+        if not sid or sid != self._ui_session_id or not self.owns_session(sid):
+            return False
+        if base_settings().ai_capability_management.value is not True:
+            return False
+        if self.session_removal_busy(sid):
+            return False
+        registry = tools_registry()
+        if not any(registry.has(name) for name in ("manage_capabilities", "manage_settings")):
+            return False
+        if not self._service_instance().refresh_idle_session_version(sid):
+            return False
+        runner = self.session_runner(sid)
+        invalidate = getattr(getattr(runner, "engine", None), "invalidate_tools_snapshot", None)
+        if callable(invalidate):
+            invalidate(sid)
+        return True
+
     def session_removal_busy(self, session_id: str) -> bool:
         """生成、等待派发和最后一次快照写入期间禁止删除或归档。"""
         if self._is_session_pinned(session_id):
