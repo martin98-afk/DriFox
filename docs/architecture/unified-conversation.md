@@ -4,9 +4,14 @@
 > 目标：对话前端只有一套、后端统一服务处理并行会话、活动状态驱动侧栏、资源由服务端集中管控。
 > 参考：DeepSeek Harness（dsh）的 Host `sessionController` + 投影/订阅模型；HanaAgent 的单主进程 + 渲染层切换会话。
 
+> **现状（2027-01-03）**：统一会话架构已落地，代码位于 `plugins/session_backend/core/conversation/`
+> （`ChatBackend` / `ConversationService` / `SessionRunner` / `SessionRuntime`），事件词汇与 `ActivityTable`
+> 位于 `plugins/session_events/`，Qt 视图与 Mixin 位于 `plugins/qt_frontend/`。
+> 下列路径已更新为当前位置；完整现状见 [`current-architecture.md`](./current-architecture.md)。
+
 ## 1. 迁移前的结构与问题
 
-- 一个标签页 = 一个 `OpenAIChatToolWindow`（`app/main_widget.py`，约 2.6 万行）= 一整套前端控件 + 一整套后端：
+- 一个标签页 = 一个 `OpenAIChatToolWindow`（`plugins/qt_frontend/main_widget.py`，约 2.6 万行）= 一整套前端控件 + 一整套后端：
   `ChatBackend`（每窗一个）里各自持有 `SessionManager`、`HookManager`、`QThreadPool`、`ChatEngine`、`ToolExecutor`、`SubAgentManager` 等。
 - 后果：会话越多内存线性上涨；切换会话靠切窗口（`TabManagerWindow._windows`）；并行对话不受控；
   状态散落在窗口字段（`_activity_session`、`_theme_needs_refresh`…）；侧栏 = 已打开的标签页。
@@ -145,13 +150,13 @@
 ## 7. 进展与迁移分期
 
 - **P0 完成**：本设计文档（含 §9 插件迁移）。
-- **P1 完成**：`app/core/conversation/{events,activity,runtime,service}.py` 纯核心：
+- **P1 完成**：`plugins/session_backend/core/conversation/{events,activity,runtime,service}.py` 纯核心：
   状态机、活动表、订阅/快照、并行调度与冷却释放；`tests/core/test_unified_conversation.py`（13 用例）。
 - **P2a 完成**：`ChatBackend` 事件桥（`_wrap_service_bridge` / `_publish_service_event` / `_publish_service_decision`）：
   流式 / 权限 / 问答 / 报错状态实时投影到 `ConversationService` 活动表 + 会话订阅；
   `tests/core/test_backend_activity_bridge.py`（6 用例）。
 - **P2b 核心完成（会话级引擎 / 服务派发 / 订阅事件 / 后台落盘）**：
-  `SessionRunner`（`app/core/conversation/runner.py`，挂 `SessionRuntime.runner`）：`start(PendingRequest)` →
+  `SessionRunner`（`plugins/session_backend/core/conversation/runner.py`，挂 `SessionRuntime.runner`）：`start(PendingRequest)` →
   该会话独立引擎 `send_message`，`stop(request_id)` → 引擎停止，`cleanup()` 释放引擎。
   `ConversationService` 派发优先走 `runner.start`、停止/遗忘优先走 `runner.stop`（无 runner 回落 dispatcher/stopper）。
   `ChatBackend`：`bind_service`（运行时释放钩子清理 runner）、`ensure_session_runner`（每会话独立 `UIEngine` +
@@ -198,7 +203,7 @@
   新建会话完成时统一调用 `_activate_new_session`。启动草稿获得会话 ID 时，工作台原地转移展开状态、
   自动收起标记、当前页签、插件页和右侧卡片的归属。首发只登记已经显示的视图，保留页签实例和当前布局。
   从已有对话另建会话时，工作台按新会话独立初始化。切回原会话时恢复其页签和选中项。
-  `CapabilityPool` host→`UIHost`（`app/plugins/capabilities/ui_host.py`：属性访问动态转发当前活跃窗口；
+  `CapabilityPool` host→`UIHost`（`plugins/qt_frontend/ui_host.py`：属性访问动态转发当前活跃窗口；
   `get_ui_pool` 进程一份池；`_build_ui_capabilities` 走进程池）。
   测试：`tests/plugins/test_ui_registry_scope.py`、`tests/plugins/test_ui_host.py`。
   `register_window` 等插件独立窗口方法按设计保持 window_id（不改）。
@@ -206,14 +211,13 @@
   `_windows` 列表（现恒 ≤1 项，仍被切页/活动条/团队路径读取）与 per-window 重组件共享
   （HookManager/线程池/旧共享引擎）留待后续：单窗口化后 per-window 即进程一份，共享改造收益≈0
   且与窗口生命周期耦合深；引擎已按会话 runner + 服务冷却 sweep 管理。
-- **P5 main_widget 拆解（进行中）**：`app/widgets/conversation/` 包（Mixin + 共享常量/纯函数），
-  `OpenAIChatToolWindow(ToolWindow, HistoryFirstPaintMixin, ReadingPositionMixin, ScrollFollowMixin, AttachmentInputMixin)`
-  （ToolWindow 保持首位基类，兼容 `__mro__[1]` 约定）；已抽：
+- **P5 main_widget 拆解（进行中）**：`plugins/qt_frontend/widgets/conversation/` 包（Mixin + 共享常量/纯函数），
+  `OpenAIChatToolWindow(ToolWindow, 15 个 Mixin)`（2027-01-03 现状：含 Team/ModelSelection/Appearance/Welcome/MessageBatch/HistorySession/HistoryNavigation/MessageActions/Reply/SessionEvents/Project 等；ToolWindow 保持首位基类，兼容 `__mro__[1]` 约定）；已抽：
   - `constants.py`：STREAM_BOTTOM_EVENT_DRIVEN / AT_BOTTOM_TOLERANCE / SCROLL_DIAG / SCROLL_JUMP_SHOW_THRESHOLD /
     SCROLL_MAX_CACHE_TTL / JUMP_SETTLE_* / JUMP_SCROLL_LOCK_*（main_widget 同名 re-export）；
   - `helpers.py`：`image_path_to_data_uri`（原 `_image_path_to_data_uri`）；
   - `history_first_paint_mixin.py`（7 方法）：首屏揭示胶水（`MessageCard` 走 `_message_card_cls()` 动态解析，
-    保持 `patch("app.main_widget.MessageCard")` 有效）。视口内的历史占位计入未就绪项，定位后触发可见区同步。
+    保持 `patch("plugins.qt_frontend.main_widget.MessageCard")` 有效）。视口内的历史占位计入未就绪项，定位后触发可见区同步。
     驻留会话跳过首屏等待，切回时若还有占位也主动同步一次，覆盖滚动条值未变化的情况。
     未渲染的卡片随会话驻留，切回并校准尾段后，只恢复仍在布局中且未渲染的卡片。
   - `reading_position_mixin.py`（4 方法）：会话阅读位置记忆/恢复；

@@ -4,15 +4,18 @@
 > 依据：T1（DeepSeek Harness 理念调研）+ T2（DriFox 现有架构与 UI 插件机制摸底）+ T3（整体插件化方案设计）+ T5（审查意见 7 条）
 > 状态：审查通过（有条件）后修订终稿
 
-> ⚠️ **现状提示（2026-09）：本文件是插件化拆解的方案终稿，正文中的「计划/迁移路径」
-> 多数已落地，且落地演进后部分路径与本文不一致：**
-> - 插件管理器已从 `app/core/plugin_manager.py` 迁至 `app/plugins/managers/plugin_manager.py`
-> - UI 注册表已从 `app/core/ui_plugin_registry.py` 迁至 `app/plugins/registries/ui_plugin_registry.py`
-> - 系统内置插件已从单体 `plugins/system/<comp>/` 拆分为独立插件 `plugins/system-<comp>/`
-> - 引擎目录化：`app/core/engines/ui/engine.py` / `app/core/engines/gateway/engine.py`
-> - Hook 策略已从硬编码枚举升级为可插拔 `HookPolicy` 注册表（scope 分域）
+> ⚠️ **现状提示（2027-01-03 更新）：本文件是 2026-09 的插件化拆解方案终稿，
+> 保留作为架构沿革与设计动机参考。仓库内已无 `app/` 目录，正文中出现的旧路径
+> 均已替换为当前所在位置（详见 [`current-architecture.md`](./current-architecture.md)）：**
+> - `plugins/` 下 79 份 `.drifox-plugin/plugin.json`；26 个服务插件（含 `system_services`）+ 34 个 `system-*` 组件插件 + 业务插件
+> - 插件引擎独立成包 `drifox-zero/drifox_zero/`（`kernel.py`、`application.py`、`capabilities/`、`loaders/`、`process_pool.py`）
+> - 会话核心在 `plugins/session_backend/core/conversation/`，事件词汇与活动表在 `plugins/session_events/`
+> - Qt 前端在 `plugins/qt_frontend/`（`main_widget.py`、`widgets/`、`ui_plugin_registry.py`、`ui_host.py`）
+> - 插件发现/热重载在 `plugins/extension_host/`（`managers/plugin_manager.py`、`host.py`、`builtin_reloaders.py`）
+> - 工具/权限/团队/工作区在 `plugins/tool_backend/`，模型在 `plugins/model_backend/`，上下文在 `plugins/context_pipeline/`
+> - `docs/architecture/current-architecture.md`、`docs/plugins/frontend.md`、`docs/plugins/zero-desktop.md` 为当前有效架构文档
 >
-> **开发插件请以 [`docs/plugins/README.md`](./plugins/README.md) 为入口**，按组件查对应
+> **开发插件请以 [`docs/plugins/README.md`](../plugins/README.md) 为入口**，按组件查对应
 > 指南；本文件保留作为架构沿革与设计动机参考。
 
 ## 目录
@@ -58,11 +61,11 @@
 
 **内核不可插件化**（微内核骨架）：
 
-- `PluginManager` 骨架（app/core/plugin_manager.py）
+- `PluginManager` 骨架（plugins/extension_host/managers/plugin_manager.py）
 - 服务注册表（ctx 等价物）
 - 事件总线（emit / waterfall / parallel / serial 四分发模式）
-- 配置层（Settings + overlay，app/utils/config.py）
-- 进程 / 窗口生命周期（MainWindow 骨架，main.py / app/main_widget.py）
+- 配置层（Settings + overlay，plugins/foundation/utils/config.py）
+- 进程 / 窗口生命周期（MainWindow 骨架，main.py / plugins/qt_frontend/main_widget.py）
 
 **其余全部插件化候选**：命令、Agent、技能、工具、主题、Hook、MCP 连接器、LLM 适配器、UI 组件（浮动卡片 / 渲染器 / 消息工厂）、数据源、存储后端、遥测。
 
@@ -99,14 +102,14 @@
 
 | 现有模块 | 目标层 | 插件类型 |
 |---|---|---|
-| `app/core/plugin_manager.py` | L1 内核（保留骨架） | — |
-| `app/plugins/registries/ui_plugin_registry.py` | L2 seam + L3 | UI 插件 |
-| `app/tools/plugin_tool_loader.py` | L2 seam | 工具插件 |
-| `plugins/system/{commands,agents,skills,themes,hooks,tools}/` | L3 | 对应类型插件 |
-| `plugins/*/.mcp.json` / MCP 管理（`app/tools/mcp_tools.py`） | L2 seam + L3 | MCP 插件 |
-| `app/core/agent.py`（AgentManager）/ `app/core/team_manager.py` / `subagent_dag` | L2 seam | Agent / 调度插件 |
-| `app/core/store/`（MemoryManagerCore / SessionManager） | L2 seam | 存储/会话插件 |
-| 多模型后端（OpenAI 兼容 10+ 家，`app/core/backend.py` + `app/core/provider_profile.py`） | L2 seam | LLM 适配器插件 |
+| `plugins/extension_host/managers/plugin_manager.py` | L1 内核（保留骨架） | — |
+| `plugins/qt_frontend/ui_plugin_registry.py` | L2 seam + L3 | UI 插件 |
+| `plugins/tool_backend/loaders/plugin_tool_loader.py` | L2 seam | 工具插件 |
+| `plugins/system-<comp>/{commands,agents,skills,themes,hooks,tools}/` | L3 | 对应类型插件 |
+| `plugins/*/.mcp.json` / MCP 管理（`plugins/tool_backend/toolkit/mcp_tools.py`） | L2 seam + L3 | MCP 插件 |
+| `plugins/session_backend/core/conversation/agent.py`（AgentManager）/ `plugins/tool_backend/team/team_manager.py` / `subagent_dag` | L2 seam | Agent / 调度插件 |
+| `plugins/storage_backend/store/`（MemoryManagerCore / SessionManager） | L2 seam | 存储/会话插件 |
+| 多模型后端（OpenAI 兼容 10+ 家，`plugins/session_backend/core/conversation/backend.py` + `plugins/model_backend/core/modelmeta/provider_profile.py`） | L2 seam | LLM 适配器插件 |
 | `plugins/context-usage-stats`、`file-tree`、`plugin-marketplace`、`share-history`、`shortcut-manager`、`system-cleaner`（6 个内置 UI 插件） | L3 | UI 插件（改造样板） |
 
 ---
@@ -115,7 +118,7 @@
 
 ### 3.1 manifest schema
 
-现有 plugin.json（T2 实测，`plugins/system/.drifox-plugin/plugin.json` 与 `plugins/context-usage-stats/.drifox-plugin/plugin.json` 同构）：
+现有 plugin.json（T2 实测，`plugins/system-<comp>/.drifox-plugin/plugin.json` 与 `plugins/context-usage-stats/.drifox-plugin/plugin.json` 同构）：
 
 ```json
 {
@@ -168,7 +171,7 @@
 
 **目录通道（保留，已有）**：
 
-- `plugins/system/`（系统，打包进 exe，`PluginManager._SYSTEM_PLUGIN_DIR`）
+- `plugins/system-<comp>/`（系统，打包进 exe，`PluginManager._SYSTEM_PLUGIN_DIR`）
 - `<app_data>/plugins/`（用户，`PluginManager._USER_PLUGIN_DIR_NAME`）
 - `.claude/` 兼容目录（`~/.claude/skills`、`~/.claude/plugins/cache`）
 - 入口：`.drifox-plugin/plugin.json`（优先）/ `.claude-plugin/plugin.json`（兼容）
@@ -241,12 +244,12 @@ discover → load → enable → disable → unload
 | 域 | 事件 | 语义 | DriFox 对应 |
 |---|---|---|---|
 | 生命周期 | plugin/loaded, enabled, disabled, unloaded | emit | 新增 |
-| 对话/会话 | session/event（append-only 持久日志）、turn/*、step/* | emit/serial | AgentManager + `app/core/store/session_repository.py` 会话记录改造 |
-| Agent | agent/pre-step（重写/拒绝输入）、agent/turn-stopping | waterfall/serial | 对话引擎拦截点（`app/core/engines/`） |
-| 工具 | tools/pre-execute（审批/改写）、tools/post-execute | waterfall/emit | `app/tools/plugin_tool_loader.py` + `app/core/tool_permission_controller.py` |
-| LLM | llm/stream（多模型路由中间件） | waterfall | `app/core/backend.py` 多模型后端改造 |
+| 对话/会话 | session/event（append-only 持久日志）、turn/*、step/* | emit/serial | AgentManager + `plugins/storage_backend/store/session_repository.py` 会话记录改造 |
+| Agent | agent/pre-step（重写/拒绝输入）、agent/turn-stopping | waterfall/serial | 对话引擎拦截点（`plugins/session_backend/core/engines/`） |
+| 工具 | tools/pre-execute（审批/改写）、tools/post-execute | waterfall/emit | `plugins/tool_backend/loaders/plugin_tool_loader.py` + `plugins/tool_backend/execution/tool_permission_controller.py` |
+| LLM | llm/stream（多模型路由中间件） | waterfall | `plugins/session_backend/core/conversation/backend.py` 多模型后端改造 |
 | 能力 | fs/*、memory/*、telemetry/* | emit | 新增 |
-| UI | ui/card-registered、ui/slot-render（预定义插槽注入） | emit | `app/plugins/registries/ui_plugin_registry.py` |
+| UI | ui/card-registered、ui/slot-render（预定义插槽注入） | emit | `plugins/qt_frontend/ui_plugin_registry.py` |
 
 ### 3.5 Seam 三层
 
@@ -278,14 +281,14 @@ discover → load → enable → disable → unload
 |---|---|---|---|---|---|
 | 1 | 事件总线 + DI 容器 | 无统一（现为 Qt signal / 单例 get_instance 直连） | 内核新增 ctx 注册表与 4 分发模式事件总线 | 中 | P0 |
 | 2 | 生命周期规范化 | 启停 = 配置双写（enabled/disabled）+ 手搓联动 reload | 五态生命周期 + 可逆副作用（ctx.effect 成对） | 中 | P0 |
-| 3 | UI 插件 | 已有 `app/plugins/registries/ui_plugin_registry.py`（28 个 register_* 扩展点） | 补 seam 接口声明；UI 与运行时目录物理分家 | 低 | P0 |
-| 4 | 工具插件 | 已有 `app/tools/plugin_tool_loader.py` | 注册/注销逆操作补齐；tools/* 事件 | 低 | P0 |
-| 5 | Hook 插件 | 已有 `plugins/system/hooks/` + `app/core/hook_manager.py` | 事件域标准化 | 低 | P0 |
+| 3 | UI 插件 | 已有 `plugins/qt_frontend/ui_plugin_registry.py`（28 个 register_* 扩展点） | 补 seam 接口声明；UI 与运行时目录物理分家 | 低 | P0 |
+| 4 | 工具插件 | 已有 `plugins/tool_backend/loaders/plugin_tool_loader.py` | 注册/注销逆操作补齐；tools/* 事件 | 低 | P0 |
+| 5 | Hook 插件 | 已有 `plugins/system-<comp>/hooks/` + `plugins/hook_dispatch/core/hooks/hook_manager.py` | 事件域标准化 | 低 | P0 |
 | 6 | LLM 适配器 | 多模型在引擎内（backend + provider_profile） | 拆 ctx.llm seam + 路由 middleware | 中 | P1 |
-| 7 | 会话/记忆 | `app/core/store/` 仓储 + MemoryManagerCore 单例 | 会话事件持久化；存储 seam | 中 | P1 |
-| 8 | 团队/调度 | `app/core/team_manager.py` + TeamManager + subagent_dag 已有 | 调度器 seam | 中 | P1 |
+| 7 | 会话/记忆 | `plugins/storage_backend/store/` 仓储 + MemoryManagerCore 单例 | 会话事件持久化；存储 seam | 中 | P1 |
+| 8 | 团队/调度 | `plugins/tool_backend/team/team_manager.py` + TeamManager + subagent_dag 已有 | 调度器 seam | 中 | P1 |
 | 9 | MCP 桥接 | `.mcp.json` 已有（PluginManager 合并配置） | seam 化 + 插件级 MCP 配置合并保留 | 低 | P1 |
-| 10 | 主题 | `plugins/system/themes/` 已有（17 个） | CSS 变量式零侵入换肤；主题 = 资源插件 | 低 | P1 |
+| 10 | 主题 | `plugins/system-<comp>/themes/` 已有（17 个） | CSS 变量式零侵入换肤；主题 = 资源插件 | 低 | P1 |
 | 11 | 遥测/成本 | context-usage-stats 单插件 | 一等公民化：turns/steps/Token/缓存命中内置事件 | 中 | P2 |
 | 12 | 数据源插件 | 无 | 新 seam：文件/网页/知识库数据源 | 高 | P2 |
 
@@ -342,7 +345,7 @@ discover → load → enable → disable → unload
 
 **交付**：
 
-- 插件市场 schema 升级（`app/tools/` 或 `plugins/plugin-marketplace/`）
+- 插件市场 schema 升级（`plugins/tool_backend/` 或 `plugins/plugin-marketplace/`）
 - 数据源 seam
 - 主题深度
 - `drifox.plugins` 入口点通道
@@ -358,7 +361,7 @@ discover → load → enable → disable → unload
 
 | 策略 | 说明 |
 |---|---|
-| 新字段全可选 | 旧 plugin.json 不新增字段也按默认契约加载，33+ 现有插件零迁移（T2 实测：`plugins/system/` + 6 内置 UI 插件 + `~/.drifox/plugins/` 50+） |
+| 新字段全可选 | 旧 plugin.json 不新增字段也按默认契约加载，33+ 现有插件零迁移（T2 实测：`plugins/system-<comp>/` + 6 内置 UI 插件 + `~/.drifox/plugins/` 50+） |
 | 双轨加载 | 阶段 1 同时支持「组件目录约定」（旧）与「apply(ctx) 服务注册」（新），新机制缺省时回落旧逻辑 |
 | 启用状态不破坏 | enabled_plugins / disabled_plugins 语义与存储格式不变，仅内部实现换生命周期驱动（T2 实测：`plugin_manager._get_enabled_set/_get_disabled_set` 双集合并存 → 改为单来源 + 派生） |
 | UI 与运行时分离 | 先物理分目录、后独立契约，窗口隔离语义保留（T2 实测：`ui_plugin_registry._card_widget_instances[window_id]` 按窗口隔离） |
@@ -386,23 +389,23 @@ discover → load → enable → disable → unload
 |---|---|---|---|
 | 1 | 工具 danger 强制声明 + source 防伪注入 | `_PluginRegistryProxy`（plugin_tool_loader.py）：register 必须显式声明 danger（registry 层拒绝未声明插件工具）；source 强制为 `plugin:<name>`，忽略插件自报，防伪造 builtin 绕过 danger 校验 | 新契约沿用：插件工具注册必经代理，danger 缺失即拒绝，source 不可伪造 |
 | 2 | system 类型禁删/禁禁用 | `disable_plugin` 依据 manifest type == "system" 拒绝禁用（plugin_manager.py:429）；installer 判定对齐 | 新契约沿用：manifest type=system 的插件（含 plugin-marketplace、system）不可禁用、不可卸载 |
-| 3 | 危险工具分组权限过滤 | `app/core/tool_permission_controller.py` + 权限卡片分组（registry 驱动 schema/icon/cn_name/danger/group） | 新契约沿用：danger 分组驱动 UI 权限卡片与审批流，插件不可绕过 |
-| 4 | 安全类能力排除可替换性（L3 排除项） | `plugins/system/hooks/safety_guard.py`（PreToolUse 危险操作拦截：rm -rf /、fork 炸弹、强推 main、写 .git、密钥硬编码等）+ `app/tools/command_safety.py`（命令安全） | **L3 可替换性不适用**：safety_guard hook 与 command_safety 归内核必留 / 仅 system 插件可修改，用户插件不得覆盖或禁用 |
+| 3 | 危险工具分组权限过滤 | `plugins/tool_backend/execution/tool_permission_controller.py` + 权限卡片分组（registry 驱动 schema/icon/cn_name/danger/group） | 新契约沿用：danger 分组驱动 UI 权限卡片与审批流，插件不可绕过 |
+| 4 | 安全类能力排除可替换性（L3 排除项） | `plugins/system-<comp>/hooks/safety_guard.py`（PreToolUse 危险操作拦截：rm -rf /、fork 炸弹、强推 main、写 .git、密钥硬编码等）+ `plugins/tool_backend/toolkit/command_safety.py`（命令安全） | **L3 可替换性不适用**：safety_guard hook 与 command_safety 归内核必留 / 仅 system 插件可修改，用户插件不得覆盖或禁用 |
 
 ---
 
 ## 附录 A：现状补充 — 现有组件总表与加载链路
 
-> 来源：T2 摸底（build@win_1972 产出）。组件在 `plugin_manager._scan_plugins` 中按物理目录自动探测（`app/core/plugin_manager.py`）。
+> 来源：T2 摸底（build@win_1972 产出）。组件在 `plugin_manager._scan_plugins` 中按物理目录自动探测（`plugins/extension_host/managers/plugin_manager.py`）。
 
 | 组件 | 入口目录/文件 | 注册表/子系统 | 加载函数 | 热更新方式 |
 |---|---|---|---|---|
-| commands/ | `plugins/*/commands/*.md` | CommandManager（`app/core/command_manager.py`） | `builtin_commands._load_commands_from_plugins` + `reload_all_commands`（500ms 防抖 + 缓存） | backend watchfiles → reload |
-| agents/ | `plugins/*/agents/*.md` | AgentManager（`app/core/agent.py`） | `_load_agents_from_dir`；同时 `_register_builtin_agents_as_commands` 注册 /agent 命令 | backend watchfiles → reload_plugin_agents |
+| commands/ | `plugins/*/commands/*.md` | CommandManager（`plugins/session_backend/core/commands/command_manager.py`） | `builtin_commands._load_commands_from_plugins` + `reload_all_commands`（500ms 防抖 + 缓存） | backend watchfiles → reload |
+| agents/ | `plugins/*/agents/*.md` | AgentManager（`plugins/session_backend/core/conversation/agent.py`） | `_load_agents_from_dir`；同时 `_register_builtin_agents_as_commands` 注册 /agent 命令 | backend watchfiles → reload_plugin_agents |
 | skills/ | `plugins/*/skills/*/SKILL.md` | 技能系统（懒加载） | `get_local_skills()` + `invalidate_skills_cache()` 失效 | 懒失效 |
-| themes/ | `plugins/*/themes/` | ThemeManager（`app/utils/theme_manager.py`） | `theme_manager.reload()` + `update_theme_options()` | backend watchfiles → reload |
-| hooks/ | `plugins/*/hooks/hooks.json` + py | HookManager（`app/core/hook_manager.py`） | `load_hooks_from_directory_flat`；事件点 BuildSystemPrompt/SessionStart/PreUserMessage/PreToolUse/PostToolUse/Stop/PluginChanged + matcher + 类型(prompt/python/http/command) + 决策(continue/block/defer) | backend watchfiles → 仅重载 hooks |
-| mcp/ (.mcp.json) | `plugins/*/.mcp.json` | mcp_tools（`app/tools/mcp_tools.py`） | `PluginManager.get_mcp_configs()` 合并 + `get_mcp_servers()`（30s TTL 缓存） | 懒失效（invalidate_mcp_cache） |
+| themes/ | `plugins/*/themes/` | ThemeManager（`plugins/qt_frontend/utils/theme_manager.py`） | `theme_manager.reload()` + `update_theme_options()` | backend watchfiles → reload |
+| hooks/ | `plugins/*/hooks/hooks.json` + py | HookManager（`plugins/hook_dispatch/core/hooks/hook_manager.py`） | `load_hooks_from_directory_flat`；事件点 BuildSystemPrompt/SessionStart/PreUserMessage/PreToolUse/PostToolUse/Stop/PluginChanged + matcher + 类型(prompt/python/http/command) + 决策(continue/block/defer) | backend watchfiles → 仅重载 hooks |
+| mcp/ (.mcp.json) | `plugins/*/.mcp.json` | mcp_tools（`plugins/tool_backend/toolkit/mcp_tools.py`） | `PluginManager.get_mcp_configs()` 合并 + `get_mcp_servers()`（30s TTL 缓存） | 懒失效（invalidate_mcp_cache） |
 
 ### PluginChanged 事件（插件/MCP 变更通知）
 
@@ -433,7 +436,7 @@ discover → load → enable → disable → unload
 > 或 `services["create_engine_session"]`）复用主程序 tool_executor 时，hook 是否
 > 触发由**引擎声明的 HookPolicy 决定**，不再被动执行全局 hooks。
 
-`ConversationConfig.hook_policy`（`app/core/conversation/config.py`）三档：
+`ConversationConfig.hook_policy`（`plugins/session_backend/core/conversation/config.py`）三档：
 
 | 级别 | 消息级（PreAssistantMessage/PostAssistantMessage/Stop） | 工具级（PreToolUse/PostToolUse） | 适用 |
 |---|---|---|---|
@@ -460,8 +463,8 @@ ChatWorker `_hook_policy` 归一化（None/非法 → ALL 兼容旧调用方）�
 
 ### EngineSession — 插件对话引擎最通用驱动原语（EP3）
 
-> 契约 `app/plugins/contracts/engine_session.py`；实现
-> `app/core/conversation/engine_session.py`；注入
+> 契约 `plugins/session_backend/contracts/engine_session.py`；实现
+> `plugins/session_backend/core/conversation/engine_session.py`；注入
 > `services["create_engine_session"](engine_name, **kwargs)`。
 
 **设计原则：不预设对话流程，最大化自由度。**
@@ -515,20 +518,20 @@ r = session.turn(messages=msgs, tools=[], timeout=180)
 单回合语义参考：`plugins/system-loop-policies/loop_policies/minimal.py`；
 插件自建引擎按 id 直取策略（不碰全局激活槽）见 `docs/plugins/loop-policies.md` §4.2。
 
-| lsp/ (.lsp.json) | `plugins/*/.lsp.json` | LspManager（`app/core/lsp/`） | `add_plugin_servers` / `remove_plugin_servers` 增量 | backend watchfiles → 增量重载 |
-| ui/ | `plugins/*/ui/__init__.py`（必须暴露 register_ui） | UIPluginRegistry（`app/plugins/registries/ui_plugin_registry.py`） | `load_plugin`：sys.path 注入 → importlib 动态加载 → `register_ui(self)`；28 个 register_* 扩展点（全清单与签名见 `docs/plugins/ui-slots.md` §1）；右工作台 tab：register_workbench_tab | backend watchfiles → reload_plugin（先卸旧后载新、清 sys.modules + pycache） |
-| tools/ | `plugins/*/tools/*.py`（必须暴露 register(registry)） | ToolRegistry（`app/tools/registry.py`） | `plugin_tool_loader.load_plugin_tools`：source 强制 `plugin:<name>`、danger 必填、user 覆盖 system | 独立 PluginToolWatcher 轮询线程（2s 签名对比 → scan_now 全量重扫，幂等+锁） |
-| team_templates/ | `plugins/*/team_templates/*.yaml` | TeamManager + `app/core/team/template_manager.py` | `get_template` 查询 | 懒加载 |
-| engines/ | `plugins/*/engines/*.py`（必须暴露 register(registry)） | EngineRegistry（`app/plugins/registries/engine_registry.py`） | `runtime_component_loader._make_engine_loader` + `ensure_engine_watcher`；backend `create_engine_for_slot("ui", ChatEngine, ...)` 工厂化创建；替换类必须 `isinstance(ChatEngine)` 安全网回退内置 | `runtime_component_loader` watcher 轮询 → `builtin_reloaders._reload_engines` 精准卸载/重载单插件 |
+| lsp/ (.lsp.json) | `plugins/*/.lsp.json` | LspManager（`plugins/tool_backend/lsp/`） | `add_plugin_servers` / `remove_plugin_servers` 增量 | backend watchfiles → 增量重载 |
+| ui/ | `plugins/*/ui/__init__.py`（必须暴露 register_ui） | UIPluginRegistry（`plugins/qt_frontend/ui_plugin_registry.py`） | `load_plugin`：sys.path 注入 → importlib 动态加载 → `register_ui(self)`；28 个 register_* 扩展点（全清单与签名见 `docs/plugins/ui-slots.md` §1）；右工作台 tab：register_workbench_tab | backend watchfiles → reload_plugin（先卸旧后载新、清 sys.modules + pycache） |
+| tools/ | `plugins/*/tools/*.py`（必须暴露 register(registry)） | ToolRegistry（`plugins/tool_backend/toolkit/registry.py`） | `plugin_tool_loader.load_plugin_tools`：source 强制 `plugin:<name>`、danger 必填、user 覆盖 system | 独立 PluginToolWatcher 轮询线程（2s 签名对比 → scan_now 全量重扫，幂等+锁） |
+| team_templates/ | `plugins/*/team_templates/*.yaml` | TeamManager + `plugins/tool_backend/team/template_manager.py` | `get_template` 查询 | 懒加载 |
+| engines/ | `plugins/*/engines/*.py`（必须暴露 register(registry)） | EngineRegistry（`plugins/session_backend/registries/engine_registry.py`） | `runtime_component_loader._make_engine_loader` + `ensure_engine_watcher`；backend `create_engine_for_slot("ui", ChatEngine, ...)` 工厂化创建；替换类必须 `isinstance(ChatEngine)` 安全网回退内置 | `runtime_component_loader` watcher 轮询 → `builtin_reloaders._reload_engines` 精准卸载/重载单插件 |
 
 **UI 插件的扩展点（4 类原始 + 三期扩展）**：
 
 **原始 4 类（T2 实测 `ui/__init__.py` 内 register_ui 用法）**：
 
-1. `register_floating_card(plugin_name, card_id, widget_class, container, title, ...)` → 自动注册 `/card_id` 命令（用户插件加 `plugin_name:` 前缀）；container ∈ top/bottom/left/right/full；挂 Tab 级四向容器（`app/widgets/cards/card_manager.py` ContainerType）；向卡片注入 set_context_provider / set_context 上下文。**Tab 模式下卡片 widget 单实例挂全局容器，但可见状态按标签页隔离**：registry 维护 per-tab 可见集合（`_tab_card_visibility`），切标签时由 `TabManagerWindow._on_tab_selected → sync_floating_cards_to_tab` 投影 show/hide（走 CardManager 标准路径，互斥/容器展开/覆盖层切换自动生效）——一个标签页打开 full 覆盖卡不再影响其他标签页的对话区。**三期扩展**：LEFT/RIGHT 容器支持多卡堆叠（声明 `metadata={"stack": True}`，使用 Pivot 切换），TOP/BOTTOM 系统卡互斥逻辑零改动。**主入口声明（一处注册、多处分发）**：`metadata["primary_entry"] = {"kind": "titlebar" | "sidebar", "label": str, "priority": int, "icon_path": str}` 时框架自动派生标题栏 tab / 侧栏项常驻入口（tab=唤出语义已可见忽略；sidebar=toggle 语义），派生入口随插件卸载自动注销；`register_titlebar_tab` / `register_sidebar_item` 亦支持 `card_id=` 声明式绑定，手写 `on_click` 旧写法完全兼容（同传时 on_click 优先）。详见 [`docs/plugins/ui-workspace.md`](./plugins/ui-workspace.md)。
-2. `register_content_renderer(plugin_name, type_name, render_func)` → `app/core/message_content.py` 遇 custom_type 内容块时查表渲染 HTML。
-3. `register_message_factory(plugin_name, name, condition_func, factory_func)` → `app/main_widget.py::_create_message_widget` 按 priority 尝试构造 widget。
-4. `register_welcome_tab(plugin_name, mode_key, label, render_func)` → `app/widgets/message_card.py` 欢迎卡片 tabs；加载/卸载后 debounce 刷新。
+1. `register_floating_card(plugin_name, card_id, widget_class, container, title, ...)` → 自动注册 `/card_id` 命令（用户插件加 `plugin_name:` 前缀）；container ∈ top/bottom/left/right/full；挂 Tab 级四向容器（`plugins/qt_frontend/widgets/cards/card_manager.py` ContainerType）；向卡片注入 set_context_provider / set_context 上下文。**Tab 模式下卡片 widget 单实例挂全局容器，但可见状态按标签页隔离**：registry 维护 per-tab 可见集合（`_tab_card_visibility`），切标签时由 `TabManagerWindow._on_tab_selected → sync_floating_cards_to_tab` 投影 show/hide（走 CardManager 标准路径，互斥/容器展开/覆盖层切换自动生效）——一个标签页打开 full 覆盖卡不再影响其他标签页的对话区。**三期扩展**：LEFT/RIGHT 容器支持多卡堆叠（声明 `metadata={"stack": True}`，使用 Pivot 切换），TOP/BOTTOM 系统卡互斥逻辑零改动。**主入口声明（一处注册、多处分发）**：`metadata["primary_entry"] = {"kind": "titlebar" | "sidebar", "label": str, "priority": int, "icon_path": str}` 时框架自动派生标题栏 tab / 侧栏项常驻入口（tab=唤出语义已可见忽略；sidebar=toggle 语义），派生入口随插件卸载自动注销；`register_titlebar_tab` / `register_sidebar_item` 亦支持 `card_id=` 声明式绑定，手写 `on_click` 旧写法完全兼容（同传时 on_click 优先）。详见 [`docs/plugins/ui-workspace.md`](./plugins/ui-workspace.md)。
+2. `register_content_renderer(plugin_name, type_name, render_func)` → `plugins/session_backend/core/conversation/message_content.py` 遇 custom_type 内容块时查表渲染 HTML。
+3. `register_message_factory(plugin_name, name, condition_func, factory_func)` → `plugins/qt_frontend/main_widget.py::_create_message_widget` 按 priority 尝试构造 widget。
+4. `register_welcome_tab(plugin_name, mode_key, label, render_func)` → `plugins/qt_frontend/widgets/message_card.py` 欢迎卡片 tabs；加载/卸载后 debounce 刷新。
 
 **三期新增（Phase G）**：
 
@@ -536,7 +539,7 @@ r = session.turn(messages=msgs, tools=[], timeout=180)
 
 **三层灵活性模型**：条目级（Phase E：SlotEntry）/ 模块级（Phase F：UIModule）/ 页面级（Phase G：WorkspacePage）。
 
-**插件目录三类优先级（T2 实测）**：`plugins/system/`（system）< `~/.claude/`（claude）< `<app_data>/plugins/`（user），同名用户覆盖系统。
+**插件目录三类优先级（T2 实测）**：`plugins/system-<comp>/`（system）< `~/.claude/`（claude）< `<app_data>/plugins/`（user），同名用户覆盖系统。
 
 ---
 
@@ -548,14 +551,14 @@ r = session.turn(messages=msgs, tools=[], timeout=180)
 
 | 文件 | 行数 | 问题 |
 |---|---|---|
-| `app/main_widget.py` | 20389 | OpenAIChatToolWindow 单类：UI 装配 + 会话交互 + 快捷键 + 命令面板 + 欢迎卡片全揉一个类；`setup_ui()` 3000+ 行手工装配，无 UI 分区抽象（**Phase F 二期**：`setup_ui` 已收敛为根布局 + compose 五模块；装配代码迁至 `app/widgets/modules/`，详见 [`docs/plugins/ui-modules.md`](./plugins/ui-modules.md)） |
-| `app/core/backend.py` | 3384 | ChatBackend 三重身份：引擎工厂 + 插件热更新调度器 + 子系统协调器 |
-| `app/core/hook_manager.py` | 2677 | Hook 全生命周期 + 并行执行 + 事件匹配 |
-| `app/widgets/message_card.py` | 11009 | 消息渲染 + 欢迎卡片 + 交互巨复杂 |
+| `plugins/qt_frontend/main_widget.py` | 20389 | OpenAIChatToolWindow 单类：UI 装配 + 会话交互 + 快捷键 + 命令面板 + 欢迎卡片全揉一个类；`setup_ui()` 3000+ 行手工装配，无 UI 分区抽象（**Phase F 二期**：`setup_ui` 已收敛为根布局 + compose 五模块；装配代码迁至 `plugins/qt_frontend/widgets/modules/`，详见 [`docs/plugins/ui-modules.md`](./plugins/ui-modules.md)） |
+| `plugins/session_backend/core/conversation/backend.py` | 3384 | ChatBackend 三重身份：引擎工厂 + 插件热更新调度器 + 子系统协调器 |
+| `plugins/hook_dispatch/core/hooks/hook_manager.py` | 2677 | Hook 全生命周期 + 并行执行 + 事件匹配 |
+| `plugins/qt_frontend/widgets/message_card.py` | 11009 | 消息渲染 + 欢迎卡片 + 交互巨复杂 |
 
 **B2. backend._reload_single_plugin 8 分支硬编码**
 
-- `app/core/backend.py` 的 `_reload_single_plugin` / `reload_plugin_subsystems` 内手写 `agents/hooks/commands/themes/skills/mcp/lsp/ui` 逐组件 if 分支 + `_identify_*` 路径判定。
+- `plugins/session_backend/core/conversation/backend.py` 的 `_reload_single_plugin` / `reload_plugin_subsystems` 内手写 `agents/hooks/commands/themes/skills/mcp/lsp/ui` 逐组件 if 分支 + `_identify_*` 路径判定。
 - **新增插件组件类型必须改 backend.py** → 违反开闭原则。
 
 **B3. UI 鸭子协议耦合**
@@ -566,7 +569,7 @@ r = session.turn(messages=msgs, tools=[], timeout=180)
 **B4. 双 watcher 并存**
 
 - 后台 watchfiles 插件监听（backend.py `_start_plugin_watcher`，类级单例 + 引用计数，事件 → `_reload_single_plugin` 分派）。
-- 工具轮询 watcher（`app/tools/plugin_tool_loader.py::PluginToolWatcher`，2s 签名对比 + scan_now）。
+- 工具轮询 watcher（`plugins/tool_backend/loaders/plugin_tool_loader.py::PluginToolWatcher`，2s 签名对比 + scan_now）。
 - 两套扫描/去重逻辑并存 → 组件卸载/重载路径不统一。
 
 **B5. 单例风暴**
@@ -580,7 +583,7 @@ r = session.turn(messages=msgs, tools=[], timeout=180)
 
 **B7. 其他硬编码**
 
-- 核心模块直接 import 业务：`plugin_manager` 内 `from app.utils.config import Settings`、`from app.utils.utils import get_app_data_dir`；
+- 核心模块直接 import 业务：`plugin_manager` 内 `from app.utils.config import Settings`、`from app.utils.utils import get_app_data_dir`（现状：改为 `plugins/extension_host/dependencies.py` 的 `base_paths` / `base_settings`）；
 - `ui_plugin_registry._register_command_for_card` 直接 import CommandManager 并注册（跨系统紧耦合）。
 
 ---
@@ -630,7 +633,7 @@ r = session.turn(messages=msgs, tools=[], timeout=180)
 
 ## 现状复核：插件热重载与生命周期（2026-12）
 
-当前热重载入口已迁至 `app/core/services/plugin_host_service.py`，组件分派由 `app/plugins/kernel.py` 的 reloader registry 承接。此前 watcher 将同批次的跨插件变更折叠成空插件名，进而进入全量重载并广播无归属的 UI 变更。现按插件和组件派发，去抖后的广播也保留插件名。安装/同步抑制期保存原始路径，释放后按相同路径精准消费。插件路径匹配统一规范化分隔符。
+当前热重载入口已迁至 `plugins/extension_host/host.py（PluginHostService）`，组件分派由 `drifox-zero/drifox_zero/kernel.py` 的 reloader registry 承接。此前 watcher 将同批次的跨插件变更折叠成空插件名，进而进入全量重载并广播无归属的 UI 变更。现按插件和组件派发，去抖后的广播也保留插件名。安装/同步抑制期保存原始路径，释放后按相同路径精准消费。插件路径匹配统一规范化分隔符。
 
 工具组件探测现在要求 `tools/*.py` 有模块级 `register(registry)` 函数。仅有辅助脚本或嵌套的同名函数不会启动工具组件重载。
 
