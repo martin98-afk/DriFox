@@ -378,6 +378,7 @@ class ModelSelectorCardContent(QWidget):
         from .web_pages import model_selector
 
         view = self._view = ServoView(self, transparent=True, chat_owner=chat_servo_owner(self))
+        view.enableDocumentWheel()
         # 独立浮窗不随主窗分栏拉伸，不能用分栏预览的旧图覆盖首帧。
         view._preview_splitter_resize = False
         self._layout.addWidget(view)

@@ -249,9 +249,8 @@ class WebView(QWidget):
             chat_owner=owner,
             user_zoom=True,
         )
-        view._smooth_web_wheel = True
+        view.enableDocumentWheel()
         if not remote:
-            view._local_ui_wheel = True
             install_web_title_bar(view, local_header=self._local_title_bar)
         view._select_style_source = self._select_style_source
         view.setPageZoom(self._zoom)

@@ -2783,6 +2783,11 @@ class ServoView(QWidget):
     def zoomPage(self, factor: float):
         self._send("zoom_page", factor=factor)
 
+    def enableDocumentWheel(self):
+        """普通阅读页在首次导航前选择整格平滑。仅本地 UI 允许边界回弹。"""
+        self._smooth_web_wheel = True
+        self._local_ui_wheel = not self._remote
+
     def _stop_web_wheel(self):
         if self.__dict__.pop("_web_wheel_active", False):
             self._send("evaluate", id=0, silent=True, script="window.__drifoxNotch?.(false)")

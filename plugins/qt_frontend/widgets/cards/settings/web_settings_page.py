@@ -442,6 +442,8 @@ class SettingsWebPage(QWidget):
             self.setMinimumHeight(320)
         self._waiting_for_content = True
         self._view = ServoView(self, transparent=True, chat_owner=chat_servo_owner(self))
+        # 加载时一次安装。外滚由下方事件过滤器先消费，内滚和能力页才送进 DOM。
+        self._view.enableDocumentWheel()
         self._view.framePresented.connect(self._on_initial_frame)
         self._layout.addWidget(self._view, 1)
         self._wheel_forwarder = _WheelForwarder(self._view, self)

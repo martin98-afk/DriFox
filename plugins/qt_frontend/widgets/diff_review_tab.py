@@ -24,6 +24,7 @@ class DiffReviewView(ServoView):
     ):
         # 本地文档统一并入全局聊天共享宿主，避免每个差异页各起独立 Servo 进程。
         super().__init__(parent, transparent=True, chat_owner=chat_servo_owner(parent))
+        self.enableDocumentWheel()
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.channel = QWebChannel(self)
         self.bridge = bridge_factory(self.channel)

@@ -284,6 +284,9 @@ def make_task_center(group, appearance):
 
     view = ServoView()
     channel = QWebChannel(view)
+    # 仅任务列表接入。兼容未提供该选项的旧宿主，终端本体仍由 xterm 处理。
+    if hasattr(view, "enableDocumentWheel"):
+        view.enableDocumentWheel()
     bridge = TaskCenterBridge(channel, group, appearance)
     channel.registerObject("tasks", bridge)
     transport = LocalDocumentTransport(view, channel, "connectTasks")
