@@ -66,7 +66,9 @@ html,body,#root,#root>.section,#root>.section>.section-body,.caps{height:100%;mi
 .ca-status{font-variant-numeric:tabular-nums;font-size:.9em;color:var(--text-secondary)}
 .ca-status[data-tone=ok]{color:var(--accent)}
 .ca-actions{margin-top:12px}
-.ca-actions .danger{color:var(--danger,#dd6259)}
+.ca-mode-row{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.ca-mode-row .ca-auth{margin-left:auto;white-space:nowrap}
+.ca-actions .danger,.ca-mode-row .danger{color:var(--danger,#dd6259)}
 .ca-secret{width:100%;margin:4px 0 8px}
 .ca-actions button:disabled{cursor:default;opacity:.55}
 .ca-main.panes .ca-split{flex:1;grid-template-rows:minmax(0,1fr)}

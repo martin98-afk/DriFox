@@ -651,6 +651,184 @@ class TestAuthorizationDrive:
         assert not cb._event.is_set()
 
 
+class TestPendingAuthorizeReuse:
+    """重复点击授权：不能把进行中的会话立刻当失败返回。
+
+    复现 filezbox 事故（2026-01-03）：第一次授权浏览器停在登录/注册页没完成，
+    300 秒等待期内再点授权，旧实现直接返回 pending 会话，desktop 把它当
+    「授权未完成」报失败，浏览器也不重新打开 —— 后面每次点击都立刻失败。
+    修复后：重新打开同一授权地址，并等既有会话收尾后返回真实终态。
+    """
+
+    @staticmethod
+    def _blocking_provider(entered: threading.Event):
+        from mcp.shared.auth import OAuthClientMetadata
+
+        class _Ctx:
+            server_url = "https://slow.example/mcp"
+
+        class _FakeProvider:
+            def __init__(self):
+                self.context = _Ctx()
+                self.context.client_metadata = OAuthClientMetadata(
+                    redirect_uris=["http://127.0.0.1:1/callback"],
+                    client_name="DriFox",
+                    grant_types=["authorization_code", "refresh_token"],
+                    response_types=["code"],
+                )
+
+            def async_auth_flow(self, request):
+                ctx = self.context
+
+                async def _flow():
+                    yield request
+                    await ctx.redirect_handler("https://slow.example/authorize?state=xyz")
+                    entered.set()
+                    await ctx.callback_handler()
+                    token_req = MagicMock(name="token_request")
+                    token_req.url = "https://slow.example/token"
+                    yield token_req
+
+                return _flow()
+
+        return _FakeProvider()
+
+    def test_second_authorize_reopens_browser_and_returns_final_result(self, isolated_data_dir, monkeypatch):
+        provider_mod = __import__("plugins.integrations.mcp_oauth.provider", fromlist=["provider"])
+        entered = threading.Event()
+        fake = self._blocking_provider(entered)
+        monkeypatch.setattr(provider_mod.McpOAuthProviderFactory, "get_provider", lambda self, *a, **k: fake)
+
+        opened = []
+        monkeypatch.setattr(provider_mod.webbrowser, "open", lambda url, *a, **k: opened.append(url) or True)
+
+        cb_mod = __import__("plugins.integrations.mcp_oauth.callback_server", fromlist=["callback_server"])
+        holder = {}
+        orig_start = cb_mod.CallbackServer.start
+
+        def _patched_start(self):
+            uri = orig_start(self)
+            holder["uri"] = uri
+            return uri
+
+        monkeypatch.setattr(cb_mod.CallbackServer, "start", _patched_start)
+
+        class _FakeClient:
+            def __init__(self, *a, **k):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def send(self, request):
+                status = 401 if str(request.url).startswith("https://slow.example/mcp") else 200
+                return MagicMock(status_code=status, request=request)
+
+        import httpx
+
+        monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
+
+        f = McpOAuthProviderFactory(auth_timeout=10)
+        first, second = {}, {}
+
+        def _run(out):
+            try:
+                out["s"] = f.authorize("p", "s", "https://slow.example/mcp")
+            except Exception as e:  # pragma: no cover - 失败时给出原因
+                out["error"] = e
+
+        t1 = threading.Thread(target=_run, args=(first,))
+        t1.start()
+        assert entered.wait(5), "第一次授权未进入回调等待"
+        pending = f.get_session("p", "s")
+        assert pending is not None and pending.status == "pending"
+        assert pending.auth_url == "https://slow.example/authorize?state=xyz", "等待期间必须已记录授权地址"
+
+        t2 = threading.Thread(target=_run, args=(second,))
+        t2.start()
+        deadline = time.time() + 5
+        while len(opened) < 2 and time.time() < deadline:
+            time.sleep(0.02)
+        assert opened == ["https://slow.example/authorize?state=xyz"] * 2, "重复点击必须重新打开授权页"
+        assert "s" not in second and "error" not in second, "重复点击不能立刻返回 pending，必须等会话收尾"
+
+        with _open_loopback(holder["uri"] + "?code=real-code&state=any", timeout=5):
+            pass
+        t1.join(5)
+        t2.join(5)
+        assert first.get("s") is not None and first["s"].status == "done", first
+        assert second.get("s") is first["s"], "重复点击应拿到同一会话的真实终态"
+        assert f.get_session("p", "s") is None, "结束后会话必须从 _sessions 移除"
+
+
+class TestDesktopAuthorization:
+    """desktop 层：重复点击只回调一次（最新界面接管），并透出真实失败原因。"""
+
+    @staticmethod
+    def _server(name):
+        return {
+            "name": name,
+            "_source": "/demo/filez-drive/.mcp.json",
+            "auth": {"type": "oauth", "scope": "mcp"},
+            "url": "https://slow.example/mcp",
+        }
+
+    def test_authorizing_reflects_pending_session(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from plugins.integrations.mcp_oauth import desktop
+
+        session = SimpleNamespace(status="pending")
+        monkeypatch.setattr(desktop, "_manager", lambda: SimpleNamespace(get_session=lambda p, n: session))
+        server = self._server("filezbox-mcp")
+        assert desktop.authorizing(server) is True
+        session.status = "done"
+        assert desktop.authorizing(server) is False
+        assert desktop.authorizing({}) is False
+
+    def test_repeated_clicks_report_once_with_latest_callback(self, monkeypatch):
+        from plugins.integrations.mcp_oauth import desktop
+
+        monkeypatch.setattr(desktop, "_latest_done", {})
+        started, release = threading.Event(), threading.Event()
+        calls = []
+
+        class _Session:
+            status = "pending"
+            error = None
+
+        session = _Session()
+
+        class _Mgr:
+            def authorize(self, plugin, name, url, options):
+                started.set()
+                release.wait(5)
+                session.status = "error"
+                session.error = "首请求返回 HTTP 405，服务端未按 MCP 规范要求授权（应按需 401）"
+                return session
+
+        monkeypatch.setattr(desktop, "_manager", lambda: _Mgr())
+        server = self._server("docs")
+
+        assert desktop.authorize(server, lambda *a: calls.append(("first", a))) is True
+        assert started.wait(2)
+        assert desktop.authorize(server, lambda *a: calls.append(("second", a))) is True
+        release.set()
+        deadline = time.time() + 5
+        while not calls and time.time() < deadline:
+            time.sleep(0.02)
+        time.sleep(0.1)
+
+        assert len(calls) == 1, f"重复点击只能回调一次，实际: {calls}"
+        who, args = calls[0]
+        assert who == "second", "结果必须交给最新一次点击的回调"
+        assert args[1] is False
+        assert "405" in args[2], f"必须透出真实失败原因，实际: {args[2]}"
+
+
 class TestManagerSingleton:
     def test_singleton(self):
         a = McpOAuthManager.get_instance()

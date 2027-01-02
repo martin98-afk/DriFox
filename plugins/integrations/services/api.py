@@ -26,7 +26,14 @@ def register(services):
     services.provide("deployer", _deployer)
     services.provide("oauth", _oauth)
     publish_module(
-        "mcp_authorization", "..mcp_oauth.desktop", "owner", "authorized", "authorize", "cancel", "revoke_confirmed",
+        "mcp_authorization",
+        "..mcp_oauth.desktop",
+        "owner",
+        "authorized",
+        "authorizing",
+        "authorize",
+        "cancel",
+        "revoke_confirmed",
     )
     publish_module("share_publication", "..net.edgeone_deployer", "publish_page", "link_duration_seconds")
     services.provide("sync", _sync)

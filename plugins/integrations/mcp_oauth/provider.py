@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
+import time
 import webbrowser
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Optional
@@ -159,6 +161,10 @@ class OAuthSession:
     error: Optional[str] = None
     auth_url: Optional[str] = None
     _callback: Optional[CallbackServer] = field(default=None, repr=False)
+    # 授权线程收尾（状态落定、回调 server 关闭）后置位：重复点击授权时
+    # 后来的调用方等它拿到真实结果，而不是立刻把 pending 当失败返回。
+    _finished: threading.Event = field(default_factory=threading.Event, repr=False)
+    _started_at: float = field(default_factory=time.monotonic, repr=False)
 
 
 class McpOAuthProviderFactory:
@@ -300,7 +306,7 @@ class McpOAuthProviderFactory:
         key = self.make_key(plugin_name, server_name)
         existing = self._sessions.get(key)
         if existing is not None and existing.status == "pending":
-            logger.info(f"[MCP-OAuth] {key} 已有进行中的授权会话，直接复用")
+            self._resume_pending(existing)
             return existing
 
         session = OAuthSession(key=key)
@@ -314,6 +320,9 @@ class McpOAuthProviderFactory:
             session.status = "error"
             session.error = f"无法启动本地回调服务: {e}"
             logger.error(f"[MCP-OAuth] {key} 回调 server 启动失败: {e}")
+            if self._sessions.get(key) is session:
+                self._sessions.pop(key, None)
+            session._finished.set()
             return session
 
         provider = self.get_provider(plugin_name, server_name, server_url, client_name, scope, token_auth_method)
@@ -336,8 +345,10 @@ class McpOAuthProviderFactory:
                 session.error = "授权未完成"
             # A3 收尾即清：终态（done/error/cancelled）session 立即移除，不
             # 残留 _sessions（pending 保留供判重与 cancel，见 authorize 开头）。
-            if session.status != "pending":
+            if session.status != "pending" and self._sessions.get(key) is session:
                 self._sessions.pop(key, None)
+            # 状态落定后再唤醒重复点击的等待方，保证它们读到的是终态。
+            session._finished.set()
 
         if session.status == "done":
             logger.info(f"[MCP-OAuth] {key} 授权成功")
@@ -346,6 +357,26 @@ class McpOAuthProviderFactory:
         else:
             logger.warning(f"[MCP-OAuth] {key} 授权失败: {session.error}")
         return session
+
+    def _resume_pending(self, session: OAuthSession) -> None:
+        """重复点击授权：重新打开授权页，并等既有会话收尾。
+
+        直接把 pending 会话返回给调用方，会被当成「授权未完成」报失败：浏览器
+        不重新打开，用户只能干等 300 秒超时，而且每次点击都立刻失败。这里重新
+        打开同一个授权地址（state / PKCE / 回调端口都没变，登录或同意后照常
+        回调），再阻塞到该会话结束，让本次点击拿到真实结果。
+        """
+        if session.auth_url:
+            logger.info(f"[MCP-OAuth] {session.key} 已有进行中的授权会话，重新打开授权页")
+            try:
+                webbrowser.open(session.auth_url)
+            except Exception as e:  # pragma: no cover - 无浏览器环境
+                logger.warning(f"[MCP-OAuth] 重新打开浏览器失败: {e}")
+        else:
+            logger.info(f"[MCP-OAuth] {session.key} 已有进行中的授权会话，等待其完成")
+        remaining = self._auth_timeout + 30 - (time.monotonic() - session._started_at)
+        if not session._finished.wait(timeout=max(1.0, remaining)):
+            logger.warning(f"[MCP-OAuth] {session.key} 等待既有授权会话收尾超时")
 
     def cancel(self, plugin_name: str, server_name: str) -> bool:
         """中止该 server 进行中的授权。返回是否真的中止了一个等待中的会话。
@@ -377,6 +408,8 @@ class McpOAuthProviderFactory:
 
         async def redirect_handler(auth_url: str) -> None:
             opened["url"] = auth_url
+            # 授权进行中就要能拿到地址：重复点击授权时用它重新打开浏览器。
+            session.auth_url = auth_url
             logger.info(f"[MCP-OAuth] 打开浏览器授权: {auth_url}")
             try:
                 webbrowser.open(auth_url)

@@ -369,14 +369,16 @@ registerPage('capabilities', function (row) {
             it.mode=value;it.checked=value==='always';state.values[it.key]=it.checked;
             explain(value);bridge.setValue('mcp_mode:'+it.name,value);
         });
+        if(it.auth)it.authNode=actionButton(it.auth,'ca-btn ca-auth');
+        const modeRow=el('div','ca-mode-row');modeRow.append(mode);
+        if(it.authNode)modeRow.append(it.authNode);
         it.statusNode.hidden=it.badge==='已关闭'||it.badge==='待调用';
         title.append(it.statusNode);head.append(title,current,el('span','ca-arrow'));
-        row.append(head,body);body.append(mode,description,it.failureNode);
+        row.append(head,body);body.append(modeRow,description,it.failureNode);
         if(it.desc){const desc=el('div','ca-note ca-endpoint',it.desc);desc.title=it.desc;body.append(desc)}
         it.toolNode=el('div','ca-tool-list');body.append(it.toolNode);serverTools(it);
         const actions=el('div','ca-line ca-actions');actions.append(it.tokenNode);
         it.tokenNode.title='已发现的全部工具定义大小，不代表每轮实际用量';
-        if(it.auth){it.authNode=actionButton(it.auth);actions.append(it.authNode)}
         if(it.editable){
             actions.append(actionButton({label:'编辑',action:'mcp:edit:'+it.name}),
                 actionButton({label:'删除',action:'mcp:delete:'+it.name,danger:true}));

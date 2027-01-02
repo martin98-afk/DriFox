@@ -117,6 +117,36 @@ def test_mode_round_trip_without_starting_or_rewriting_credentials(tmp_path, mon
 
 
 
+def test_authorizing_row_keeps_cancel_button():
+    """授权等待期间重渲染列表（切页/热重载）按钮必须仍是「中止」。
+
+    旧实现只按 authorized（有无 token）生成按钮，重渲染后退回「授权」，
+    用户再点一次只会重复发起授权并立刻失败。
+    """
+    from plugins.qt_frontend.widgets.cards.settings.mcp_setting_card import MCPServerRow
+
+    card, _bridge = _make_card()
+    data = {
+        "name": "filezbox-mcp",
+        "type": "http",
+        "description": "api.zbox.filez.com",
+        "enabled": True,
+        "editable": False,
+        "state": "failed",
+        "tools": [],
+        "authorized": False,
+        "authorizing": True,
+        "credential": None,
+        "mode": "always",
+    }
+    item = card._mcp_item(data, True, {}, MCPServerRow)
+    assert item["auth"] == {"label": "中止", "action": "mcp:cancel:filezbox-mcp", "danger": True}
+
+    data["authorizing"] = False
+    item = card._mcp_item(data, True, {}, MCPServerRow)
+    assert item["auth"] == {"label": "授权", "action": "mcp:authorize:filezbox-mcp", "danger": False}
+
+
 def test_source_changed_before_commit_cannot_retarget_another_server(monkeypatch):
     from plugins.extension_host.services import mcp_settings
 

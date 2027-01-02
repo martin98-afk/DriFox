@@ -1327,11 +1327,16 @@ class CapabilityActions:
         auth_item = None
         authorized = data["authorized"]
         if authorized is not None:
-            auth_item = {
-                "label": "解绑" if authorized else "授权",
-                "action": f"mcp:unbind:{name}" if authorized else f"mcp:authorize:{name}",
-                "danger": authorized,
-            }
+            if data.get("authorizing"):
+                # 等待浏览器回调期间重渲染列表（切页/热重载）不能退回「授权」，
+                # 否则用户再点一次只会重复发起，按钮应保持「中止」。
+                auth_item = {"label": "中止", "action": f"mcp:cancel:{name}", "danger": True}
+            else:
+                auth_item = {
+                    "label": "解绑" if authorized else "授权",
+                    "action": f"mcp:unbind:{name}" if authorized else f"mcp:authorize:{name}",
+                    "danger": authorized,
+                }
 
         cred_item = None
         cred = data.get("credential")

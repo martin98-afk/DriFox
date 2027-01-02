@@ -107,6 +107,14 @@ class ConnectionSettings:
             return False
 
     @staticmethod
+    def is_authorizing(server):
+        """授权等待中（浏览器回调未到）：列表重渲染后按钮仍显示「中止」。"""
+        try:
+            return bool(mcp_authorization.authorizing(server))
+        except Exception:
+            return False
+
+    @staticmethod
     def editable(server):
         return mcp_sources.user_source(server)
 
@@ -127,6 +135,7 @@ class ConnectionSettings:
             "state": cls._state(server, status, enabled),
             "tools": list(status.get("tools") or []) if enabled and status.get("connected") else [],
             "authorized": cls.is_authorized(server) if oauth else None,
+            "authorizing": cls.is_authorizing(server) if oauth else None,
             "credential": {
                 "label": cred.get("label"),
                 "placeholder": cred.get("placeholder"),

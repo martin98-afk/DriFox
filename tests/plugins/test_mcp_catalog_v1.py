@@ -88,6 +88,29 @@ def test_oauth_confirmation_cannot_retarget_or_reveal_options(monkeypatch):
     assert "secret" not in json.dumps(events)
 
 
+def test_oauth_row_reports_authorizing(monkeypatch):
+    """列表行必须带上「授权等待中」状态，重渲染后按钮才不会退回「授权」。"""
+    server = {
+        "name": "docs",
+        "_source": "/demo/.mcp.json",
+        "auth": {"type": "oauth"},
+        "url": "https://example.com/mcp",
+    }
+    api, _clients, _cfg = domain_for(server)
+    oauth = Mock()
+    oauth.authorized.return_value = False
+    oauth.authorizing.return_value = True
+    monkeypatch.setattr(mcp_settings, "mcp_authorization", oauth)
+
+    row = api.catalog_v1()["rows"][0]
+    assert row["authorized"] is False
+    assert row["authorizing"] is True
+    assert api.is_authorizing(server) is True
+
+    oauth.authorizing.side_effect = RuntimeError("boom")
+    assert api.is_authorizing(server) is False
+
+
 def test_removal_disconnects_only_after_persistence(monkeypatch):
     api, clients, _ = domain_for({"name": "wiki"})
     sources = Mock()
