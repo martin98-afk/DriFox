@@ -3885,6 +3885,10 @@ class OpenAIChatToolWindow(
         workdir = ""
         if scope and scope[0] == self._current_session_id and scope[1]["project"] == self._current_project:
             workdir = self.__dict__.get("_projected_temp_workdir", "") if scope[1]["temporary"] else self._current_workdir.get(self._current_project, "")
+        published = self.__dict__.get("_last_project_ctx")
+        if not workdir and published and published[0] == self._current_project and not self._is_temp_scope:
+            if published[1] == self._current_workdir.get(self._current_project):
+                workdir = published[1]
         try:
             if not workdir and self.backend and self.backend.tool_resources:
                 workdir = self.backend.tool_resources.get_workdir() or ""

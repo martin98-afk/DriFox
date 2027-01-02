@@ -221,6 +221,13 @@ def _activation_workspace(backend, record, hint, *, previous_temp=False):
     return str(directory), "", True
 
 
+def _commit_shared_project(manager, previous_sid, expected_run, project):
+    if not expected_run or manager.get_member_run_id(previous_sid) != expected_run:
+        return False
+    manager.set_project_for_run_id(project, expected_run)
+    return True
+
+
 def _prepare_new_session_scope(backend, sid, setup):
     from pathlib import Path
 
@@ -840,6 +847,10 @@ class Client:
                 backend.history_manager.release_messages_except(set(ids))
             result = {"agent": agent, "session_ids": ids, "old_pinned": backend._is_session_pinned(setup["previous_sid"])}
             if scope is not None:
+                if run := setup.get("shared_project_run"):
+                    from ..dependencies import teams
+
+                    _commit_shared_project(teams(), setup["previous_sid"], run, scope["project"])
                 if current := backend.get_current_session(sid):
                     backend.trigger_session_start_hook(current)
                 record = backend.get_agent(agent)

@@ -412,6 +412,8 @@ class HistorySessionMixin(ConversationHost):
                         view._store_window_model_for_session(session, persist=False)
                         setup.update(project=project or "默认项目", temporary=temporary,
                                      workdir_hint=view._current_workdir.get(project), model=session.metadata.get("model"))
+                        if not temporary and project != view._current_project and view.__dict__.get("_team_run_id"):
+                            setup["shared_project_run"] = view._team_run_id
                     async_bind(session.session_id, session, selected, new_session_setup=setup)
                 except Exception as exc:
                     if live_view() is not None:
@@ -585,7 +587,7 @@ class HistorySessionMixin(ConversationHost):
             self._current_workdir[project] = workdir
         elif not self.__dict__.get("_is_temp_scope"):
             self._write_temp_owner(str(self._window_id))
-        self._apply_temp_scope_projection(temporary, workdir)
+        self._apply_temp_scope_projection(temporary, workdir, refresh_title=False)
         self._last_synced_wd_key = (project, workdir)
         self._project_label.setText(project)
         self._invalidate_welcome_card()

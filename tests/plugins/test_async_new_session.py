@@ -46,3 +46,14 @@ def test_select_new_session_waits_for_async_receipt_without_sync_transport(monke
     complete(reply)
     done.assert_called_once_with(True, None)
     remote.assert_not_called()
+
+
+def test_shared_project_commit_requires_current_member_in_expected_run():
+    from plugins.session_backend.services.clients import _commit_shared_project
+
+    manager = Mock()
+    manager.get_member_run_id.return_value = 'actual'
+    assert _commit_shared_project(manager, 'member', 'stale', 'new-project') is False
+    manager.set_project_for_run_id.assert_not_called()
+    assert _commit_shared_project(manager, 'member', 'actual', 'new-project') is True
+    manager.set_project_for_run_id.assert_called_once_with('new-project', 'actual')

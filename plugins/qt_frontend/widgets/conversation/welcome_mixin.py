@@ -468,7 +468,7 @@ class WelcomeMixin(ConversationHost):
         self._refresh_project_branch_style()
         self._sync_dialog_title()
 
-    def _apply_temp_scope_projection(self, enabled, workdir=None):
+    def _apply_temp_scope_projection(self, enabled, workdir=None, *, refresh_title=True):
         """执行端已绑定目标。这里不再读写会话、工作目录或清理磁盘。"""
         self._is_temp_scope = bool(enabled)
         self._projected_temp_workdir = str(workdir or "") if enabled else ""
@@ -479,7 +479,8 @@ class WelcomeMixin(ConversationHost):
             container.setVisible(not enabled)
         self._place_branch_widget()
         self._refresh_project_branch_style()
-        self._sync_dialog_title()
+        if refresh_title:
+            self._sync_dialog_title()
 
     def _remember_temp_session(self, session, *, running_hint=None) -> None:
         """登记临时会话到窗口保留表（切走不丢，历史列表「最近」可显示并切回）。

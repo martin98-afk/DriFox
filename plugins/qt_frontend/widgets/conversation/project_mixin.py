@@ -666,9 +666,10 @@ class ProjectMixin(ConversationHost):
 
     def _on_project_selected(self, project: str):
         """切换到选中的项目"""
-        # 团队共享项目保持原广播协议，普通项目选择复用异步导航。
-        if (not self.__dict__.get("_team_run_id") and not self.__dict__.get("_team_agent_name")
-                and callable(getattr(self.backend, "bind_ui_session_async", None))):
+        # 团队 run 随新建请求送往执行端，由原成员归属复核后写共享项目。
+        if (not self.__dict__.get("_team_agent_name") or self.__dict__.get("_team_run_id")) and callable(
+            getattr(self.backend, "bind_ui_session_async", None)
+        ):
             tm = TabManagerWindow.get_instance()
             if tm is not None and tm.get_current_window() is self:
                 self._collapse_project_selector_panel()
