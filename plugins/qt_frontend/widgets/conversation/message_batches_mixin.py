@@ -2532,7 +2532,7 @@ class MessageBatchMixin(ConversationHost):
         if self.__dict__.get("_message_search_query") or (bar is not None and not bar.isHidden()):
             self._close_message_search()
 
-    def _park_or_cache_current_session_cards(self) -> bool:
+    def _park_or_cache_current_session_cards(self, *, previous_session=None) -> bool:
         """离开当前会话前调用：可驻留（运行中 / 保留期）则保留卡片树，否则走原销毁链。"""
         # 新建、分支和切换都在驻留前清除高亮，避免旧查询跟随缓存卡片回来。
         self._reset_search_on_session_leave()
@@ -2541,7 +2541,10 @@ class MessageBatchMixin(ConversationHost):
                 return True
         except Exception:  # noqa: BLE001 - 驻留失败退回原销毁链
             logger.exception("[KeptSession] 驻留当前会话卡片失败，退回销毁链")
-        self._cache_current_session_cards()
+        if previous_session is not None:
+            self._cache_current_session_cards(previous_session=previous_session)
+        else:
+            self._cache_current_session_cards()
         return False
 
     def _hook_kept_activity(self) -> None:
@@ -3694,29 +3697,38 @@ class MessageBatchMixin(ConversationHost):
             and not msg.get("ts_ms")
         )
 
-    def _batch_segment_context(self, batch, batch_index=None):
-        """找到当前批次所在运行段的前一批累计费用、最近可见时间戳和卡片轮次 ID。
+    @staticmethod
+    @staticmethod
+    def _batch_segment_context(batches, batch, batch_index=None):
+        """找到当前批次所在运行段的前一批累计 turn_cost 与所属普通提问的轮次 ID。
 
-        插话用户消息存在多段过程批次之间，但它们仍属于同一次 worker 运行的累计计量，
-        不能当作新轮次的边界；带正常时间戳的提问才是新的一次运行。
-        返回 (prior_turn_cost, resume_turn_id)。
+        中途插话的用户消息（无 ts_ms 的带 _turn_id 消息）与前后过程消息属于同一次 worker 运行的累计统计，
+        不作为新 worker 轮的边界；普通提问（带 ts_ms）是新一轮运行起点，此前的费用不混入本批。
         """
-        batches = getattr(self, "_message_batch", None) or []
-        idx = batch_index
+        if not isinstance(batches, (list, tuple)) or not batch:
+            return None, None
+        idx = batch_index if isinstance(batch_index, int) and 0 <= batch_index <= len(batches) else None
         if idx is None:
-            idx = next((i for i, item in enumerate(batches) if item is batch), None)
+            # 用消息对象身份匹配，兼容切片副本且不依赖外部列表对象是否为宿主原件。
+            first_obj = next((m for m in batch if isinstance(m, dict)), None)
+            idx = next(
+                (k for k, item in enumerate(batches) if item and any(m is first_obj for m in item)),
+                None,
+            )
+        if idx is None:
+            # 批次不在当前会话列表中（如离屏缓存副本）：不回溯到全局末尾造成未来批次反减自己。
+            return None, None
         prior_cost = None
-        scan_end = len(batches) if idx is None else min(idx, len(batches))
+        scan_end = len(batches) if idx is None else max(0, min(idx, len(batches)))
         for i in range(scan_end - 1, -1, -1):
             b = batches[i]
             if not b:
                 continue
             first = b[0]
             if first.get("role") == "user":
-                if self._is_midrun_user(first):
+                if MessageBatchMixin._is_midrun_user(first):
                     continue
-                turn_id = engine_messages.user_turn_id(first)
-                return prior_cost, turn_id
+                return prior_cost, engine_messages.user_turn_id(first)
             for m in reversed(b):
                 if m.get("role") != "assistant":
                     continue
@@ -3728,7 +3740,7 @@ class MessageBatchMixin(ConversationHost):
                         "partial": bool(price.get("partial")),
                     }
                 break
-        # 当前视口/历史窗口开头可能就是某段运行的中段，回退最近可见的 user 轮次标识。
+        # 当前窗口开头本身是一段中段时，退回最近可见 user's 轮次标识。
         for i in range(scan_end - 1, -1, -1):
             b = batches[i]
             if b and b[0].get("role") == "user" and (tid := engine_messages.user_turn_id(b[0])):
@@ -3743,11 +3755,11 @@ class MessageBatchMixin(ConversationHost):
         for msg in batch:
             if msg.get("role") == "assistant" and msg.get("elapsed") is not None:
                 elapsed = msg["elapsed"]
-        prior_cost, segment_turn_id = self._batch_segment_context(batch, batch_index)
+        prior_cost, segment_turn_id = MessageBatchMixin._batch_segment_context(getattr(self, '_message_batch', None), batch, batch_index)
         if elapsed is None and getattr(card, "_elapsed_start_time", None) is None:
             # 过程片段没有整轮 msg['elapsed']（只有整轮最新回复会回填），
             # 用它包含的各次模型调用 elapsed_ms（含首字与生成）作为本段模型耗时；
-            # 页脚生成速度仍按此前 computation 的 generation_ms（剔除首字）计算。
+            # 页脚生成速度仍按 token_usage 的 generation_ms（剔除首字）计算。
             model_ms = sum(
                 float(m["elapsed_ms"]) for m in batch
                 if m.get("role") == "assistant" and isinstance(m.get("elapsed_ms"), (int, float)) and m["elapsed_ms"] > 0

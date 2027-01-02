@@ -193,6 +193,8 @@ class HistorySessionMixin(ConversationHost):
         keep_worktree: bool = False,
         handoff: dict | None = None,
         project_switch: bool = False,
+        *,
+        interactive: bool = False,
     ):
         """新建会话
 
@@ -212,6 +214,7 @@ class HistorySessionMixin(ConversationHost):
                          自动新建会话专用，否则上下文交接后会话跑到主树。
             handoff: 仅本次创建的目标会话可领取的交接正文。
             project_switch: 切项目时保留可见的原生首页，绑定新会话后再刷新项目相关内容。
+            interactive: 用户新建入口；后台回执后再安装新会话。
         """
         import time as _time
 
@@ -235,7 +238,8 @@ class HistorySessionMixin(ConversationHost):
         # _close_history_panel 幂等：页签不是「历史会话」时为 no-op。
         if activation := self.__dict__.get("_history_activation_pending"):
             activation["next"] = lambda: self._create_new_session(
-                close_history, force_in_place, defer_session_start_hook, keep_worktree, handoff, project_switch
+                close_history, force_in_place, defer_session_start_hook, keep_worktree, handoff, project_switch,
+                interactive=interactive,
             )
             return
         if close_history:
@@ -316,24 +320,52 @@ class HistorySessionMixin(ConversationHost):
         # 临时会话不落盘：新建会话前登记到保留表，切走后历史列表仍能显示与切回
         self._remember_temp_session(previous_session)
         had_messages = bool(previous_session and previous_session.messages)
-        if keep_home:
-            # 布局里只有首页，摘下再挂回会打断狐狸动画和页签状态。
-            self._reset_search_on_session_leave()
-        else:
-            self._park_or_cache_current_session_cards()
-        _t2 = _time.perf_counter()
-        # 清空批量渲染索引，避免虚拟滚动定时器触发时遍历到已移出布局的旧卡片产生虚假警告
-        self._batch_cards = []
-        self._message_batch = []
-        # 旧的等高占位已经随卡片销毁或驻留。残留索引会让新卡误判该批已占用，
-        # 下一次按角色补登记时把两张回复挤进同一批，离屏后也无法独立卸载。
-        self._batch_placeholders = {}
-        self._batch_placeholder_overhead = {}
-        self._visible_batch_start = 0
-        self._visible_batch_end = 0
-        # 停止虚拟滚动定时器，防止 processEvents 或其他时机触发回收旧卡片
-        self._virtual_scroll_timer.stop()
+        create_async = getattr(self.backend, "create_session_async", None) if interactive else None
+        if callable(create_async) and not defer_session_start_hook and not handoff:
+            # 保留旧卡片到回执到达；发送和后续导航走既有导航闸门。
+            from types import SimpleNamespace
+            from weakref import ref
 
+            pending = {"previous": previous_session, "next": None, "request": SimpleNamespace(session_id=None)}
+            self._history_activation_pending = pending
+            self._session_start_hook_ready = None
+            self._pending_session_hook = True
+            owner = ref(self)
+            _t2 = _time.perf_counter()
+
+            def settled(session, error):
+                from PyQt5 import sip
+                from PyQt5.QtCore import QTimer
+
+                view = owner()
+                if view is None or sip.isdeleted(view) or view.__dict__.get("_is_destroyed"):
+                    return
+                if view.__dict__.get("_history_activation_pending") is not pending:
+                    return
+                try:
+                    view._pending_session_hook = False
+                    if error is not None or session is None:
+                        logger.warning(f"新建会话失败: {error}")
+                        InfoBar.error("新建会话失败", "请重试。", parent=view.window())
+                        return
+                    view._reset_cards_for_new_session(keep_home, previous_session=previous_session)
+                    view._finish_new_session(session, keep_home, had_messages, keep_worktree, handoff, project_switch,
+                                             (_t0, _t1, _t2, _time.perf_counter()))
+                    host = TabManagerWindow.get_instance()
+                    if host and host.get_current_window() is view and (strip := getattr(host, "_activity_strip", None)):
+                        strip.set_active_session(session.session_id)
+                finally:
+                    view._history_activation_pending = None
+                    if next_action := pending["next"]:
+                        QTimer.singleShot(0, next_action)
+
+            try:
+                create_async(settled)
+            except Exception as exc:
+                settled(None, exc)
+            return
+        self._reset_cards_for_new_session(keep_home)
+        _t2 = _time.perf_counter()
         # 🛡️ 标记待注入：create_session 内部会同步触发 SessionStart hook 并
         # 通过 _hook_messages_updated → _on_messages_updated 回传，此时
         # _session_switched=True 会误拦截合法输出。置此标记让 _on_messages_updated 放行。
@@ -353,11 +385,38 @@ class HistorySessionMixin(ConversationHost):
                 session = self.backend.create_session(handoff=handoff) if handoff else self.backend.create_session()
         finally:
             self._pending_session_hook = False
+        self._finish_new_session(session, keep_home, had_messages, keep_worktree, handoff, project_switch,
+                                 (_t0, _t1, _t2, _time.perf_counter()))
+
+    def _reset_cards_for_new_session(self, keep_home, *, previous_session=None):
+        if keep_home:
+            # 布局里只有首页，摘下再挂回会打断狐狸动画和页签状态。
+            self._reset_search_on_session_leave()
+        elif previous_session is not None:
+            self._park_or_cache_current_session_cards(previous_session=previous_session)
+        else:
+            self._park_or_cache_current_session_cards()
+        # 清空批量渲染索引，避免虚拟滚动定时器触发时遍历到已移出布局的旧卡片产生虚假警告
+        self._batch_cards = []
+        self._message_batch = []
+        # 旧的等高占位已经随卡片销毁或驻留。残留索引会让新卡误判该批已占用，
+        # 下一次按角色补登记时把两张回复挤进同一批，离屏后也无法独立卸载。
+        self._batch_placeholders = {}
+        self._batch_placeholder_overhead = {}
+        self._visible_batch_start = 0
+        self._visible_batch_end = 0
+        # 停止虚拟滚动定时器，防止 processEvents 或其他时机触发回收旧卡片
+        self._virtual_scroll_timer.stop()
+
+
+    def _finish_new_session(self, session, keep_home, had_messages, keep_worktree, handoff, project_switch, timing):
+        import time as _time
+
+        _t0, _t1, _t2, _t3 = timing
         # 临时对话页：页内新建的会话标记临时（自动保存守卫链据此跳过落库）
         session.is_temp = bool(self.__dict__.get("_is_temp_scope", False))
         if session.is_temp:
             _edit_session(self, session, "temporary", enabled=True)
-        _t3 = _time.perf_counter()
 
         # 💡 内存优化：释放旧会话在 HistoryManager 中的消息数据（可被 SQLite 恢复）
         # 在 create_session 之后执行，确保 _evict_if_needed 已淘汰旧会话

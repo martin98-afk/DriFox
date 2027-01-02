@@ -422,6 +422,10 @@ class SessionViews:
             options = {"replay": True} if op == "command" and client.get("delta_replay") else {}
             payload = name, args, kwargs, positions, {} if op == "command" else None, version, policy
         if settled is not None:
+            single_result = name in (
+                "activate_history", "is_session_pinned", "team_view_snapshot", "team_management_snapshot",
+                "workspace_team_scope", "create_session",
+            )
 
             def complete(reply):
                 if token not in self.clients:
@@ -434,7 +438,7 @@ class SessionViews:
                         sent, queued = result, None
                     elif name == "is_session_pinned":
                         sent, queued = bool(result), None
-                    elif name in ("team_view_snapshot", "team_management_snapshot", "workspace_team_scope"):
+                    elif single_result:
                         sent, queued = result, None
                     elif name in ("commit_generated_title", "refresh_management_session"):
                         sent, queued = bool(result), False
@@ -443,9 +447,9 @@ class SessionViews:
                             raise ValueError("无效的会话提交回执")
                         sent, queued = result
                 except Exception as error:
-                    settled(None if name in ("activate_history", "is_session_pinned", "team_view_snapshot", "team_management_snapshot", "workspace_team_scope") else False, error)
+                    settled(None if single_result else False, error)
                 else:
-                    if name in ("activate_history", "is_session_pinned", "team_view_snapshot", "team_management_snapshot", "workspace_team_scope"):
+                    if single_result:
                         settled(sent, None)
                     else:
                         settled(sent, None, queued)
@@ -592,6 +596,9 @@ class SessionViews:
             client["history_activation_generation"] = generation
             kwargs["generation"] = generation
             return self._request("command", token, "activate_history", payload, kwargs, settled=settled)
+        if name == "submit_create_session":
+            settled, = args
+            return self._request("command", token, "create_session", (), kwargs, settled=settled)
         if name in ("commit_generated_title", "refresh_management_session"):
             settled, *payload = args
             return self._request("command", token, name, payload, kwargs, settled=settled)

@@ -7,12 +7,24 @@ from pathlib import Path
 import pytest
 from types import SimpleNamespace
 
+from PyQt5.QtCore import QTimer
 from PyQt5.QtWidgets import QStackedWidget, QWidget
 
 from plugins.qt_frontend.widgets.workspace_page_host import WorkspacePageHost
 
 from plugins.tool_backend.team.team_manager import TeamManager
 from plugins.qt_frontend.ui_plugin_registry import UIPluginRegistry
+
+
+def _scope_client(manager):
+    def query(sid, done):
+        def reply():
+            scope = manager.get_member_run_id(sid) or "" if manager.is_team_member(sid) else None
+            done(scope, None)
+
+        QTimer.singleShot(0, reply)
+
+    return SimpleNamespace(query_workspace_team_scope=query)
 
 
 def test_board_tracks_transfers_and_retries(qtbot, tmp_path, monkeypatch):
@@ -45,6 +57,7 @@ def test_board_tracks_transfers_and_retries(qtbot, tmp_path, monkeypatch):
         monkeypatch.setattr(UIPluginRegistry, "get_instance", classmethod(lambda cls: registry))
         current = QWidget()
         current._window_id = "external"
+        current.backend = _scope_client(tm)
         area = QStackedWidget()
         area.addWidget(current)
         qtbot.addWidget(area)
@@ -56,6 +69,7 @@ def test_board_tracks_transfers_and_retries(qtbot, tmp_path, monkeypatch):
                 get_current_window=lambda: current,
                 _build_ui_context=lambda: {"window_id": current._window_id},
                 _show_conversation_view=lambda: None,
+                _sync_plugin_titlebar_tabs=lambda: host.sync_team_pages(host.team_scope()),
                 titleBar=SimpleNamespace(set_active_tab=lambda tid: None),
             )
         )
@@ -64,6 +78,7 @@ def test_board_tracks_transfers_and_retries(qtbot, tmp_path, monkeypatch):
         tab.on_click()
         assert not host.get_loaded_page_ids()
         current._window_id = "a2"
+        qtbot.waitUntil(lambda: host.team_scope() == "a")
         tab.on_click()
         board = area.currentWidget()
         qtbot.waitUntil(lambda: board.table.rowCount() == 1, timeout=7000)
@@ -96,6 +111,7 @@ def test_board_tracks_transfers_and_retries(qtbot, tmp_path, monkeypatch):
         assert text.index("交付结果") < text.index("已验证 <dist> 目录") < text.index("校验 <dist> 路径和输出")
 
         current._window_id = "b1"
+        qtbot.waitUntil(lambda: host.team_scope() == "b")
         tab.on_click()
         board = area.currentWidget()
         board.tabs.setCurrentIndex(1)
@@ -106,6 +122,7 @@ def test_board_tracks_transfers_and_retries(qtbot, tmp_path, monkeypatch):
         board.hide()
         assert not board._timer.isActive()
         tm.leave_team("b1")
+        host.invalidate_team_scope("b1")
         host.sync_team_pages(host.team_scope())
         assert area.currentWidget() is current and not host.get_loaded_page_ids()
     finally:
@@ -192,6 +209,7 @@ def test_titlebar_tracks_active_member_and_leaving(qtbot, tmp_path, monkeypatch)
     tm.complete_construction()
     chat = QWidget()
     chat._window_id = "member"
+    chat.backend = _scope_client(team)
     chat._workbench_visible_memory = False
     tm._content_area.addWidget(chat)
     monkeypatch.setattr(tm, "get_current_window", lambda: chat)
@@ -200,7 +218,7 @@ def test_titlebar_tracks_active_member_and_leaving(qtbot, tmp_path, monkeypatch)
     assert tid not in tm.titleBar._tabs
     team.set_template_for_run_id({"name": "发布审查组"}, "active")
     team.join_team("member", "build", run_id="active", team_label="active")
-    assert tid in tm.titleBar._tabs
+    qtbot.waitUntil(lambda: tid in tm.titleBar._tabs)
     registry.invoke_titlebar_tab(tid)
     assert tm._content_area.currentWidget()._run_id == "active"
     assert tm._content_area.currentWidget().team.text() == "发布审查组"
@@ -210,6 +228,7 @@ def test_titlebar_tracks_active_member_and_leaving(qtbot, tmp_path, monkeypatch)
     board = tm._content_area.currentWidget()
     other = QWidget()
     other._window_id = "outside"
+    other.backend = chat.backend
     other._workbench_visible_memory = False
     tm._content_area.addWidget(other)
     tm._windows = [chat, other]
@@ -225,10 +244,12 @@ def test_titlebar_tracks_active_member_and_leaving(qtbot, tmp_path, monkeypatch)
         active[0] = index
         # 活动条使用会话 ID；这里模拟绑定完成后的窗口切换。
         tm._apply_active_window_switch(tm._windows[index], index)
+        qtbot.waitUntil(lambda: (tid in tm.titleBar._tabs) == team.is_team_member(tm._windows[index]._window_id))
 
     switch(1)
     assert tid not in tm.titleBar._tabs and tm._content_area.currentWidget() is other
     switch(0)
+    qtbot.waitUntil(lambda: tm._content_area.currentWidget() is board)
     restored = tm._content_area.currentWidget()
     assert tm.titleBar._active_id == tid and restored.tabs.currentIndex() == 1
     assert restored is board
@@ -240,9 +261,11 @@ def test_titlebar_tracks_active_member_and_leaving(qtbot, tmp_path, monkeypatch)
     registry.invoke_titlebar_tab(tid)
     assert tm._content_area.currentWidget().tabs.currentIndex() == 0
     switch(0)
+    qtbot.waitUntil(lambda: tm._content_area.currentWidget() is board)
     assert tm._content_area.currentWidget().tabs.currentIndex() == 1
     tm._show_conversation_view()
     switch(1)
+    qtbot.waitUntil(lambda: getattr(tm._content_area.currentWidget(), "tabs", None) is not None)
     assert tm._content_area.currentWidget().tabs.currentIndex() == 0
     switch(0)
     assert tm._content_area.currentWidget() is chat

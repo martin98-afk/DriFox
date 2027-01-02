@@ -293,6 +293,11 @@ class SessionClient(QObject):
 
     ensure_deferred_components = partialmethod(_send, "ensure_deferred_components")
     create_session = partialmethod(_send, "create_session")
+
+    def create_session_async(self, settled, **options):
+        self.__dict__.pop("_activation_projection", None)
+        return self._transport.command(self._key, "submit_create_session", settled, **options)
+
     create_detached_session = partialmethod(_send, "create_detached_session")
     register_owned_session = partialmethod(_send, "register_owned_session")
     retry_team_delivery = partialmethod(_send, "retry_team_delivery")

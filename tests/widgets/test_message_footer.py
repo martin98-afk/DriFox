@@ -977,3 +977,50 @@ def test_settings_previews_save_and_refresh_existing_footer(qtbot):
     assert panel.choices["curve"].isChecked()
     assert "保存失败" in panel.hint.text()
     plugin.close()
+
+
+def test_tool_only_shard_without_turn_elapsed_restores_footer_and_deltas_cost(qtbot, runtime_footer):
+    """回归：插话切出的只有执行过程、没有整轮 elapsed 的批次，页脚不得只剩模型名。"""
+    from types import SimpleNamespace
+
+    from plugins.qt_frontend.widgets.conversation.message_batches_mixin import MessageBatchMixin
+
+    turn_a, interject_b = "turn-a", "interject-b"
+    batches = [
+        [{"role": "user", "content": "最初任务", "_turn_id": turn_a, "ts_ms": 1000}],
+        [
+            {"role": "assistant", "content": "前半段结论", "elapsed": 18.3, "elapsed_ms": 6890.3, "ttft_ms": 1035,
+             "token_usage": {"input": 93882, "output": 296, "limit": 997500, "turn_cost": {"usd": 0.192, "estimated": True}}},
+        ],
+        [{"role": "user", "content": "插话一", "_turn_id": interject_b}],  # 插话记录不带 ts_ms
+        [
+            {"role": "assistant", "content": "", "elapsed_ms": 6131.3, "ttft_ms": 1102.7,
+             "token_usage": {"input": 95200, "output": 257, "limit": 997500,
+                             "turn_cost": {"usd": 0.23, "estimated": True}}},
+            {"role": "tool", "content": "结果"},
+            {"role": "assistant", "content": "", "elapsed_ms": 9160.4, "ttft_ms": 5620.6,
+             "token_usage": {"input": 102396, "output": 190, "limit": 997500,
+                             "turn_cost": {"usd": 0.24, "estimated": True}}},
+        ],
+    ]
+    host = SimpleNamespace(
+        _message_batch=batches,
+        session_manager=SimpleNamespace(get_current_session=lambda: None),
+        _kick_reload_ctx_snapshot=lambda *a: None,
+    )
+    shard = batches[3][:]
+    card = _card(qtbot)
+    from plugins.qt_frontend.widgets.ui_helpers import render_batch_to_assistant_card
+
+    render_batch_to_assistant_card(card, shard, immediate_render=False)
+    MessageBatchMixin._restore_meta_from_batch(host, card, shard)
+
+    label = card._footer_stat_labels["runtime-insights"]
+    assert label is not None
+    # 速度 = (257 + 190) / ((6131.3 - 1102.7 + 9160.4 - 5620.6) / 1000) ≈ 51.6 t/s
+    assert "t/s" in label.text()
+    # 费用为本段增量（0.24 - 0.192 ≈ 0.048），不能沿用整段累计 $0.24 重复计费
+    # 输出 = 257 + 190 = 447 = (sum(|messages in batch content or tool...|)) —— 验证为本批精确实测计费差值
+    assert abs(card._footer_usage["turn_cost"]["usd"] - 0.048) < 1e-9
+    assert card._footer_stat_labels["runtime-elapsed"].text() == "15s"
+

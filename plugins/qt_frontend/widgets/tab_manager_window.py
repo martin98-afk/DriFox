@@ -8247,15 +8247,21 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
         temp_scope: bool = False,
         project: "str | None" = None,
         worktree_path: "str | None" = None,
+        interactive: bool = False,
     ):
         """新建对话（单窗口化：复用唯一对话视图，就地新建会话；不再创建新窗口/草稿窗口）。"""
         try:
             view = self._single_view()
             if view is None:
                 return None
-            if _defer_navigation_for_send(
-                view, lambda: self.enter_new_chat(temp_scope=temp_scope, project=project, worktree_path=worktree_path)
-            ):
+            def retry():
+                return self.enter_new_chat(temp_scope=temp_scope, project=project, worktree_path=worktree_path,
+                                           interactive=interactive)
+
+            if interactive and (pending := view.__dict__.get("_history_activation_pending")):
+                pending["next"] = retry
+                return view
+            if _defer_navigation_for_send(view, retry):
                 return view
             # 幂等：已在空白新建页且本次目标状态未变 → 复用当前页，不再
             # _create_new_session（否则每次点「新建」会销毁并重建欢迎卡片）。
@@ -8308,7 +8314,10 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
                     logger.warning(f"[TabManagerWindow] 新建页切换临时态失败: {e}")
             # 普通切项目已经绑定了新会话，重复新建会再次清空刚显示的首页。
             if not project_session_created or worktree_path or temp_scope:
-                view._create_new_session(close_history=True, force_in_place=True)
+                if interactive:
+                    view._create_new_session(close_history=True, force_in_place=True, interactive=True)
+                else:
+                    view._create_new_session(close_history=True, force_in_place=True)
             strip = getattr(self, "_activity_strip", None)
             if strip is not None:
                 strip.set_active_session(self._current_view_session_id())
@@ -8329,7 +8338,7 @@ class TabManagerWindow(_MacTrafficLightCenterMixin, FramelessWindow):
             self._pending_new_tab_request = True
             self._pending_new_tab_temp_scope = bool(temp_scope)
             return
-        self.enter_new_chat(temp_scope=temp_scope)
+        self.enter_new_chat(temp_scope=temp_scope, interactive=True)
 
     def _mark_first_window_ready(self):
         """批5 5b：首窗就绪标记；壳期排队的 + 请求在此补执行恰一次"""

@@ -1301,10 +1301,49 @@ class SessionEventsMixin(ConversationHost):
             self._enqueue_subagent_mail_delivery(session.session_id, message, live_inject=True)
         # 工具迭代和最终回复经所有过期回调守卫确认后立即提交。
         SessionEventsMixin._accept_runner_messages(self)
+        # 插话（及新提问切分）换下的早期助手卡不在 _on_stream_finished 的收尾范围内，
+        # 且它们的批次没有整轮 msg['elapsed']。这里按最新合并出来的批次实测值把这些
+        # 已落定的非当前卡片页脚一并恢复，避免切走/回看前只剩模型名。
+        self._refresh_settled_shard_footers()
 
         # 用更新后的会话补齐回复增量。不要重画窗口上一次收到的输入用量。
         is_tool_iter = bool(messages and messages[-1].get("role") == "tool")
         QTimer.singleShot(0, lambda: self._refresh_context_usage_indicator(force=not is_tool_iter))
+
+    def _refresh_settled_shard_footers(self) -> None:
+        """按当前批次给已收尾的助手卡补齐耗时、速度和费用。
+
+        插话切出的过程卡不在 _on_stream_finished 的整轮收尾范围内。新批次列表与显示
+        卡片通过 _batch_cards 映射配对，仅处理明确不在流式态且已停表的存活助手卡。
+        """
+        batches = self.__dict__.get("_message_batch")
+        batch_cards = self.__dict__.get("_batch_cards")
+        if not batches or not batch_cards:
+            return
+        helper = getattr(self, "_restore_meta_from_batch", None)
+        if not callable(helper):
+            return
+        # 最近一个非插话 user batch 的批量下标，用来校正实时创建卡片的 _message_index
+        for batch_idx, cards in enumerate(batch_cards):
+            if not cards or batch_idx >= len(batches):
+                continue
+            batch = batches[batch_idx]
+            if not batch:
+                continue
+            for card in list(cards):
+                if card is None:
+                    continue
+                try:
+                    if (
+                        getattr(card, "role", None) == "assistant"
+                        and not getattr(card, "_streaming", False)
+                        and getattr(card, "_elapsed_start_time", None) is None
+                        and getattr(card, "_message_index", None) == batch_idx
+                        and not memory_governor._is_sip_deleted(card)
+                    ):
+                        helper(card, batch, batch_index=batch_idx)
+                except RuntimeError:
+                    continue
 
     def _on_error_retry_requested(self):
         """报错卡片「重试」：一键发送继续任务。"""

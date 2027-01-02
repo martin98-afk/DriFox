@@ -1,0 +1,26 @@
+from concurrent.futures import Future
+from unittest.mock import Mock
+
+from plugins.session_service import connection
+
+
+def test_create_session_waits_for_async_receipt_without_sync_transport(monkeypatch):
+    views = connection.SessionViews()
+    remote = Mock(side_effect=AssertionError("sync transport must not be called"))
+    views.clients['t'] = {'exchange': remote}
+    views.views['t'] = {}
+    views.versions['t'] = 1
+    done = Mock()
+    session = object()
+    monkeypatch.setattr(views, '_accept', Mock(return_value=session))
+    submissions = []
+    monkeypatch.setattr(connection, 'submit', lambda op, callback, **kw: submissions.append((op, callback, kw)))
+    views.command('t', 'submit_create_session', done)
+    op, complete, payload = submissions.pop()
+    assert op is remote and payload['name'] == 'create_session' and payload['kind'] == 'command'
+    done.assert_not_called()
+    reply = Future()
+    reply.set_result((None, None, None))
+    complete(reply)
+    done.assert_called_once_with(session, None)
+    remote.assert_not_called()
