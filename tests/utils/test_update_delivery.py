@@ -1,7 +1,7 @@
 """更新进度、错误重试和临时文件发布，全程用内存响应，不联网、不启动安装器。"""
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -120,15 +120,17 @@ def test_failed_install_start_can_retry(checker, monkeypatch):
     ],
 )
 def test_download_publishes_only_complete_files(tmp_path, monkeypatch, scenario):
-    import requests
+    import httpx
 
     path = tmp_path / "demo.dmg"
     path.write_bytes(b"previous")
-    monkeypatch.setattr(utils.update_proxy, "apply_to_session", lambda session: None)
-    session = Mock()
-    monkeypatch.setattr(requests, "Session", lambda: session)
+    monkeypatch.setattr(utils.update_proxy, "httpx_kwargs", lambda: {})
+    client = MagicMock()
+    client.__aenter__.return_value = client
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client)
     job = utils.DownloadThread("https://example.invalid/update", str(path), "")
-    response = session.get.return_value
+    response = client.stream.return_value.__aenter__.return_value
+    response.raise_for_status = Mock()
     response.headers = {"content-length": "4"}
     if scenario == "size_mismatch":
         job.expected_size = 20
@@ -137,7 +139,7 @@ def test_download_publishes_only_complete_files(tmp_path, monkeypatch, scenario)
     if scenario == "compressed":
         response.headers = {"content-length": "99", "content-encoding": "gzip"}
 
-    def chunks(chunk_size):
+    async def chunks(chunk_size):
         if scenario == "empty":
             return
         yield b"ab"
@@ -153,7 +155,7 @@ def test_download_publishes_only_complete_files(tmp_path, monkeypatch, scenario)
         if scenario == "last_chunk":
             job.is_canceled = True
 
-    response.iter_content = chunks
+    response.aiter_bytes = chunks
     if scenario == "pre_cancel":
         job.is_canceled = True
     events = []
@@ -173,7 +175,8 @@ def test_download_publishes_only_complete_files(tmp_path, monkeypatch, scenario)
         assert path.read_bytes() == b"previous"
         assert all(0 <= v < 100 for v in values)
     assert list(tmp_path.iterdir()) == [path]
-    session.close.assert_called_once()
+    if scenario != "pre_cancel":
+        client.__aexit__.assert_awaited_once()
 
 
 def test_job_cannot_be_replaced_before_terminal_callback(checker, monkeypatch):
@@ -206,3 +209,134 @@ def test_job_cannot_be_replaced_before_terminal_callback(checker, monkeypatch):
     assert checker.download_available_update()
     jobs[1].error_signal.emit("offline")
     assert checker.download_thread is None and len(jobs) == 2
+
+
+def test_cancel_ignores_late_success_and_does_not_replace_job(checker, monkeypatch):
+    from plugins.foundation.infra import dispatch
+
+    jobs = []
+
+    class Job:
+        def __init__(self, *args):
+            jobs.append(self)
+            self.progress_signal = dispatch.Channel()
+            self.finished_signal = dispatch.Channel()
+            self.error_signal = dispatch.Channel()
+            self.canceled_signal = dispatch.Channel()
+            self.requestInterruption = Mock()
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(ui.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(ui, "base_resources", SimpleNamespace(DownloadThread=Job))
+    monkeypatch.setattr(ui, "_update_proxy_service", SimpleNamespace(rewrite_url=lambda url: url))
+    asset = {"name": "demo.exe", "browser_download_url": "https://example.invalid/update"}
+    checker._on_check_finished({"tag_name": "v2.0", "assets": [asset]})
+    assert checker.download_available_update()
+    jobs[0].progress_signal.emit(18)
+    assert checker.get_download_state() == {"status": "downloading", "version": "2.0", "progress": 18}
+    assert checker.cancel_download()
+    jobs[0].requestInterruption.assert_called_once()
+    assert checker.get_download_state()["status"] == "cancelling"
+    assert not checker.cancel_download() and not checker.download_available_update()
+    jobs[0].progress_signal.emit(100)
+    assert checker.get_download_state()["progress"] == 18
+    jobs[0].finished_signal.emit("demo.exe")
+    checker._run_installer.assert_not_called()
+    assert checker.get_download_state()["status"] == "idle"
+    assert checker.download_available_update()
+    jobs[0].error_signal.emit("late response")
+    jobs[0].canceled_signal.emit()
+    jobs[0].progress_signal.emit(99)
+    assert checker.download_thread is jobs[1]
+    assert checker.get_download_state()["progress"] == 0
+    jobs[1].finished_signal.emit("demo.exe")
+    checker._run_installer.assert_called_once()
+    assert not checker.cancel_download()
+
+
+@pytest.mark.parametrize("stall", ["headers", "body"])
+def test_cancel_stalled_loopback_download_and_retry(qtbot, tmp_path, monkeypatch, stall):
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    first = threading.Event()
+    release = threading.Event()
+    payload = b"x" * (512 * 1024)
+    monkeypatch.setattr(utils.update_proxy, "httpx_kwargs", lambda: {"trust_env": False})
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            try:
+                if self.path == "/stall" and stall == "headers":
+                    first.set()
+                    release.wait(5)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                if self.path == "/stall" and stall == "body":
+                    self.wfile.write(payload[:128 * 1024])
+                    self.wfile.flush()
+                    first.set()
+                    release.wait(5)
+                    self.wfile.write(payload[128 * 1024:])
+                else:
+                    self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_port}"
+    target = tmp_path / "package.exe"
+    target.write_bytes(b"previous")
+    try:
+        job = utils.DownloadThread(url + "/stall", str(target), "")
+        cancel, progress, success = [], [], []
+        job.canceled_signal.connect(lambda: cancel.append(True), mode="direct")
+        job.progress_signal.connect(progress.append, mode="direct")
+        job.finished_signal.connect(lambda: success.append(True), mode="direct")
+        job.start()
+        qtbot.waitUntil(first.is_set, timeout=4000)
+        if stall == "body":
+            qtbot.waitUntil(lambda: bool(progress), timeout=4000)
+        started = time.monotonic()
+        job.requestInterruption()
+        qtbot.waitUntil(lambda: job.isFinished(), timeout=1500)
+        assert time.monotonic() - started < 1.5
+        assert cancel == [True] and not success
+        assert target.read_bytes() == b"previous"
+        assert list(tmp_path.iterdir()) == [target]
+        retry = utils.DownloadThread(url + "/ok", str(target), "")
+        done = []
+        retry.finished_signal.connect(lambda: done.append(True), mode="direct")
+        retry.start()
+        qtbot.waitUntil(retry.isFinished, timeout=4000)
+        assert done == [True]
+        assert target.read_bytes() == payload
+        assert list(tmp_path.iterdir()) == [target]
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+
+
+def test_cancel_before_start_survives_worker_start_reset(qtbot, tmp_path, monkeypatch):
+    import httpx
+
+    factory = Mock(side_effect=AssertionError("cancelled job must not open a connection"))
+    monkeypatch.setattr(httpx, "AsyncClient", factory)
+    job = utils.DownloadThread("http://127.0.0.1:9/never", str(tmp_path / "update.exe"), "")
+    canceled = []
+    job.canceled_signal.connect(lambda: canceled.append(True), mode="direct")
+    job.requestInterruption()
+    job.start()
+    qtbot.waitUntil(job.isFinished)
+    assert canceled == [True] and not list(tmp_path.iterdir())
+    factory.assert_not_called()

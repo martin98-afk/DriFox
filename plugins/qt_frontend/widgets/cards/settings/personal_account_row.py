@@ -385,6 +385,7 @@ class PersonalAccountRow(QFrame):
         self._update_checker = None
         self._has_update = False
         self._update_version = ""
+        self._update_download_status = "idle"
 
         from ....dependencies import sync
 
@@ -490,7 +491,7 @@ class PersonalAccountRow(QFrame):
         from ....utils.app_icon import AppIcon as _FIF
 
         muted = QColor(Colors.TEXT_MUTED)
-        self._update_btn.setIcon(_FIF.DOWNLOAD.icon(color=muted))
+        self._update_btn.setIcon((_FIF.CLOSE if getattr(self, "_update_download_status", "idle") in ("downloading", "cancelling") else _FIF.DOWNLOAD).icon(color=muted))
         self._update_btn.setStyleSheet("""
             TransparentToolButton {
                 background: transparent;
@@ -595,8 +596,10 @@ class PersonalAccountRow(QFrame):
             checker.update_available_changed.connect(self._on_update_available_changed)
             checker.download_progress.connect(self._on_update_download_progress)
             checker.download_failed.connect(self._on_update_download_failed)
+            checker.download_state_changed.connect(self._on_update_download_state)
             self._update_checker = checker
             self._on_update_available_changed(checker.get_available_update())
+            self._on_update_download_state(checker.get_download_state())
             self.destroyed.connect(self._disconnect_update_checker)
         except Exception:
             logger.exception("[PersonalAccountRow] 订阅更新状态失败")
@@ -610,6 +613,7 @@ class PersonalAccountRow(QFrame):
             (checker.update_available_changed, self._on_update_available_changed),
             (checker.download_progress, self._on_update_download_progress),
             (checker.download_failed, self._on_update_download_failed),
+            (checker.download_state_changed, self._on_update_download_state),
         ):
             try:
                 sig.disconnect(slot)
@@ -625,24 +629,56 @@ class PersonalAccountRow(QFrame):
     def _on_update_available_changed(self, state):
         self._update_version = str((state or {}).get("version") or "")
         self._has_update = bool(self._update_version)
-        if self._has_update:
+        self._sync_update_button()
+
+    def _sync_update_button(self):
+        from ....utils.app_icon import AppIcon as _FIF
+
+        status = getattr(self, "_update_download_status", "idle")
+        if status == "downloading":
+            text = f"取消下载（{max(0, self._update_btn.progress())}%）"
+        elif status == "cancelling":
+            text = "正在取消下载…"
+        elif status == "installing":
+            text = "下载完成，正在安装…"
+        else:
             text = f"下载更新 {self._update_version_text()}"
-            self._update_btn.setToolTip(text)
-            self._update_btn.setAccessibleName(text)
-        self._update_btn.setVisible(self._has_update)
+        icon = _FIF.CLOSE if status in ("downloading", "cancelling") else _FIF.DOWNLOAD
+        self._update_btn.setIcon(icon.icon(color=QColor(Colors.TEXT_MUTED)))
+        self._update_btn.setToolTip(text)
+        self._update_btn.setAccessibleName(text)
+        self._update_btn.setEnabled(status not in ("cancelling", "installing"))
+        # 更新检查可能清除可用版本，但正在传输的任务仍须提供取消入口。
+        self._update_btn.setVisible(self._has_update or status != "idle")
+
+    def _on_update_download_state(self, state):
+        self._update_download_status = state.get("status", "idle")
+        if self._update_download_status == "idle":
+            self._update_btn.reset_progress()
+        else:
+            self._update_btn.set_progress(state.get("progress", 0))
+        self._sync_update_button()
 
     def _on_update_download_progress(self, value):
         self._update_btn.set_progress(value)
+        if getattr(self, "_update_download_status", "idle") == "downloading":
+            text = f"取消下载（{self._update_btn.progress()}%）"
+            self._update_btn.setToolTip(text)
+            self._update_btn.setAccessibleName(text)
 
     def _on_update_download_failed(self, _msg):
         self._update_btn.reset_progress()
+        self._sync_update_button()
 
     def _on_update_btn_clicked(self):
         checker = self._update_checker
-        if checker is None or self._update_btn.progress() >= 0:
+        if checker is None:
             return
-        if checker.download_available_update():
-            self._update_btn.set_progress(0)
+        status = checker.get_download_state()["status"]
+        if status == "downloading":
+            checker.cancel_download()
+        elif status == "idle":
+            checker.download_available_update()
 
     def _toggle_popup(self):
         """点击整块区域切换浮动卡片显示状态

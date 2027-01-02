@@ -766,3 +766,33 @@ class TestCustomEntryTakeover:
         self._refresh(panel, [])
         assert panel._custom_entry_takeover is None
         assert panel._custom_plugin_row._title == "插件扩展"
+
+
+def test_update_button_remains_cancelable_during_download(panel, qtbot, monkeypatch):
+    row = panel._personal_account_row
+    button = row._update_btn
+    checker = MagicMock()
+    monkeypatch.setattr(row, "_update_checker", checker)
+    panel.resize(280, 500)
+    panel.show()
+    row._on_update_available_changed({"version": "99.0"})
+    row._on_update_download_state({"status": "idle"})
+    checker.get_download_state.return_value = {"status": "idle"}
+    qtbot.waitUntil(button.isVisible)
+    qtbot.mouseClick(button, Qt.LeftButton)
+    checker.download_available_update.assert_called_once()
+
+    checker.get_download_state.return_value = {"status": "downloading"}
+    row._on_update_download_state({"status": "downloading", "progress": 25})
+    assert button.progress() == 25 and "取消下载" in button.toolTip()
+    row._on_update_available_changed(None)
+    assert button.isVisible()
+    qtbot.mouseClick(button, Qt.LeftButton)
+    checker.cancel_download.assert_called_once()
+    row._on_update_download_state({"status": "cancelling", "progress": 25})
+    assert not button.isEnabled()
+
+    row._on_update_available_changed({"version": "99.0"})
+    row._on_update_download_state({"status": "idle"})
+    assert button.isEnabled() and button.progress() < 0
+    assert "下载更新" in button.toolTip()

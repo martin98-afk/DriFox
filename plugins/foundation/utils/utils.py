@@ -641,21 +641,36 @@ class DownloadThread(Worker):
         self.url = url
         self.file_path = file_path
         self.headers = {"Authorization": token} if token else {}
-        self.is_canceled = False  # 取消标志位
-        import requests  # [PERF] 延迟导入：仅下载检查路径需要
+        self.is_canceled = False  # 兼容直接设置取消标志的历史调用
+        import threading
 
-        self.session = requests.Session()  # 使用 Session 以便关闭连接
-        # 应用更新代理配置（direct/prefix 强制直连，http 转发，system 跟随系统）
-        update_proxy.apply_to_session(self.session)
+        self._transport_lock = threading.Lock()
+        self._transport_loop = None
+        self._transport_task = None
 
     def _cancelled(self):
         return self.is_canceled or self.isInterruptionRequested()
 
-    def _download(self, response):
+    def requestInterruption(self):
+        # UI 仅写取消标志、唤醒下载线程上的异步传输，不在 UI 线程关闭 socket 或等待线程。
+        self.is_canceled = True
+        super().requestInterruption()
+        lock = getattr(self, "_transport_lock", None)
+        if lock is None:
+            return  # 热更前已启动的旧下载仍可通过协作式取消收口。
+        with lock:
+            loop, task = self._transport_loop, self._transport_task
+            if loop is not None and task is not None:
+                try:
+                    loop.call_soon_threadsafe(task.cancel)
+                except RuntimeError:
+                    pass  # 传输已经退出，由终态回调收口
+
+    async def _download(self, response):
         import tempfile
 
         response.raise_for_status()
-        # requests 会解压响应，压缩传输的 Content-Length 不能与写盘字节数直接比较。
+        # 解压响应时，压缩传输的 Content-Length 不能与写盘字节数直接比较。
         encoding = response.headers.get("content-encoding", "").lower()
         length = response.headers.get("content-length") if encoding in ("", "identity") else None
         total = int(length) if length is not None else None
@@ -663,7 +678,7 @@ class DownloadThread(Worker):
         target = Path(self.file_path)
         downloaded, last = 0, -1
         with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".part", delete_on_close=False) as stream:
-            for chunk in response.iter_content(chunk_size=128 * 1024):
+            async for chunk in response.aiter_bytes(chunk_size=128 * 1024):
                 if self._cancelled():
                     return False
                 if not chunk:
@@ -687,27 +702,45 @@ class DownloadThread(Worker):
             os.replace(stream.name, target)
         return True
 
+    async def _transfer(self):
+        import asyncio
+        import httpx
+
+        with self._transport_lock:
+            self._transport_loop = asyncio.get_running_loop()
+            self._transport_task = asyncio.current_task()
+        try:
+            if self._cancelled():
+                return False
+            # AsyncClient 可在等响应头、分块、连接超时时真正取消，而非等下一大块到来。
+            # 代理配置、GitHub 下载跳转及 TLS 校验沿用更新检查链。
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, **update_proxy.httpx_kwargs()) as client:
+                async with client.stream("GET", self.url, headers=self.headers) as response:
+                    return await self._download(response)
+        finally:
+            with self._transport_lock:
+                self._transport_loop = self._transport_task = None
+
     def run(self):
-        from contextlib import closing
+        import asyncio
 
         try:
             if self._cancelled():
                 self.canceled_signal.emit()
                 return
-            with closing(self.session.get(self.url, headers=self.headers, stream=True, timeout=10)) as response:
-                downloaded = self._download(response)
-            if downloaded:
+            downloaded = asyncio.run(self._transfer())
+            if downloaded and not self._cancelled():
                 self.progress_signal.emit(100)
                 self.finished_signal.emit(self.file_path)
             else:
                 self.canceled_signal.emit()
+        except asyncio.CancelledError:
+            self.canceled_signal.emit()
         except Exception as exc:
             if self._cancelled():
                 self.canceled_signal.emit()
             else:
                 self.error_signal.emit(str(exc))
-        finally:
-            self.session.close()
 
 
 class AsyncUpdateChecker(Worker):

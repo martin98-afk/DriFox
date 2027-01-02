@@ -27,6 +27,7 @@ class UpdateChecker(QWidget):
     update_available_changed = pyqtSignal(object)
     # 下载进度（0~100，DownloadThread 透传）→ 左下角下载按钮画圆环进度
     download_progress = pyqtSignal(int)
+    download_state_changed = pyqtSignal(object)
     # 下载/安装失败：左下角下载按钮复位回可点击态（错误条另行弹出）
     download_failed = pyqtSignal(str)
     # 安装线程 → 主线程信号（N2 后台安装链）：安装线程禁碰任何 Qt UI API
@@ -63,6 +64,9 @@ class UpdateChecker(QWidget):
         self.installer_path = None
         self._available_state = None  # {"version", "release"}：检查到的新版本
         self._last_download_progress = -1
+        self._download_cancel_requested = False
+        self._download_revision = 0
+        self._download_version = ""
         # N2 后台安装链状态（macOS 安装线程句柄与「已启动」标志）
         self._install_thread = None
         self._installer_started = False
@@ -168,6 +172,34 @@ class UpdateChecker(QWidget):
         """当前检查到的新版本（None 表示没有）"""
         return dict(self._available_state) if self._available_state else None
 
+    def get_download_state(self) -> dict:
+        if self.download_thread is not None:
+            status = "cancelling" if getattr(self, "_download_cancel_requested", False) else "downloading"
+        elif self._installer_started:
+            status = "installing"
+        else:
+            status = "idle"
+        return {
+            "status": status, "version": getattr(self, "_download_version", ""),
+            "progress": max(0, self._last_download_progress),
+        }
+
+    def _emit_download_state(self):
+        self.download_state_changed.emit(self.get_download_state())
+
+    def cancel_download(self) -> bool:
+        """只取消尚未进入安装的当前下载；请求停传后等唯一终态再允许重试。"""
+        job = self.download_thread
+        if job is None or getattr(self, "_download_cancel_requested", False) or self._installer_started:
+            return False
+        self._download_cancel_requested = True
+        self._emit_download_state()
+        job.requestInterruption()
+        return True
+
+    def _is_current_download(self, revision) -> bool:
+        return revision is None or (self.download_thread is not None and revision == getattr(self, "_download_revision", 0))
+
     def download_available_update(self) -> bool:
         """下载并安装已发现的更新（左下角下载按钮入口）
 
@@ -220,8 +252,10 @@ class UpdateChecker(QWidget):
                 return asset
         return fallback
 
-    def _on_download_progress(self, value: int):
-        """兼容仍按分块上报进度的下载线程。"""
+    def _on_download_progress(self, value: int, revision=None):
+        """旧下载迟到的回执不能更新重试后的进度，取消后不再推进进度。"""
+        if not self._is_current_download(revision) or getattr(self, "_download_cancel_requested", False):
+            return
         if value == self._last_download_progress:
             return
         self._last_download_progress = value
@@ -248,26 +282,42 @@ class UpdateChecker(QWidget):
         self.installer_path = os.path.join(tempfile.gettempdir(), exe_name)
 
         self._last_download_progress = -1
+        self._download_cancel_requested = False
+        self._download_version = str((self._available_state or {}).get("version") or "")
+        self._download_revision = getattr(self, "_download_revision", 0) + 1
+        revision = self._download_revision
         self.download_thread = base_resources.DownloadThread(download_url, self.installer_path, self.token)
         if isinstance(asset.get("size"), int) and asset["size"] > 0:
             self.download_thread.expected_size = asset["size"]
-        self.download_thread.progress_signal.connect(self._on_download_progress)
-        self.download_thread.finished_signal.connect(self._handle_download_finished)
-        self.download_thread.error_signal.connect(self._handle_download_error)
-        self.download_thread.canceled_signal.connect(self._handle_download_canceled)
+        self.download_thread.progress_signal.connect(lambda value: self._on_download_progress(value, revision))
+        self.download_thread.finished_signal.connect(lambda *_: self._handle_download_finished(revision))
+        self.download_thread.error_signal.connect(lambda error: self._handle_download_error(error, revision))
+        self.download_thread.canceled_signal.connect(lambda: self._handle_download_canceled(revision))
+        self._emit_download_state()
         self.download_thread.start()
         return True
 
-    def _handle_download_canceled(self):
+    def _handle_download_canceled(self, revision=None):
+        if not self._is_current_download(revision):
+            return
         self.download_thread = None
+        self._download_cancel_requested = False
+        self._last_download_progress = -1
+        self._emit_download_state()
         self.download_failed.emit("已取消下载")
 
     # ------------------------------------------------------------------
     # 全量更新
     # ------------------------------------------------------------------
 
-    def _handle_download_finished(self):
-        """下载完成：直接进入安装（不再弹窗确认）"""
+    def _handle_download_finished(self, revision=None):
+        """下载完成：只有未取消且属于当前尝试才进入安装。"""
+        if not self._is_current_download(revision):
+            return
+        if getattr(self, "_download_cancel_requested", False):
+            # 完整包已落盘但终态尚在 UI 队列时，用户仍有权阻止自动安装。
+            self._handle_download_canceled(revision)
+            return
         self.download_thread = None
         if platform.system().lower() == "darwin":
             # N2 性能优化：macOS 安装链含多个同步 subprocess（hdiutil/ditto 全量拷贝
@@ -275,6 +325,8 @@ class UpdateChecker(QWidget):
             # Windows 保持同步路径（Popen + DETACHED_PROCESS 毫秒级返回，无线程必要）
             self._start_macos_install()
         else:
+            self._installer_started = True
+            self._emit_download_state()
             self._run_installer()
 
     def _start_macos_install(self):
@@ -294,6 +346,7 @@ class UpdateChecker(QWidget):
             QApplication.instance().aboutToQuit.connect(self._on_about_to_quit_guard)
             self._signals_connected = True
         self._installer_started = True
+        self._emit_download_state()
         try:
             self._install_thread = threading.Thread(
                 target=self._macos_install_worker, name="macos-installer", daemon=False
@@ -321,6 +374,7 @@ class UpdateChecker(QWidget):
         # 不重置会让 _start_macos_install 的防重复守卫吞掉重试）
         self._install_thread = None
         self._installer_started = False
+        self._emit_download_state()
         self.download_failed.emit(str(msg))
         self.create_errorbar("启动失败", msg)
 
@@ -353,6 +407,8 @@ class UpdateChecker(QWidget):
             QApplication.quit()
             os._exit(0)
         except Exception as e:
+            self._installer_started = False
+            self._emit_download_state()
             self.download_failed.emit(str(e))
             self.create_errorbar("启动失败", str(e))
 
@@ -444,8 +500,15 @@ class UpdateChecker(QWidget):
         # 给 LaunchServices 一点时间完成应用启动请求
         time.sleep(0.5)
 
-    def _handle_download_error(self, error_msg):
+    def _handle_download_error(self, error_msg, revision=None):
+        if not self._is_current_download(revision):
+            return
+        if getattr(self, "_download_cancel_requested", False):
+            self._handle_download_canceled(revision)
+            return
         self.download_thread = None
+        self._last_download_progress = -1
+        self._emit_download_state()
         self.download_failed.emit(str(error_msg))
         self.create_errorbar("下载失败", error_msg)
 
